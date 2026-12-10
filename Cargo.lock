@@ -716,7 +716,6 @@ name = "crosslink-clipboard"
 version = "0.1.0"
 dependencies = [
  "arboard",
- "crosslink-protocol",
  "image",
  "parking_lot",
  "sha2 0.10.9",

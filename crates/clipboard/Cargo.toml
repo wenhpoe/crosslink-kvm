@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-crosslink-protocol.workspace = true
 arboard.workspace = true
 image.workspace = true
 sha2.workspace = true
