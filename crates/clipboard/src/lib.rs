@@ -132,8 +132,9 @@ impl ClipboardManager {
         Ok(())
     }
 
-    /// Put received file paths onto the OS file clipboard (`CF_HDROP` on Windows)
-    /// so the user can press Ctrl+V directly into Explorer / desktop.
+    /// Put received file paths onto the OS file clipboard (`CF_HDROP` on Windows,
+    /// native `NSPasteboard` file URLs on macOS) so the user can press Ctrl+V / Cmd+V
+    /// directly into Explorer, Finder, Desktop, or chat/browser apps.
     pub fn write_remote_files(&self, paths: &[PathBuf]) -> Result<(), ClipboardError> {
         let hash = hash_file_paths(paths);
         self.suppress_hashes(hash, hash);
@@ -144,9 +145,25 @@ impl ClipboardManager {
             return Ok(());
         }
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            // Fallback on non-Windows: place newline-separated file URIs in clipboard text.
+            if mac_clipboard::set_file_list(paths).is_ok() {
+                return Ok(());
+            }
+            let uri_list = paths
+                .iter()
+                .map(|p| format!("file://{}", p.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut cb =
+                Clipboard::new().map_err(|e| ClipboardError::Unavailable(e.to_string()))?;
+            let _ = cb.set_text(uri_list);
+            Ok(())
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            // Fallback on Linux: place newline-separated file URIs in clipboard text.
             let uri_list = paths
                 .iter()
                 .map(|p| format!("file://{}", p.to_string_lossy()))
@@ -417,6 +434,49 @@ mod win_clipboard {
                 return Err(ClipboardError::Unavailable("SetClipboardData(CF_HDROP) failed".into()));
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_clipboard {
+    use super::ClipboardError;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const SET_FILES_APPLESCRIPT: &str = r#"
+use framework "AppKit"
+use framework "Foundation"
+on run argv
+    set pb to current application's NSPasteboard's generalPasteboard()
+    pb's clearContents()
+    set urls to current application's NSMutableArray's array()
+    repeat with p in argv
+        set u to current application's NSURL's fileURLWithPath:p
+        urls's addObject:u
+    end repeat
+    pb's writeObjects:urls
+end run
+"#;
+
+    pub fn set_file_list(paths: &[PathBuf]) -> Result<(), ClipboardError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut cmd = Command::new("osascript");
+        cmd.arg("-e").arg(SET_FILES_APPLESCRIPT).arg("--");
+        for p in paths {
+            cmd.arg(p.as_os_str());
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| ClipboardError::Unavailable(format!("osascript failed: {e}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ClipboardError::Unavailable(
+                "osascript NSPasteboard writeObjects exited non-zero".into(),
+            ))
         }
     }
 }

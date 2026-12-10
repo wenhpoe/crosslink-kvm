@@ -693,7 +693,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crosslink-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crosslink-engine",
  "crosslink-net",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-clipboard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arboard",
  "image",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "crosslink-clipboard",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-input"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crosslink-protocol",
  "libc",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chacha20poly1305",
  "crosslink-protocol",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bincode",
  "serde",

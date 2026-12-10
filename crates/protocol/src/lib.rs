@@ -243,6 +243,19 @@ pub enum ControlMessage {
     },
     Leave,
     Input(InputEvent),
+    FileDragStart {
+        transfer_id: String,
+        files: Vec<FileOfferEntry>,
+        total_bytes: u64,
+        edge: Edge,
+        normalized_pos: f32,
+    },
+    FileDragDrop {
+        transfer_id: String,
+    },
+    FileDragCancel {
+        transfer_id: String,
+    },
     ClipboardSync {
         seq: u64,
         origin_device_id: String,
@@ -263,6 +276,13 @@ pub enum ControlMessage {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileDropBehavior {
+    SaveOnly,
+    SetClipboard,
+    CrossScreenDrop,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BulkMessage {
     FileHeader {
@@ -271,7 +291,7 @@ pub enum BulkMessage {
         total_files: u32,
         relative_path: String,
         size: u64,
-        set_clipboard_on_complete: bool,
+        drop_behavior: FileDropBehavior,
     },
     FileChunk {
         transfer_id: String,
@@ -290,6 +310,13 @@ pub enum BulkMessage {
     TransferCancel {
         transfer_id: String,
         reason: String,
+    },
+    ClipboardImageBulk {
+        origin_device_id: String,
+        content_hash: [u8; 32],
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
     },
 }
 

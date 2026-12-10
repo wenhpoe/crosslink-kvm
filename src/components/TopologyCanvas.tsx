@@ -10,6 +10,7 @@ import {
   Sparkles,
   Unplug,
   Wifi,
+  Zap,
 } from "lucide-react";
 import { EngineSnapshot, TopologyDeviceSnapshot } from "../types";
 
@@ -306,7 +307,7 @@ export const TopologyCanvas: React.FC<Props> = ({
                 ? "演示模式：按住任意屏幕直接拖动换位，轻点可切换焦点"
                 : selectedId
                 ? "已选中设备：点击任意空格或另一台设备即可移动/互换位置"
-                : "主控端与被控端均可直接按住任意显示器拖动排布（支持点击选定换位）"}
+                : "主控/被控均可拖动排布 · 拖文件触碰连通边缘即可直接跨屏拖放"}
             </span>
           </div>
         </div>
@@ -320,6 +321,14 @@ export const TopologyCanvas: React.FC<Props> = ({
               <Sparkles size={12.5} />
               {demoMode ? "退出演示" : "演示多屏"}
             </button>
+          )}
+          {snapshot.udp_fast_lane_active && (
+            <span
+              className="tag-chip ok"
+              title="加密 UDP Fast-Lane 已激活：鼠标位移零队头阻塞直传"
+            >
+              <Zap size={11} /> UDP FAST
+            </span>
           )}
           <span className="tag-chip ok">FOCUS · {activeFocusLabel}</span>
         </div>
@@ -336,9 +345,13 @@ export const TopologyCanvas: React.FC<Props> = ({
         </span>
         <span className="oled-corner" style={{ top: 9, right: 13 }}>
           {snapshot.role === "host"
-            ? "TX: HOST ACTIVE"
+            ? snapshot.udp_fast_lane_active
+              ? "TX: UDP FAST-LANE"
+              : "TX: HOST ACTIVE"
             : snapshot.role === "client"
-            ? "RX: CLIENT SYNCED"
+            ? snapshot.udp_fast_lane_active
+              ? "RX: UDP FAST-LANE"
+              : "RX: CLIENT SYNCED"
             : "STANDBY"}
         </span>
         <span className="oled-corner" style={{ bottom: 8, left: 13 }}>

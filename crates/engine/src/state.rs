@@ -15,7 +15,19 @@ pub struct ConnectedPeerInfo {
     pub grid_pos: GridPos,
     pub rtt_ms: Option<u64>,
     pub has_bulk_channel: bool,
+    pub udp_fast_lane_active: bool,
     pub is_focused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveFileDragInfo {
+    pub transfer_id: String,
+    pub peer_name: String,
+    pub direction: String,
+    pub file_count: u32,
+    pub summary: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +83,8 @@ pub struct EngineSnapshot {
     pub active_focus_device_name: String,
     pub client_connected_host: Option<String>,
     pub client_status_message: String,
+    pub udp_fast_lane_active: bool,
+    pub active_file_drag: Option<ActiveFileDragInfo>,
     pub peers: Vec<ConnectedPeerInfo>,
     pub topology_devices: Vec<TopologyDeviceSnapshot>,
     pub discovered: Vec<DiscoveredPeerInfo>,

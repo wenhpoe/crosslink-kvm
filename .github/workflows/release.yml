@@ -71,10 +71,16 @@ jobs:
           releaseBody: |
             ## CrossLink KVM v__VERSION__
 
-            - 支持在主控端与被控端自由指针拖拽（及轻点选定换位）所有屏幕位置（含主控本机）
-            - 主控端实时向所有被控端同步 2D 拓扑位置与焦点状态，被控端可见主控端方位并可反向调整
-            - 修复 macOS 修饰键组合键（`CGEventSetFlags`）、双击/三击（`clickState`）及 Mac 主控端修饰键转发
-            - 补齐外部 TLS 误连端口中文提示与 Universal macOS（Apple Silicon + Intel）原生安装包
+            ### 极速超低延迟引擎
+            - **加密 UDP Fast-Lane 快车道**：高刷鼠标位移改走 41 字节零分配 ChaCha20-Poly1305 AEAD UDP 直传（防火墙受限时自动无缝回退 TCP），彻底消除 Wi-Fi 偶发丢包引起的队头阻塞
+            - **单次写入合并帧 + 零锁热路径合批**：合并 TCP 长度头与密文单次 `write_all` 发送；主控路由线程零锁缓存 + 自动合并连续鼠标增量
+            - **零 IPC 注入器缓存**：Windows / macOS 被控端缓存显示器拓扑与内存光标坐标，消除 1000Hz 鼠标移动时的每帧系统 IPC 阻塞
+            - **大截图 Bulk 自动分流**：超过 64 KiB 的高分剪贴板截图自动走独立文件传输通道，完全不卡顿鼠标与键盘操作
+
+            ### 真正跨屏拖拽文件传输（Windows ↔ macOS 双向）
+            - 在任意桌面/资源管理器/访达按住文件直接拖向已连通的屏幕边缘，即自动取消本机拖拽、切换至对端屏幕并立刻预流式传输
+            - 松开鼠标时智能识别目标位置：落点在对方**桌面空白处**自动放入桌面立即可见；落点在**窗口内**则写入系统原生文件剪贴板（Windows `CF_HDROP` / macOS 原生 `NSPasteboard`）并自动粘贴，同时保留接收目录备份
+            - 新增顶部悬浮跨屏拖拽进度 HUD 与 `UDP FAST` 硬件指示灯
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

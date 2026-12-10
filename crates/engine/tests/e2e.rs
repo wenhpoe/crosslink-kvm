@@ -1,10 +1,14 @@
 use crosslink_engine::config::GridPos;
 use crosslink_engine::topology::{detect_edge_hit, reentry_coords, TopologyMap, HOST_NODE_ID};
 use crosslink_net::crypto::compute_fingerprint;
-use crosslink_net::transfer::{collect_transfer_entries, receive_files, send_files};
+use crosslink_net::transfer::{
+    collect_transfer_entries, receive_bulk_item, send_clipboard_image_bulk, send_files,
+    BulkReceivedItem,
+};
 use crosslink_net::{accept_handshake, connect_handshake};
 use crosslink_protocol::{
-    ChannelKind, ControlMessage, DeviceIdentity, Edge, InputEvent, KeyCode, OsKind, ScreenInfo,
+    ChannelKind, ControlMessage, DeviceIdentity, Edge, FileDropBehavior, InputEvent, KeyCode,
+    OsKind, ScreenInfo,
 };
 use tokio::net::TcpListener;
 
@@ -81,10 +85,18 @@ async fn e2e_encrypted_control_and_sha256_bulk_file_transfer() {
             .unwrap();
         assert_eq!(bulk.channel, ChannelKind::BulkTransfer);
 
-        let (saved, set_cb) = receive_files(&mut bulk.reader, "MacBookPro".into(), &dst_dir_clone, |_| {})
+        let item = receive_bulk_item(&mut bulk.reader, "MacBookPro".into(), &dst_dir_clone, |_| {})
             .await
             .unwrap();
-        assert!(set_cb);
+        let (saved, drop_behavior) = match item {
+            BulkReceivedItem::Files {
+                saved_paths,
+                drop_behavior,
+                ..
+            } => (saved_paths, drop_behavior),
+            other => panic!("unexpected bulk item: {other:?}"),
+        };
+        assert_eq!(drop_behavior, FileDropBehavior::SetClipboard);
         assert_eq!(saved.len(), 1);
         let received_bytes = std::fs::read(&saved[0]).unwrap();
         assert_eq!(received_bytes, content);
@@ -141,7 +153,7 @@ async fn e2e_encrypted_control_and_sha256_bulk_file_transfer() {
         "tx-1".into(),
         "WinDesktop".into(),
         &entries,
-        true,
+        FileDropBehavior::SetClipboard,
         |p| {
             if matches!(p.status, crosslink_net::transfer::TransferStatus::Completed) {
                 saw_complete = true;
@@ -177,4 +189,122 @@ fn multi_machine_chain_topology_and_reentry() {
     // Reentry inset does not immediately re-trigger edge hit
     let (rx, ry) = reentry_coords(&screen, Edge::Right, 0.5);
     assert_eq!(detect_edge_hit(&screen, rx, ry, 28), None);
+}
+
+#[tokio::test]
+async fn e2e_cross_screen_drag_and_bulk_clipboard_image_offload() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pin = "842190";
+
+    let host_id = DeviceIdentity {
+        device_id: "host-drag".into(),
+        device_name: "WinHost".into(),
+        os: OsKind::Windows,
+        fingerprint: compute_fingerprint("host-drag"),
+    };
+    let client_id = DeviceIdentity {
+        device_id: "client-drag".into(),
+        device_name: "MacClient".into(),
+        os: OsKind::MacOS,
+        fingerprint: compute_fingerprint("client-drag"),
+    };
+
+    let tmp_root = std::env::temp_dir().join(format!("crosslink-drag-{}", uuid::Uuid::new_v4()));
+    let src_dir = tmp_root.join("src");
+    let dst_dir = tmp_root.join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let src_file = src_dir.join("design.png");
+    let file_payload = vec![0xABu8; 96 * 1024];
+    std::fs::write(&src_file, &file_payload).unwrap();
+
+    let img_payload = vec![0xCDu8; 80 * 1024];
+    let img_hash = [7u8; 32];
+
+    let host_clone = host_id.clone();
+    let dst_clone = dst_dir.clone();
+    let expected_file = file_payload.clone();
+    let expected_img = img_payload.clone();
+
+    let srv = tokio::spawn(async move {
+        let (sock, peer) = listener.accept().await.unwrap();
+        let mut bulk = accept_handshake(sock, peer, host_clone, ScreenInfo::default(), pin)
+            .await
+            .unwrap();
+
+        // 1. Receive offloaded large clipboard PNG image
+        match receive_bulk_item(&mut bulk.reader, "MacClient".into(), &dst_clone, |_| {})
+            .await
+            .unwrap()
+        {
+            BulkReceivedItem::ClipboardImage {
+                width,
+                height,
+                png_bytes,
+                content_hash,
+                ..
+            } => {
+                assert_eq!((width, height), (2560, 1440));
+                assert_eq!(content_hash, img_hash);
+                assert_eq!(png_bytes, expected_img);
+            }
+            other => panic!("expected ClipboardImage, got {other:?}"),
+        }
+
+        // 2. Receive cross-screen dragged file batch
+        match receive_bulk_item(&mut bulk.reader, "MacClient".into(), &dst_clone, |_| {})
+            .await
+            .unwrap()
+        {
+            BulkReceivedItem::Files {
+                transfer_id,
+                saved_paths,
+                drop_behavior,
+            } => {
+                assert_eq!(transfer_id, "drag-tx-1");
+                assert_eq!(drop_behavior, FileDropBehavior::CrossScreenDrop);
+                assert_eq!(saved_paths.len(), 1);
+                assert_eq!(std::fs::read(&saved_paths[0]).unwrap(), expected_file);
+            }
+            other => panic!("expected Files, got {other:?}"),
+        }
+    });
+
+    let mut cli_bulk = connect_handshake(
+        &addr.to_string(),
+        ChannelKind::BulkTransfer,
+        client_id,
+        ScreenInfo::default(),
+        pin,
+    )
+    .await
+    .unwrap();
+
+    send_clipboard_image_bulk(
+        &mut cli_bulk.writer,
+        "client-drag".into(),
+        img_hash,
+        2560,
+        1440,
+        img_payload,
+    )
+    .await
+    .unwrap();
+
+    let entries = collect_transfer_entries(&[src_file]).unwrap();
+    send_files(
+        &mut cli_bulk.writer,
+        "drag-tx-1".into(),
+        "WinHost".into(),
+        &entries,
+        FileDropBehavior::CrossScreenDrop,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    srv.await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

@@ -1,5 +1,6 @@
 use crosslink_protocol::{Edge, InputEvent, KeyCode, MouseButton, OsKind, ScreenInfo};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use thiserror::Error;
 
@@ -28,6 +29,14 @@ pub enum CapturedEvent {
     LocalMouseMove { x: i32, y: i32 },
     /// Emitted in remote captured mode to forward directly over the network.
     RemoteInput(InputEvent),
+    /// User dragged OS files to a connected screen edge while holding left mouse button.
+    EdgeFileDragStart {
+        edge: Edge,
+        normalized_pos: f32,
+        paths: Vec<PathBuf>,
+    },
+    /// User released the physical left mouse button on a remote screen during cross-screen drag.
+    EdgeFileDragDrop,
     /// Emergency fail-safe hotkey (`Ctrl + Alt + Esc`) triggered inside the OS hook.
     EmergencyRelease,
 }
@@ -52,6 +61,14 @@ pub trait InputCaptureHandle: Send + Sync {
 
     /// Check whether local input is currently suppressed for a remote target.
     fn is_remote_captured(&self) -> bool;
+
+    /// Inform the native capture backend which screen edges currently have a connected neighbor:
+    /// `[left, right, top, bottom]`. Used to arm cross-screen file-drag detection only on active edges.
+    fn set_connected_edges(&self, _edges: [bool; 4]) {}
+
+    /// Inform the native capture backend whether a cross-screen file drag session is active.
+    /// While active, releasing the physical left mouse button emits `EdgeFileDragDrop`.
+    fn set_remote_file_dragging(&self, _active: bool) {}
 
     /// Stop hooks cleanly and terminate the native capture thread.
     fn stop(&self);
@@ -177,6 +194,45 @@ pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Err(InputError::Unsupported("Unsupported OS".into()))
+    }
+}
+
+/// Detect whether the cursor is currently directly over the OS Desktop wallpaper/icons
+/// (not covered by an application window), used to decide whether cross-screen dropped
+/// files should land directly onto the Desktop folder.
+pub fn is_cursor_over_desktop() -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_cursor_over_desktop()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_cursor_over_desktop()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::is_cursor_over_desktop()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Bring the top-level window currently under the cursor to the foreground so a
+/// cross-screen file drop paste (`Ctrl+V` / `Cmd+V`) lands in the hovered window.
+pub fn focus_window_under_cursor() {
+    #[cfg(windows)]
+    {
+        windows::focus_window_under_cursor();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::focus_window_under_cursor();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::focus_window_under_cursor();
     }
 }
 

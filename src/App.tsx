@@ -25,6 +25,7 @@ import {
   Sun,
   Wifi,
   X,
+  Zap,
 } from "lucide-react";
 import { AppConfig, EngineSnapshot, TransferProgress } from "./types";
 import { TopologyCanvas } from "./components/TopologyCanvas";
@@ -197,6 +198,64 @@ export const App: React.FC = () => {
     <>
       <div className="chassis-bg" />
       <div className="chassis-grain" />
+
+      {/* Live Cross-Screen File Drag HUD Banner */}
+      <AnimatePresence>
+        {snapshot.active_file_drag && (
+          <motion.div
+            className="cross-drag-hud"
+            initial={{ opacity: 0, y: -24, x: "-50%" }}
+            animate={{ opacity: 1, y: 0, x: "-50%" }}
+            exit={{ opacity: 0, y: -24, x: "-50%" }}
+            transition={{ type: "spring", stiffness: 460, damping: 32 }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+              <span className="cross-drag-led" />
+              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: "#fcfbf8" }}>
+                  {snapshot.active_file_drag.direction === "outgoing"
+                    ? `正在向 ${snapshot.active_file_drag.peer_name} 跨屏拖入 ${snapshot.active_file_drag.file_count} 个文件`
+                    : `正在接收来自 ${snapshot.active_file_drag.peer_name} 的跨屏拖入（${snapshot.active_file_drag.file_count} 个文件）`}
+                </div>
+                <div style={{ fontSize: 11, color: "#a1a1aa" }}>
+                  {snapshot.active_file_drag.summary} · 松开鼠标即可直接放入桌面或当前窗口
+                </div>
+              </div>
+              <span className="oled-pill orange" style={{ marginLeft: 6 }}>
+                {snapshot.active_file_drag.total_bytes > 0
+                  ? `${Math.min(
+                      100,
+                      Math.round(
+                        (snapshot.active_file_drag.transferred_bytes /
+                          snapshot.active_file_drag.total_bytes) *
+                          100
+                      )
+                    )}%`
+                  : "准备中"}
+              </span>
+            </div>
+            <div className="cross-drag-track">
+              <div
+                className="cross-drag-fill"
+                style={{
+                  width: `${
+                    snapshot.active_file_drag.total_bytes > 0
+                      ? Math.min(
+                          100,
+                          Math.round(
+                            (snapshot.active_file_drag.transferred_bytes /
+                              snapshot.active_file_drag.total_bytes) *
+                              100
+                          )
+                        )
+                      : 15
+                  }%`,
+                }}
+              />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Floating Hardware Alert Pill */}
       <AnimatePresence>
@@ -790,6 +849,12 @@ export const App: React.FC = () => {
                       >
                         文件剪贴板:{snapshot.config.clipboard_sync_files ? "开" : "关"}
                       </span>
+                      <span className="tag-chip orange">跨屏拖放:开</span>
+                      {snapshot.udp_fast_lane_active && (
+                        <span className="tag-chip ok">
+                          <Zap size={10.5} /> UDP 快车道
+                        </span>
+                      )}
                     </div>
 
                     <div className="input-row">

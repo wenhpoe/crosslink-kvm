@@ -816,3 +816,9 @@ pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
             .map_err(|_| x11_err),
     }
 }
+
+pub fn is_cursor_over_desktop() -> bool {
+    false
+}
+
+pub fn focus_window_under_cursor() {}

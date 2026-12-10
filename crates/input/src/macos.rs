@@ -6,12 +6,14 @@ use crosslink_protocol::{Edge, InputEvent, KeyCode, MonitorRect, MouseButton, Os
 use libc::c_void;
 use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use std::ffi::CStr;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::debug;
 
 #[repr(C)]
@@ -41,6 +43,12 @@ type CFMachPortRef = *mut c_void;
 type CFRunLoopSourceRef = *mut c_void;
 type CFRunLoopRef = *mut c_void;
 type CFStringRef = *const c_void;
+type CFArrayRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFDataRef = *const c_void;
+type CFURLRef = *const c_void;
+type PasteboardRef = *mut c_void;
+type PasteboardItemID = *mut c_void;
 
 type CGEventTapCallBack = unsafe extern "C" fn(
     proxy: CGEventTapProxy,
@@ -88,10 +96,28 @@ const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 
+// Window list & CoreFoundation constants
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+const K_PASTEBOARD_MODIFIED: u32 = 1 << 0;
+
+const EDGE_BIT_LEFT: u8 = 1 << 0;
+const EDGE_BIT_RIGHT: u8 = 1 << 1;
+const EDGE_BIT_TOP: u8 = 1 << 2;
+const EDGE_BIT_BOTTOM: u8 = 1 << 3;
+
+const MAC_KEYCODE_ESCAPE: u16 = 53;
 const CROSSLINK_INJECTED_TAG: i64 = 0x4352_4F53_534C_4B01;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    static kCGWindowLayer: CFStringRef;
+    static kCGWindowBounds: CFStringRef;
+    static kCGWindowAlpha: CFStringRef;
+
     fn CGMainDisplayID() -> u32;
     fn CGGetActiveDisplayList(
         max_displays: u32,
@@ -138,6 +164,8 @@ extern "C" {
         wheel3: i32,
     ) -> CGEventRef;
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+    fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -153,11 +181,135 @@ extern "C" {
     fn CFRunLoopRun();
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CFRelease(cf: *const c_void);
+    fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: bool,
+    ) -> CFStringRef;
+    fn CFDataGetLength(data: CFDataRef) -> isize;
+    fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
+    fn CFURLCreateWithBytes(
+        allocator: *const c_void,
+        url_bytes: *const u8,
+        length: isize,
+        encoding: u32,
+        base_url: CFURLRef,
+    ) -> CFURLRef;
+    fn CFURLCreateFilePathURL(
+        allocator: *const c_void,
+        url: CFURLRef,
+        error: *mut *mut c_void,
+    ) -> CFURLRef;
+    fn CFURLGetFileSystemRepresentation(
+        url: CFURLRef,
+        resolve_against_base: bool,
+        buffer: *mut u8,
+        max_buf_len: isize,
+    ) -> bool;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn PasteboardCreate(in_name: CFStringRef, out_pasteboard: *mut PasteboardRef) -> i32;
+    fn PasteboardSynchronize(in_pasteboard: PasteboardRef) -> u32;
+    fn PasteboardGetItemCount(in_pasteboard: PasteboardRef, out_item_count: *mut usize) -> i32;
+    fn PasteboardGetItemIdentifier(
+        in_pasteboard: PasteboardRef,
+        in_index: isize,
+        out_item: *mut PasteboardItemID,
+    ) -> i32;
+    fn PasteboardCopyItemFlavorData(
+        in_pasteboard: PasteboardRef,
+        in_item: PasteboardItemID,
+        in_flavor_type: CFStringRef,
+        out_data: *mut CFDataRef,
+    ) -> i32;
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+unsafe fn make_cf_string(s: &[u8]) -> CFStringRef {
+    CFStringCreateWithBytes(
+        null(),
+        s.as_ptr(),
+        s.len() as isize,
+        K_CF_STRING_ENCODING_UTF8,
+        false,
+    )
+}
+
+/// Read file paths currently held in macOS's system drag pasteboard (`Apple CFPasteboard drag`).
+unsafe fn read_drag_pasteboard_files(pb: PasteboardRef) -> Vec<PathBuf> {
+    if pb.is_null() {
+        return Vec::new();
+    }
+    let mut count: usize = 0;
+    if PasteboardGetItemCount(pb, &mut count) != 0 || count == 0 {
+        return Vec::new();
+    }
+
+    let flavor = make_cf_string(b"public.file-url");
+    if flavor.is_null() {
+        return Vec::new();
+    }
+
+    let mut paths = Vec::new();
+    for idx in 1..=(count.min(256) as isize) {
+        let mut item_id: PasteboardItemID = null_mut();
+        if PasteboardGetItemIdentifier(pb, idx, &mut item_id) != 0 || item_id.is_null() {
+            continue;
+        }
+        let mut data: CFDataRef = null();
+        if PasteboardCopyItemFlavorData(pb, item_id, flavor, &mut data) != 0 || data.is_null() {
+            continue;
+        }
+        let len = CFDataGetLength(data);
+        let ptr = CFDataGetBytePtr(data);
+        if len > 0 && !ptr.is_null() {
+            let url = CFURLCreateWithBytes(null(), ptr, len, K_CF_STRING_ENCODING_UTF8, null());
+            if !url.is_null() {
+                // Resolve Finder's `file:///.file/id=...` reference URLs into real POSIX paths.
+                let file_url = CFURLCreateFilePathURL(null(), url, null_mut());
+                let target_url = if !file_url.is_null() { file_url } else { url };
+                let mut buf = [0u8; 4096];
+                if CFURLGetFileSystemRepresentation(
+                    target_url,
+                    true,
+                    buf.as_mut_ptr(),
+                    buf.len() as isize,
+                ) {
+                    if let Ok(cstr) = CStr::from_bytes_until_nul(&buf) {
+                        if let Ok(path_str) = cstr.to_str() {
+                            let p = PathBuf::from(path_str);
+                            if p.exists() {
+                                paths.push(p);
+                            }
+                        }
+                    }
+                }
+                if !file_url.is_null() {
+                    CFRelease(file_url);
+                }
+                CFRelease(url);
+            }
+        }
+        CFRelease(data);
+    }
+
+    CFRelease(flavor);
+    paths
 }
 
 pub fn get_screen_info() -> ScreenInfo {
@@ -225,15 +377,137 @@ pub fn check_diagnostics() -> PlatformDiagnostics {
     }
 }
 
+/// Detect whether the cursor is directly over the macOS Desktop (not covered by any normal
+/// layer-0 application window) using zero-permission CoreGraphics window list queries.
+pub fn is_cursor_over_desktop() -> bool {
+    unsafe {
+        let cur = MacInjector::current_cursor_pos();
+        let list = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        if list.is_null() {
+            return false;
+        }
+        let count = CFArrayGetCount(list);
+        let mut covered = false;
+        for i in 0..count {
+            let dict = CFArrayGetValueAtIndex(list, i) as CFDictionaryRef;
+            if dict.is_null() {
+                continue;
+            }
+            let layer_val = CFDictionaryGetValue(dict, kCGWindowLayer);
+            if layer_val.is_null() {
+                continue;
+            }
+            let mut layer: i32 = -1;
+            if !CFNumberGetValue(
+                layer_val,
+                K_CF_NUMBER_SINT32_TYPE,
+                (&mut layer as *mut i32) as *mut c_void,
+            ) || layer != 0
+            {
+                continue;
+            }
+
+            let alpha_val = CFDictionaryGetValue(dict, kCGWindowAlpha);
+            if !alpha_val.is_null() {
+                let mut alpha: f64 = 1.0;
+                if CFNumberGetValue(
+                    alpha_val,
+                    K_CF_NUMBER_FLOAT64_TYPE,
+                    (&mut alpha as *mut f64) as *mut c_void,
+                ) && alpha <= 0.01
+                {
+                    continue;
+                }
+            }
+
+            let bounds_dict = CFDictionaryGetValue(dict, kCGWindowBounds) as CFDictionaryRef;
+            if bounds_dict.is_null() {
+                continue;
+            }
+            let mut rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            };
+            if CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect)
+                && rect.size.width > 1.0
+                && rect.size.height > 1.0
+                && cur.x >= rect.origin.x
+                && cur.x <= rect.origin.x + rect.size.width
+                && cur.y >= rect.origin.y
+                && cur.y <= rect.origin.y + rect.size.height
+            {
+                covered = true;
+                break;
+            }
+        }
+        CFRelease(list);
+        !covered
+    }
+}
+
+pub fn focus_window_under_cursor() {
+    // On macOS, avoid synthetic clicks over arbitrary UI elements; the frontmost app
+    // or Finder window receives Cmd+V directly while Desktop drops copy directly to ~/Desktop.
+}
+
 struct MacCaptureState {
     captured: AtomicBool,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
     ctrl_down: AtomicBool,
     alt_down: AtomicBool,
+    connected_edges_mask: AtomicU8,
+    remote_file_dragging: AtomicBool,
+    last_drag_trigger_ms: AtomicU64,
+    vx: AtomicI32,
+    vy: AtomicI32,
+    vw: AtomicI32,
+    vh: AtomicI32,
+    drag_pb: AtomicPtr<c_void>,
     tap_port: AtomicPtr<c_void>,
     run_loop: AtomicPtr<c_void>,
     tx: SyncSender<CapturedEvent>,
+}
+
+fn refresh_mac_capture_bounds(state: &MacCaptureState) {
+    let s = get_screen_info();
+    state.vx.store(s.virtual_x, Ordering::Relaxed);
+    state.vy.store(s.virtual_y, Ordering::Relaxed);
+    state.vw.store(s.virtual_width.max(1), Ordering::Relaxed);
+    state.vh.store(s.virtual_height.max(1), Ordering::Relaxed);
+}
+
+fn detect_mac_connected_edge(state: &MacCaptureState, x: i32, y: i32, margin: i32) -> Option<(Edge, f32)> {
+    let mask = state.connected_edges_mask.load(Ordering::Relaxed);
+    if mask == 0 {
+        return None;
+    }
+    let vx = state.vx.load(Ordering::Relaxed);
+    let vy = state.vy.load(Ordering::Relaxed);
+    let vw = state.vw.load(Ordering::Relaxed).max(1);
+    let vh = state.vh.load(Ordering::Relaxed).max(1);
+    let max_x = vx + vw - 1;
+    let max_y = vy + vh - 1;
+
+    if (mask & EDGE_BIT_LEFT) != 0 && x <= vx + margin {
+        return Some((Edge::Left, ((y - vy) as f32 / vh as f32).clamp(0.02, 0.98)));
+    }
+    if (mask & EDGE_BIT_RIGHT) != 0 && x >= max_x - margin {
+        return Some((Edge::Right, ((y - vy) as f32 / vh as f32).clamp(0.02, 0.98)));
+    }
+    if (mask & EDGE_BIT_TOP) != 0 && y <= vy + margin {
+        return Some((Edge::Top, ((x - vx) as f32 / vw as f32).clamp(0.02, 0.98)));
+    }
+    if (mask & EDGE_BIT_BOTTOM) != 0 && y >= max_y - margin {
+        return Some((Edge::Bottom, ((x - vx) as f32 / vw as f32).clamp(0.02, 0.98)));
+    }
+    None
 }
 
 unsafe extern "C" fn event_tap_callback(
@@ -259,15 +533,67 @@ unsafe extern "C" fn event_tap_callback(
     let captured = state.captured.load(Ordering::Acquire);
 
     if !captured {
-        if matches!(
-            event_type,
-            K_CG_EVENT_MOUSE_MOVED | K_CG_EVENT_LEFT_MOUSE_DRAGGED | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
-        ) {
-            let loc = CGEventGetLocation(event);
-            let _ = state.tx.try_send(CapturedEvent::LocalMouseMove {
-                x: loc.x.round() as i32,
-                y: loc.y.round() as i32,
-            });
+        match event_type {
+            K_CG_EVENT_LEFT_MOUSE_DOWN => {
+                // Baseline sync so we can detect if THIS drag modifies the system drag pasteboard.
+                let pb = state.drag_pb.load(Ordering::Acquire);
+                if !pb.is_null() {
+                    let _ = PasteboardSynchronize(pb);
+                }
+            }
+            K_CG_EVENT_LEFT_MOUSE_DRAGGED => {
+                let loc = CGEventGetLocation(event);
+                let lx = loc.x.round() as i32;
+                let ly = loc.y.round() as i32;
+                if let Some((edge, normalized_pos)) = detect_mac_connected_edge(state, lx, ly, 3) {
+                    let pb = state.drag_pb.load(Ordering::Acquire);
+                    if !pb.is_null() {
+                        let sync_flags = PasteboardSynchronize(pb);
+                        if (sync_flags & K_PASTEBOARD_MODIFIED) != 0 {
+                            let paths = read_drag_pasteboard_files(pb);
+                            if !paths.is_empty() {
+                                let now = now_ms();
+                                let prev = state.last_drag_trigger_ms.swap(now, Ordering::AcqRel);
+                                if now.saturating_sub(prev) >= 350 {
+                                    debug!(
+                                        "macOS Host caught cross-screen file drag on {:?} ({} item(s))",
+                                        edge,
+                                        paths.len()
+                                    );
+                                    state.remote_file_dragging.store(true, Ordering::Release);
+                                    // Cancel local Finder drag animation while keeping physical LButton held.
+                                    MacInjector::post_tagged(CGEventCreateKeyboardEvent(
+                                        null_mut(),
+                                        MAC_KEYCODE_ESCAPE,
+                                        true,
+                                    ));
+                                    MacInjector::post_tagged(CGEventCreateKeyboardEvent(
+                                        null_mut(),
+                                        MAC_KEYCODE_ESCAPE,
+                                        false,
+                                    ));
+                                    let _ = state.tx.try_send(CapturedEvent::EdgeFileDragStart {
+                                        edge,
+                                        normalized_pos,
+                                        paths,
+                                    });
+                                    return null_mut();
+                                }
+                            }
+                        }
+                    }
+                }
+                // Do not emit normal LocalMouseMove while left button is dragging so window drags
+                // to screen edges never accidentally jump across machines.
+            }
+            K_CG_EVENT_MOUSE_MOVED | K_CG_EVENT_RIGHT_MOUSE_DRAGGED => {
+                let loc = CGEventGetLocation(event);
+                let _ = state.tx.try_send(CapturedEvent::LocalMouseMove {
+                    x: loc.x.round() as i32,
+                    y: loc.y.round() as i32,
+                });
+            }
+            _ => {}
         }
         return event;
     }
@@ -286,12 +612,25 @@ unsafe extern "C" fn event_tap_callback(
             }
             null_mut()
         }
-        K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_LEFT_MOUSE_UP => {
+        K_CG_EVENT_LEFT_MOUSE_DOWN => {
             let _ = state
                 .tx
                 .try_send(CapturedEvent::RemoteInput(InputEvent::MouseButton {
                     button: MouseButton::Left,
-                    pressed: event_type == K_CG_EVENT_LEFT_MOUSE_DOWN,
+                    pressed: true,
+                }));
+            null_mut()
+        }
+        K_CG_EVENT_LEFT_MOUSE_UP => {
+            if state.remote_file_dragging.swap(false, Ordering::AcqRel) {
+                let _ = state.tx.try_send(CapturedEvent::EdgeFileDragDrop);
+                return null_mut();
+            }
+            let _ = state
+                .tx
+                .try_send(CapturedEvent::RemoteInput(InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: false,
                 }));
             null_mut()
         }
@@ -351,6 +690,7 @@ unsafe extern "C" fn event_tap_callback(
                 && state.alt_down.load(Ordering::Relaxed)
             {
                 state.captured.store(false, Ordering::Release);
+                state.remote_file_dragging.store(false, Ordering::Release);
                 CGAssociateMouseAndMouseCursorPosition(true);
                 CGDisplayShowCursor(CGMainDisplayID());
                 let _ = state.tx.try_send(CapturedEvent::EmergencyRelease);
@@ -418,6 +758,9 @@ impl InputCaptureHandle for MacCaptureHandle {
 
     fn exit_remote_mode(&self, return_x: i32, return_y: i32) {
         self.state.captured.store(false, Ordering::Release);
+        self.state
+            .remote_file_dragging
+            .store(false, Ordering::Release);
         unsafe {
             CGAssociateMouseAndMouseCursorPosition(true);
             CGWarpMouseCursorPosition(CGPoint {
@@ -432,8 +775,37 @@ impl InputCaptureHandle for MacCaptureHandle {
         self.state.captured.load(Ordering::Acquire)
     }
 
+    fn set_connected_edges(&self, edges: [bool; 4]) {
+        let mut mask = 0u8;
+        if edges[0] {
+            mask |= EDGE_BIT_LEFT;
+        }
+        if edges[1] {
+            mask |= EDGE_BIT_RIGHT;
+        }
+        if edges[2] {
+            mask |= EDGE_BIT_TOP;
+        }
+        if edges[3] {
+            mask |= EDGE_BIT_BOTTOM;
+        }
+        self.state
+            .connected_edges_mask
+            .store(mask, Ordering::Relaxed);
+        refresh_mac_capture_bounds(&self.state);
+    }
+
+    fn set_remote_file_dragging(&self, active: bool) {
+        self.state
+            .remote_file_dragging
+            .store(active, Ordering::Release);
+    }
+
     fn stop(&self) {
         self.state.captured.store(false, Ordering::Release);
+        self.state
+            .remote_file_dragging
+            .store(false, Ordering::Release);
         unsafe {
             CGAssociateMouseAndMouseCursorPosition(true);
             CGDisplayShowCursor(CGMainDisplayID());
@@ -458,6 +830,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         ));
     }
 
+    let s = get_screen_info();
     let (tx, rx) = mpsc::sync_channel(4096);
     let state = Arc::new(MacCaptureState {
         captured: AtomicBool::new(false),
@@ -465,6 +838,14 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         anchor_y: AtomicI32::new(500),
         ctrl_down: AtomicBool::new(false),
         alt_down: AtomicBool::new(false),
+        connected_edges_mask: AtomicU8::new(0),
+        remote_file_dragging: AtomicBool::new(false),
+        last_drag_trigger_ms: AtomicU64::new(0),
+        vx: AtomicI32::new(s.virtual_x),
+        vy: AtomicI32::new(s.virtual_y),
+        vw: AtomicI32::new(s.virtual_width.max(1)),
+        vh: AtomicI32::new(s.virtual_height.max(1)),
+        drag_pb: AtomicPtr::new(null_mut()),
         tap_port: AtomicPtr::new(null_mut()),
         run_loop: AtomicPtr::new(null_mut()),
         tx,
@@ -476,6 +857,17 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
     thread::Builder::new()
         .name("crosslink-macos-eventtap".to_string())
         .spawn(move || unsafe {
+            // Attach to macOS system drag pasteboard for zero-overhead cross-screen file drag.
+            let pb_name = make_cf_string(b"Apple CFPasteboard drag");
+            let mut pb: PasteboardRef = null_mut();
+            if !pb_name.is_null() {
+                if PasteboardCreate(pb_name, &mut pb) == 0 && !pb.is_null() {
+                    let _ = PasteboardSynchronize(pb);
+                    state_thread.drag_pb.store(pb, Ordering::Release);
+                }
+                CFRelease(pb_name);
+            }
+
             let mask: u64 = (1 << K_CG_EVENT_LEFT_MOUSE_DOWN)
                 | (1 << K_CG_EVENT_LEFT_MOUSE_UP)
                 | (1 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
@@ -501,6 +893,10 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 user_info,
             );
             if tap.is_null() {
+                let pb_ptr = state_thread.drag_pb.swap(null_mut(), Ordering::AcqRel);
+                if !pb_ptr.is_null() {
+                    CFRelease(pb_ptr);
+                }
                 let _ = ready_tx.send(Err("CGEventTapCreate returned null".to_string()));
                 return;
             }
@@ -511,7 +907,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
             CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
             CGEventTapEnable(tap, true);
 
-            debug!("macOS CGEventTap active");
+            debug!("macOS CGEventTap & drag pasteboard monitor active");
             let _ = ready_tx.send(Ok(()));
 
             CFRunLoopRun();
@@ -519,6 +915,10 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
             CGEventTapEnable(tap, false);
             CFRelease(source);
             CFRelease(tap);
+            let pb_ptr = state_thread.drag_pb.swap(null_mut(), Ordering::AcqRel);
+            if !pb_ptr.is_null() {
+                CFRelease(pb_ptr);
+            }
         })
         .map_err(|e| InputError::CaptureInit(e.to_string()))?;
 
@@ -536,10 +936,22 @@ struct ClickTracker {
     click_count: i64,
 }
 
+struct CachedMacScreen {
+    info: ScreenInfo,
+    updated_at: Instant,
+}
+
+struct CachedMacCursor {
+    pos: CGPoint,
+    updated_at: Instant,
+}
+
 struct MacInjector {
     pressed_keys: Mutex<HashSet<KeyCode>>,
     pressed_buttons: Mutex<HashSet<MouseButton>>,
     click_tracker: Mutex<ClickTracker>,
+    cached_screen: Mutex<CachedMacScreen>,
+    cached_cursor: Mutex<CachedMacCursor>,
 }
 
 impl MacInjector {
@@ -553,6 +965,65 @@ impl MacInjector {
             CFRelease(ev);
             loc
         }
+    }
+
+    /// Zero-IPC screen bounds lookup on the 1000Hz mouse hot path (refreshed every 2s).
+    fn cached_screen_bounds(&self) -> (f64, f64, f64, f64) {
+        let mut guard = self.cached_screen.lock();
+        if guard.updated_at.elapsed() >= Duration::from_secs(2) {
+            guard.info = get_screen_info();
+            guard.updated_at = Instant::now();
+        }
+        let min_x = guard.info.virtual_x as f64;
+        let min_y = guard.info.virtual_y as f64;
+        let max_x = (guard.info.virtual_x + guard.info.virtual_width - 1) as f64;
+        let max_y = (guard.info.virtual_y + guard.info.virtual_height - 1) as f64;
+        (min_x, min_y, max_x, max_y)
+    }
+
+    fn refresh_screen_info(&self) -> ScreenInfo {
+        let info = get_screen_info();
+        let mut guard = self.cached_screen.lock();
+        guard.info = info.clone();
+        guard.updated_at = Instant::now();
+        info
+    }
+
+    /// Advance cursor position in memory with zero WindowServer IPC during active motion;
+    /// re-sync from OS only if idle for >150ms (e.g. local trackpad took over).
+    fn advance_cursor(&self, dx: i32, dy: i32) -> CGPoint {
+        let (min_x, min_y, max_x, max_y) = self.cached_screen_bounds();
+        let mut guard = self.cached_cursor.lock();
+        let base = if guard.updated_at.elapsed() < Duration::from_millis(150) {
+            guard.pos
+        } else {
+            Self::current_cursor_pos()
+        };
+        let next = CGPoint {
+            x: (base.x + dx as f64).clamp(min_x, max_x),
+            y: (base.y + dy as f64).clamp(min_y, max_y),
+        };
+        guard.pos = next;
+        guard.updated_at = Instant::now();
+        next
+    }
+
+    fn current_or_cached_cursor(&self) -> CGPoint {
+        let mut guard = self.cached_cursor.lock();
+        if guard.updated_at.elapsed() < Duration::from_millis(150) {
+            guard.pos
+        } else {
+            let live = Self::current_cursor_pos();
+            guard.pos = live;
+            guard.updated_at = Instant::now();
+            live
+        }
+    }
+
+    fn set_cached_cursor(&self, pos: CGPoint) {
+        let mut guard = self.cached_cursor.lock();
+        guard.pos = pos;
+        guard.updated_at = Instant::now();
     }
 
     fn active_modifier_flags(&self) -> u64 {
@@ -602,16 +1073,7 @@ impl InputInjector for MacInjector {
     fn inject(&self, event: InputEvent, swap_ctrl_meta: bool) -> Result<(), InputError> {
         match event {
             InputEvent::MouseMoveRel { dx, dy } => {
-                let screen = get_screen_info();
-                let cur = Self::current_cursor_pos();
-                let min_x = screen.virtual_x as f64;
-                let min_y = screen.virtual_y as f64;
-                let max_x = (screen.virtual_x + screen.virtual_width - 1) as f64;
-                let max_y = (screen.virtual_y + screen.virtual_height - 1) as f64;
-                let pos = CGPoint {
-                    x: (cur.x + dx as f64).clamp(min_x, max_x),
-                    y: (cur.y + dy as f64).clamp(min_y, max_y),
-                };
+                let pos = self.advance_cursor(dx, dy);
                 let (ev_type, btn_num) = {
                     let btns = self.pressed_buttons.lock();
                     if btns.contains(&MouseButton::Left) {
@@ -634,13 +1096,12 @@ impl InputInjector for MacInjector {
                 Ok(())
             }
             InputEvent::MouseMoveAbs { norm_x, norm_y } => {
-                let screen = get_screen_info();
+                let (min_x, min_y, max_x, max_y) = self.cached_screen_bounds();
                 let pos = CGPoint {
-                    x: screen.virtual_x as f64
-                        + (norm_x.clamp(0.0, 1.0) as f64 * screen.virtual_width as f64),
-                    y: screen.virtual_y as f64
-                        + (norm_y.clamp(0.0, 1.0) as f64 * screen.virtual_height as f64),
+                    x: min_x + (norm_x.clamp(0.0, 1.0) as f64 * (max_x - min_x + 1.0)),
+                    y: min_y + (norm_y.clamp(0.0, 1.0) as f64 * (max_y - min_y + 1.0)),
                 };
+                self.set_cached_cursor(pos);
                 let flags = self.active_modifier_flags();
                 unsafe {
                     Self::post_tagged_with_flags(
@@ -659,7 +1120,7 @@ impl InputInjector for MacInjector {
                         g.remove(&button);
                     }
                 }
-                let pos = Self::current_cursor_pos();
+                let pos = self.current_or_cached_cursor();
                 let click_state = {
                     let mut tr = self.click_tracker.lock();
                     if pressed {
@@ -750,18 +1211,20 @@ impl InputInjector for MacInjector {
     }
 
     fn warp_to_edge(&self, edge: Edge, normalized_pos: f32) -> Result<(i32, i32), InputError> {
-        let screen = get_screen_info();
+        let screen = self.refresh_screen_info();
         let (x, y) = edge_entry_coords(&screen, edge, normalized_pos);
         self.warp_to(x, y)?;
         Ok((x, y))
     }
 
     fn warp_to(&self, x: i32, y: i32) -> Result<(), InputError> {
+        let pos = CGPoint {
+            x: x as f64,
+            y: y as f64,
+        };
+        self.set_cached_cursor(pos);
         unsafe {
-            CGWarpMouseCursorPosition(CGPoint {
-                x: x as f64,
-                y: y as f64,
-            });
+            CGWarpMouseCursorPosition(pos);
         }
         Ok(())
     }
@@ -776,7 +1239,7 @@ impl InputInjector for MacInjector {
             }
         }
         let buttons: Vec<MouseButton> = self.pressed_buttons.lock().drain().collect();
-        let pos = Self::current_cursor_pos();
+        let pos = self.current_or_cached_cursor();
         for b in buttons {
             let (ev_type, num) = match b {
                 MouseButton::Left => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
@@ -793,19 +1256,28 @@ impl InputInjector for MacInjector {
     }
 
     fn screen_info(&self) -> ScreenInfo {
-        get_screen_info()
+        self.refresh_screen_info()
     }
 }
 
 pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
+    let initial_pos = MacInjector::current_cursor_pos();
     Ok(Box::new(MacInjector {
         pressed_keys: Mutex::new(HashSet::new()),
         pressed_buttons: Mutex::new(HashSet::new()),
         click_tracker: Mutex::new(ClickTracker {
             last_time: None,
-            last_pos: CGPoint { x: 0.0, y: 0.0 },
+            last_pos: initial_pos,
             last_button: None,
-            click_count: 1,
+            click_count: 0,
+        }),
+        cached_screen: Mutex::new(CachedMacScreen {
+            info: get_screen_info(),
+            updated_at: Instant::now(),
+        }),
+        cached_cursor: Mutex::new(CachedMacCursor {
+            pos: initial_pos,
+            updated_at: Instant::now(),
         }),
     }))
 }

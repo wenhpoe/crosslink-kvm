@@ -4,30 +4,32 @@ pub mod topology;
 
 use crate::config::{generate_pin, AppConfig, GridPos};
 use crate::state::{
-    ClipboardEntryKind, ClipboardHistoryEntry, ConnectedPeerInfo, DiscoveredPeerInfo, EngineEvent,
-    EngineSnapshot, LogEntry,
+    ActiveFileDragInfo, ClipboardEntryKind, ClipboardHistoryEntry, ConnectedPeerInfo,
+    DiscoveredPeerInfo, EngineEvent, EngineSnapshot, LogEntry,
 };
 use crate::topology::{detect_edge_hit, reentry_coords, TopologyMap, HOST_NODE_ID};
 use chrono::Local;
 use crosslink_clipboard::{ClipboardManager, ClipboardOptions, LocalClipboardItem};
 use crosslink_input::{
-    check_platform_diagnostics, create_injector, edge_entry_coords, get_screen_info,
-    start_capture, CapturedEvent, InputCaptureHandle,
+    check_platform_diagnostics, create_injector, edge_entry_coords, focus_window_under_cursor,
+    get_screen_info, is_cursor_over_desktop, start_capture, CapturedEvent, InputCaptureHandle,
+    InputInjector,
 };
 use crosslink_net::crypto::compute_fingerprint;
 use crosslink_net::discovery::{local_lan_ipv4, DiscoveryService};
 use crosslink_net::transfer::{
-    build_file_offers, collect_transfer_entries, receive_files, send_files, TransferDirection,
-    TransferProgress, TransferStatus,
+    build_file_offers, collect_transfer_entries, receive_bulk_item, send_clipboard_image_bulk,
+    send_files, BulkReceivedItem, TransferDirection, TransferProgress, TransferStatus,
 };
-use crosslink_net::{accept_handshake, connect_handshake};
+use crosslink_net::{accept_handshake, connect_handshake, UdpFastClient, UdpFastHost, UdpPeerHandle};
 use crosslink_protocol::{
     ChannelKind, ClipboardPayload, ControlMessage, DeviceIdentity, DeviceRole, DiscoveryBeacon,
-    Edge, InputEvent, OsKind, ScreenInfo, TopologyDeviceSnapshot, PROTOCOL_VERSION,
+    Edge, FileDropBehavior, InputEvent, KeyCode, OsKind, ScreenInfo, TopologyDeviceSnapshot,
+    PROTOCOL_VERSION,
 };
 use parking_lot::RwLock;
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +37,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+const CLIPBOARD_IMAGE_BULK_THRESHOLD: usize = 64 * 1024;
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -47,10 +51,20 @@ fn now_hms() -> String {
     Local::now().format("%H:%M:%S").to_string()
 }
 
-struct BulkSendJob {
-    transfer_id: String,
-    entries: Vec<(String, PathBuf, u64)>,
-    set_clipboard_on_complete: bool,
+#[derive(Clone)]
+enum BulkSendJob {
+    Files {
+        transfer_id: String,
+        entries: Vec<(String, PathBuf, u64)>,
+        drop_behavior: FileDropBehavior,
+    },
+    ClipboardImage {
+        origin_device_id: String,
+        content_hash: [u8; 32],
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+    },
 }
 
 struct PeerHandle {
@@ -60,7 +74,46 @@ struct PeerHandle {
     rtt_ms: Option<u64>,
     control_tx: mpsc::Sender<ControlMessage>,
     bulk_tx: Option<mpsc::Sender<BulkSendJob>>,
+    udp_peer: Option<Arc<UdpPeerHandle>>,
     shutdown_tx: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct OutgoingFileDrag {
+    transfer_id: String,
+    target_device_id: String,
+    target_device_name: String,
+    file_count: u32,
+    summary: String,
+    total_bytes: u64,
+    transferred_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct IncomingFileDrag {
+    transfer_id: String,
+    host_name: String,
+    file_count: u32,
+    summary: String,
+    total_bytes: u64,
+    transferred_bytes: u64,
+    dropped: bool,
+    cancelled: bool,
+    saved_paths: Option<(PathBuf, Vec<PathBuf>)>,
+}
+
+/// Thread-local cache inside `crosslink-host-router` so high-frequency `MouseMoveRel`
+/// events bypass `RwLock` and `ScreenInfo` clones completely.
+struct HotRemoteState {
+    version: u64,
+    device_id: String,
+    os: OsKind,
+    screen: ScreenInfo,
+    cursor_x: i32,
+    cursor_y: i32,
+    control_tx: mpsc::Sender<ControlMessage>,
+    udp_peer: Option<Arc<UdpPeerHandle>>,
+    swap_macos: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -91,13 +144,17 @@ struct RuntimeInner {
     client_active_focus_id: Option<String>,
     client_control_tx: Option<mpsc::Sender<ControlMessage>>,
     client_bulk_tx: Option<mpsc::Sender<BulkSendJob>>,
+    client_udp_active: bool,
     peers: HashMap<String, PeerHandle>,
     topology: TopologyMap,
     pending_offers: HashMap<String, Vec<(String, PathBuf, u64)>>,
+    outgoing_file_drag: Option<OutgoingFileDrag>,
+    incoming_file_drag: Option<IncomingFileDrag>,
     transfers: HashMap<String, TransferProgress>,
     clipboard_history: VecDeque<ClipboardHistoryEntry>,
     logs: VecDeque<LogEntry>,
     capture_handle: Option<Arc<Box<dyn InputCaptureHandle>>>,
+    udp_host: Option<Arc<UdpFastHost>>,
     session_shutdown: Option<watch::Sender<bool>>,
 }
 
@@ -105,8 +162,11 @@ pub struct KvmEngine {
     inner: Arc<RwLock<RuntimeInner>>,
     clipboard: Arc<ClipboardManager>,
     discovery: RwLock<Option<DiscoveryService>>,
+    client_injector: RwLock<Option<Arc<Box<dyn InputInjector>>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     clipboard_seq: Arc<AtomicU64>,
+    paused_atomic: Arc<AtomicBool>,
+    hot_state_version: Arc<AtomicU64>,
     services_started: AtomicBool,
 }
 
@@ -146,13 +206,17 @@ impl KvmEngine {
             client_active_focus_id: None,
             client_control_tx: None,
             client_bulk_tx: None,
+            client_udp_active: false,
             peers: HashMap::new(),
             topology,
             pending_offers: HashMap::new(),
+            outgoing_file_drag: None,
+            incoming_file_drag: None,
             transfers: HashMap::new(),
             clipboard_history: VecDeque::with_capacity(32),
             logs: VecDeque::with_capacity(120),
             capture_handle: None,
+            udp_host: None,
             session_shutdown: None,
         }));
 
@@ -160,8 +224,11 @@ impl KvmEngine {
             inner,
             clipboard,
             discovery: RwLock::new(None),
+            client_injector: RwLock::new(None),
             events_tx,
             clipboard_seq: Arc::new(AtomicU64::new(1)),
+            paused_atomic: Arc::new(AtomicBool::new(false)),
+            hot_state_version: Arc::new(AtomicU64::new(1)),
             services_started: AtomicBool::new(false),
         });
 
@@ -297,11 +364,50 @@ impl KvmEngine {
                     grid_pos,
                     rtt_ms: p.rtt_ms,
                     has_bulk_channel: p.bulk_tx.is_some(),
+                    udp_fast_lane_active: p
+                        .udp_peer
+                        .as_ref()
+                        .map(|u| u.is_active())
+                        .unwrap_or(false),
                     is_focused,
                 }
             })
             .collect();
         peers.sort_by(|a, b| a.device_name.cmp(&b.device_name));
+
+        let udp_fast_lane_active = match g.role {
+            DeviceRole::Host => peers.iter().any(|p| p.udp_fast_lane_active),
+            DeviceRole::Client => g.client_udp_active,
+            DeviceRole::Stopped => false,
+        };
+
+        let active_file_drag = if let Some(ref d) = g.outgoing_file_drag {
+            Some(ActiveFileDragInfo {
+                transfer_id: d.transfer_id.clone(),
+                peer_name: d.target_device_name.clone(),
+                direction: "outgoing".to_string(),
+                file_count: d.file_count,
+                summary: d.summary.clone(),
+                total_bytes: d.total_bytes,
+                transferred_bytes: d.transferred_bytes,
+            })
+        } else if let Some(ref d) = g.incoming_file_drag {
+            if !d.cancelled {
+                Some(ActiveFileDragInfo {
+                    transfer_id: d.transfer_id.clone(),
+                    peer_name: d.host_name.clone(),
+                    direction: "incoming".to_string(),
+                    file_count: d.file_count,
+                    summary: d.summary.clone(),
+                    total_bytes: d.total_bytes,
+                    transferred_bytes: d.transferred_bytes,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let topology_devices: Vec<TopologyDeviceSnapshot> = match g.role {
             DeviceRole::Host => Self::build_host_topology_devices(&g, &local_ip),
@@ -341,6 +447,8 @@ impl KvmEngine {
             active_focus_device_name: active_name,
             client_connected_host: g.client_connected_host.clone(),
             client_status_message: g.client_status_message.clone(),
+            udp_fast_lane_active,
+            active_file_drag,
             peers,
             topology_devices,
             discovered,
@@ -484,8 +592,28 @@ impl KvmEngine {
         )
     }
 
+    fn bump_hot_version(&self) {
+        self.hot_state_version.fetch_add(1, Ordering::Release);
+    }
+
+    fn sync_connected_edges(&self) {
+        let g = self.inner.read();
+        if let Some(cap) = &g.capture_handle {
+            let edges = [
+                g.topology.neighbor_of(HOST_NODE_ID, Edge::Left).is_some(),
+                g.topology.neighbor_of(HOST_NODE_ID, Edge::Right).is_some(),
+                g.topology.neighbor_of(HOST_NODE_ID, Edge::Top).is_some(),
+                g.topology.neighbor_of(HOST_NODE_ID, Edge::Bottom).is_some(),
+            ];
+            cap.set_connected_edges(edges);
+        }
+    }
+
     /// Stop active Host or Client session cleanly.
     pub async fn stop(self: &Arc<Self>) {
+        self.paused_atomic.store(false, Ordering::Release);
+        self.bump_hot_version();
+        *self.client_injector.write() = None;
         {
             let mut g = self.inner.write();
             if let Some(tx) = g.session_shutdown.take() {
@@ -493,6 +621,9 @@ impl KvmEngine {
             }
             if let Some(cap) = g.capture_handle.take() {
                 cap.stop();
+            }
+            if let Some(udp) = g.udp_host.take() {
+                udp.stop();
             }
             for (_, peer) in g.peers.drain() {
                 let _ = peer.shutdown_tx.send(true);
@@ -506,9 +637,12 @@ impl KvmEngine {
                 .unwrap_or(GridPos { x: 0, y: 0 });
             g.topology = TopologyMap::new_with_host_pos(host_screen, saved_host_pos);
             g.active_target = ActiveTarget::Local;
+            g.outgoing_file_drag = None;
+            g.incoming_file_drag = None;
             g.client_connected_host = None;
             g.client_host_device_id = None;
             g.client_is_focused = false;
+            g.client_udp_active = false;
             g.client_topology_devices.clear();
             g.client_active_focus_id = None;
             g.client_control_tx = None;
@@ -535,9 +669,41 @@ impl KvmEngine {
             start_capture().map_err(|e| format!("无法启动本机输入捕获: {e}"))?;
         let capture_arc = Arc::new(capture_handle);
 
+        // Bind encrypted UDP Fast-Lane on the same port number (UDP/TCP namespaces are independent).
+        let rt_for_udp = tokio::runtime::Handle::current();
+        let eng_for_udp = self.clone();
+        let udp_host = match UdpFastHost::bind(port, move |peer_id| {
+            let eng = eng_for_udp.clone();
+            rt_for_udp.spawn(async move {
+                let peer_name = eng
+                    .inner
+                    .read()
+                    .peers
+                    .get(&peer_id)
+                    .map(|p| p.identity.device_name.clone())
+                    .unwrap_or(peer_id);
+                eng.push_log(
+                    "info",
+                    format!("已激活与 {peer_name} 的加密 UDP 超低延迟鼠标快车道"),
+                );
+                eng.emit_snapshot().await;
+            });
+        }) {
+            Ok(h) => Some(Arc::new(h)),
+            Err(err) => {
+                self.push_log(
+                    "warn",
+                    format!("UDP 快车道绑定端口 {port} 失败（将自动使用 TCP 传输）: {err}"),
+                );
+                None
+            }
+        };
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let local_screen = get_screen_info();
 
+        self.paused_atomic.store(false, Ordering::Release);
+        self.bump_hot_version();
         {
             let mut g = self.inner.write();
             g.role = DeviceRole::Host;
@@ -552,14 +718,16 @@ impl KvmEngine {
             g.topology = TopologyMap::new_with_host_pos(local_screen, saved_host_pos);
             g.active_target = ActiveTarget::Local;
             g.capture_handle = Some(capture_arc.clone());
+            g.udp_host = udp_host;
             g.session_shutdown = Some(shutdown_tx);
             g.config.preferred_role = DeviceRole::Host;
             let _ = g.config.save();
         }
+        self.sync_connected_edges();
         self.refresh_beacon();
         self.push_log(
             "info",
-            format!("已启动主控模式（端口 {port}），等待局域网设备连接"),
+            format!("已启动主控模式（端口 {port}，含加密 UDP 快车道与跨屏文件拖拽）"),
         );
         self.emit_snapshot().await;
 
@@ -592,7 +760,7 @@ impl KvmEngine {
             }
         });
 
-        // 2. Spawn native capture consumer & edge-crossing router thread
+        // 2. Spawn native capture consumer & lock-free coalesced edge-crossing router thread
         let engine_cap = self.clone();
         let cap_shutdown = shutdown_rx;
         let rt_handle = tokio::runtime::Handle::current();
@@ -601,24 +769,54 @@ impl KvmEngine {
             .spawn(move || {
                 let mut edge_dwell: Option<(Edge, Instant)> = None;
                 let mut last_switch_time = Instant::now() - Duration::from_secs(5);
+                let mut hot_remote: Option<HotRemoteState> = None;
+                let mut pending_evt: Option<CapturedEvent> = None;
 
                 loop {
                     if *cap_shutdown.borrow() {
                         break;
                     }
-                    match event_rx.recv_timeout(Duration::from_millis(25)) {
-                        Ok(evt) => {
-                            engine_cap.process_host_captured_event(
-                                evt,
-                                &capture_arc,
-                                &mut edge_dwell,
-                                &mut last_switch_time,
-                                &rt_handle,
-                            );
+                    let evt = if let Some(p) = pending_evt.take() {
+                        p
+                    } else {
+                        match event_rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(e) => e,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
+                    };
+
+                    // Coalesce consecutive queued MouseMoveRel deltas into a single ultra-low-latency packet.
+                    let evt = match evt {
+                        CapturedEvent::RemoteInput(InputEvent::MouseMoveRel { mut dx, mut dy }) => {
+                            while let Ok(next) = event_rx.try_recv() {
+                                match next {
+                                    CapturedEvent::RemoteInput(InputEvent::MouseMoveRel {
+                                        dx: ndx,
+                                        dy: ndy,
+                                    }) => {
+                                        dx += ndx;
+                                        dy += ndy;
+                                    }
+                                    other => {
+                                        pending_evt = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            CapturedEvent::RemoteInput(InputEvent::MouseMoveRel { dx, dy })
+                        }
+                        other => other,
+                    };
+
+                    engine_cap.process_host_captured_event(
+                        evt,
+                        &capture_arc,
+                        &mut edge_dwell,
+                        &mut last_switch_time,
+                        &mut hot_remote,
+                        &rt_handle,
+                    );
                 }
             })
             .map_err(|e| format!("无法启动事件路由线程: {e}"))?;
@@ -661,7 +859,15 @@ impl KvmEngine {
                     g.config.peer_positions.insert(peer_id.clone(), assigned);
                     let _ = g.config.save();
 
+                    let udp_peer = g
+                        .udp_host
+                        .as_ref()
+                        .map(|h| h.register_peer(peer_id.clone(), conn.udp_keys));
+
                     if let Some(old) = g.peers.remove(&peer_id) {
+                        if let (Some(ref h), Some(ref u)) = (&g.udp_host, &old.udp_peer) {
+                            h.unregister_peer(&u.token);
+                        }
                         let _ = old.shutdown_tx.send(true);
                     }
                     g.peers.insert(
@@ -673,10 +879,13 @@ impl KvmEngine {
                             rtt_ms: None,
                             control_tx: ctrl_tx.clone(),
                             bulk_tx: None,
+                            udp_peer,
                             shutdown_tx: peer_shutdown_tx,
                         },
                     );
                 }
+                self.bump_hot_version();
+                self.sync_connected_edges();
 
                 self.push_log(
                     "info",
@@ -691,25 +900,53 @@ impl KvmEngine {
                 self.broadcast_topology_sync();
                 self.emit_snapshot().await;
 
-                // Writer task
+                // Writer task with automatic MouseMoveRel delta coalescing (safety net when using TCP)
                 let mut writer = conn.writer;
                 let mut w_shutdown = peer_shutdown_rx.clone();
                 tokio::spawn(async move {
+                    let mut pending: Option<ControlMessage> = None;
                     loop {
-                        tokio::select! {
-                            _ = w_shutdown.changed() => {
-                                if *w_shutdown.borrow() { break; }
+                        let first = if let Some(m) = pending.take() {
+                            m
+                        } else {
+                            tokio::select! {
+                                _ = w_shutdown.changed() => {
+                                    if *w_shutdown.borrow() { break; }
+                                    continue;
+                                }
+                                msg = ctrl_rx.recv() => {
+                                    match msg {
+                                        Some(m) => m,
+                                        None => break,
+                                    }
+                                }
                             }
-                            msg = ctrl_rx.recv() => {
-                                match msg {
-                                    Some(m) => {
-                                        if writer.send(&m).await.is_err() {
+                        };
+
+                        let to_send = match first {
+                            ControlMessage::Input(InputEvent::MouseMoveRel { mut dx, mut dy }) => {
+                                while let Ok(next) = ctrl_rx.try_recv() {
+                                    match next {
+                                        ControlMessage::Input(InputEvent::MouseMoveRel {
+                                            dx: ndx,
+                                            dy: ndy,
+                                        }) => {
+                                            dx += ndx;
+                                            dy += ndy;
+                                        }
+                                        other => {
+                                            pending = Some(other);
                                             break;
                                         }
                                     }
-                                    None => break,
                                 }
+                                ControlMessage::Input(InputEvent::MouseMoveRel { dx, dy })
                             }
+                            other => other,
+                        };
+
+                        if writer.send(&to_send).await.is_err() {
+                            break;
                         }
                     }
                 });
@@ -772,20 +1009,45 @@ impl KvmEngine {
                 let peer_name_send = peer_name.clone();
                 tokio::spawn(async move {
                     while let Some(job) = bulk_rx.recv().await {
-                        let eng_prog = eng_send.clone();
-                        let res = send_files(
-                            &mut bulk_writer,
-                            job.transfer_id.clone(),
-                            peer_name_send.clone(),
-                            &job.entries,
-                            job.set_clipboard_on_complete,
-                            move |progress| {
-                                eng_prog.record_transfer_progress(progress);
-                            },
-                        )
-                        .await;
+                        let res = match job {
+                            BulkSendJob::Files {
+                                transfer_id,
+                                entries,
+                                drop_behavior,
+                            } => {
+                                let eng_prog = eng_send.clone();
+                                send_files(
+                                    &mut bulk_writer,
+                                    transfer_id,
+                                    peer_name_send.clone(),
+                                    &entries,
+                                    drop_behavior,
+                                    move |progress| {
+                                        eng_prog.record_transfer_progress(progress);
+                                    },
+                                )
+                                .await
+                            }
+                            BulkSendJob::ClipboardImage {
+                                origin_device_id,
+                                content_hash,
+                                width,
+                                height,
+                                png_bytes,
+                            } => {
+                                send_clipboard_image_bulk(
+                                    &mut bulk_writer,
+                                    origin_device_id,
+                                    content_hash,
+                                    width,
+                                    height,
+                                    png_bytes,
+                                )
+                                .await
+                            }
+                        };
                         if let Err(err) = res {
-                            eng_send.push_log("error", format!("向 {peer_name_send} 发送文件失败: {err}"));
+                            eng_send.push_log("error", format!("向 {peer_name_send} 传输 Bulk 数据失败: {err}"));
                             break;
                         }
                     }
@@ -796,7 +1058,7 @@ impl KvmEngine {
                 loop {
                     let dest_dir = PathBuf::from(self.inner.read().config.receive_dir.clone());
                     let eng_prog = self.clone();
-                    match receive_files(
+                    match receive_bulk_item(
                         &mut bulk_reader,
                         peer_name.clone(),
                         &dest_dir,
@@ -806,15 +1068,82 @@ impl KvmEngine {
                     )
                     .await
                     {
-                        Ok((saved_paths, set_cb)) => {
+                        Ok(BulkReceivedItem::Files {
+                            transfer_id: _,
+                            saved_paths,
+                            drop_behavior,
+                        }) => {
                             self.push_log(
                                 "info",
                                 format!("已接收来自 {peer_name} 的 {} 个文件", saved_paths.len()),
                             );
-                            if set_cb && !saved_paths.is_empty() {
+                            if matches!(
+                                drop_behavior,
+                                FileDropBehavior::SetClipboard | FileDropBehavior::CrossScreenDrop
+                            ) && !saved_paths.is_empty()
+                            {
                                 let _ = self.clipboard.write_remote_files(&saved_paths);
                             }
                             self.emit_snapshot().await;
+                        }
+                        Ok(BulkReceivedItem::ClipboardImage {
+                            origin_device_id,
+                            content_hash,
+                            width,
+                            height,
+                            png_bytes,
+                        }) => {
+                            self.apply_incoming_clipboard(
+                                &peer_id,
+                                &peer_name,
+                                content_hash,
+                                ClipboardPayload::ImagePng {
+                                    width,
+                                    height,
+                                    data: png_bytes.clone(),
+                                },
+                                true,
+                            )
+                            .await;
+                            // Relay large screenshot to all OTHER connected clients via Bulk channel.
+                            let other_targets: Vec<(
+                                Option<mpsc::Sender<BulkSendJob>>,
+                                mpsc::Sender<ControlMessage>,
+                            )> = {
+                                let g = self.inner.read();
+                                g.peers
+                                    .iter()
+                                    .filter(|(id, _)| id.as_str() != peer_id)
+                                    .map(|(_, p)| (p.bulk_tx.clone(), p.control_tx.clone()))
+                                    .collect()
+                            };
+                            let seq = self.clipboard_seq.fetch_add(1, Ordering::Relaxed);
+                            for (btx, ctx) in other_targets {
+                                if let Some(tx) = btx {
+                                    let _ = tx
+                                        .send(BulkSendJob::ClipboardImage {
+                                            origin_device_id: origin_device_id.clone(),
+                                            content_hash,
+                                            width,
+                                            height,
+                                            png_bytes: png_bytes.clone(),
+                                        })
+                                        .await;
+                                } else {
+                                    let _ = ctx
+                                        .send(ControlMessage::ClipboardSync {
+                                            seq,
+                                            origin_device_id: origin_device_id.clone(),
+                                            content_hash,
+                                            payload: ClipboardPayload::ImagePng {
+                                                width,
+                                                height,
+                                                data: png_bytes.clone(),
+                                            },
+                                        })
+                                        .await;
+                                }
+                            }
                         }
                         Err(_) => break,
                     }
@@ -838,6 +1167,7 @@ impl KvmEngine {
                     }
                     g.topology.update_client_screen(peer_id, screen);
                 }
+                self.bump_hot_version();
                 self.broadcast_topology_sync();
                 self.emit_snapshot().await;
             }
@@ -896,10 +1226,10 @@ impl KvmEngine {
                     .and_then(|p| p.bulk_tx.clone());
                 if let (Some(entries), Some(tx)) = (entries, bulk_tx) {
                     let _ = tx
-                        .send(BulkSendJob {
+                        .send(BulkSendJob::Files {
                             transfer_id,
                             entries,
-                            set_clipboard_on_complete: true,
+                            drop_behavior: FileDropBehavior::SetClipboard,
                         })
                         .await;
                 }
@@ -925,9 +1255,19 @@ impl KvmEngine {
         let (cap_opt, screen) = {
             let mut g = self.inner.write();
             if let Some(peer) = g.peers.remove(peer_id) {
+                if let (Some(ref h), Some(ref u)) = (&g.udp_host, &peer.udp_peer) {
+                    h.unregister_peer(&u.token);
+                }
                 let _ = peer.shutdown_tx.send(true);
             }
             g.topology.remove_client(peer_id);
+            if g.outgoing_file_drag
+                .as_ref()
+                .map(|d| d.target_device_id.as_str() == peer_id)
+                .unwrap_or(false)
+            {
+                g.outgoing_file_drag = None;
+            }
             if matches!(&g.active_target, ActiveTarget::Remote { device_id, .. } if device_id == peer_id)
             {
                 g.active_target = ActiveTarget::Local;
@@ -935,6 +1275,8 @@ impl KvmEngine {
             }
             (g.capture_handle.clone(), g.local_screen.clone())
         };
+        self.bump_hot_version();
+        self.sync_connected_edges();
 
         if need_recover {
             if let Some(cap) = cap_opt {
@@ -956,11 +1298,14 @@ impl KvmEngine {
         capture: &Arc<Box<dyn InputCaptureHandle>>,
         edge_dwell: &mut Option<(Edge, Instant)>,
         last_switch_time: &mut Instant,
+        hot_remote: &mut Option<HotRemoteState>,
         rt: &tokio::runtime::Handle,
     ) {
         match evt {
             CapturedEvent::EmergencyRelease => {
-                let prev_tx = {
+                *hot_remote = None;
+                self.bump_hot_version();
+                let (prev_tx, cancelled_drag_id) = {
                     let mut g = self.inner.write();
                     let tx = match &g.active_target {
                         ActiveTarget::Remote { device_id, .. } => {
@@ -968,8 +1313,9 @@ impl KvmEngine {
                         }
                         ActiveTarget::Local => None,
                     };
+                    let drag_id = g.outgoing_file_drag.take().map(|d| d.transfer_id);
                     g.active_target = ActiveTarget::Local;
-                    tx
+                    (tx, drag_id)
                 };
                 let screen = self.inner.read().local_screen.clone();
                 capture.exit_remote_mode(
@@ -977,6 +1323,9 @@ impl KvmEngine {
                     screen.virtual_y + screen.virtual_height / 2,
                 );
                 if let Some(tx) = prev_tx {
+                    if let Some(transfer_id) = cancelled_drag_id {
+                        let _ = tx.try_send(ControlMessage::FileDragCancel { transfer_id });
+                    }
                     let _ = tx.try_send(ControlMessage::Input(InputEvent::ReleaseAll));
                     let _ = tx.try_send(ControlMessage::Leave);
                 }
@@ -989,23 +1338,234 @@ impl KvmEngine {
                     }
                 });
             }
+            CapturedEvent::EdgeFileDragStart {
+                edge,
+                normalized_pos,
+                paths,
+            } => {
+                if self.paused_atomic.load(Ordering::Relaxed) {
+                    capture.set_remote_file_dragging(false);
+                    return;
+                }
+                let Ok(entries) = collect_transfer_entries(&paths) else {
+                    capture.set_remote_file_dragging(false);
+                    return;
+                };
+                if entries.is_empty() {
+                    capture.set_remote_file_dragging(false);
+                    return;
+                }
+
+                let (offers, total_bytes) = build_file_offers(&entries);
+                let file_count = entries.len() as u32;
+                let names = offers
+                    .iter()
+                    .take(2)
+                    .map(|f| f.relative_path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let summary = if offers.len() > 2 {
+                    format!("{names} 等 {} 个文件", offers.len())
+                } else {
+                    names
+                };
+                let transfer_id = Uuid::new_v4().to_string();
+
+                let setup = {
+                    let mut g = self.inner.write();
+                    if let Some(neighbor) = g.topology.neighbor_of(HOST_NODE_ID, edge) {
+                        let target_id = neighbor.device_id.clone();
+                        let host_screen = g.local_screen.clone();
+                        if let Some(peer) = g.peers.get(&target_id) {
+                            let peer_screen = peer.screen.clone();
+                            let peer_name = peer.identity.device_name.clone();
+                            let peer_os = peer.identity.os;
+                            let ctrl_tx = peer.control_tx.clone();
+                            let bulk_tx = peer.bulk_tx.clone();
+                            let udp_peer = peer.udp_peer.clone();
+                            let (cx, cy) =
+                                edge_entry_coords(&peer_screen, edge.opposite(), normalized_pos);
+                            let dead_zone = g.config.corner_dead_zone_px;
+                            let swap_macos = g.config.swap_ctrl_meta_for_macos;
+
+                            g.active_target = ActiveTarget::Remote {
+                                device_id: target_id.clone(),
+                                device_name: peer_name.clone(),
+                                os: peer_os,
+                                screen: peer_screen.clone(),
+                                cursor_x: cx,
+                                cursor_y: cy,
+                            };
+                            g.outgoing_file_drag = Some(OutgoingFileDrag {
+                                transfer_id: transfer_id.clone(),
+                                target_device_id: target_id.clone(),
+                                target_device_name: peer_name.clone(),
+                                file_count,
+                                summary: summary.clone(),
+                                total_bytes,
+                                transferred_bytes: 0,
+                            });
+                            Some((
+                                target_id,
+                                peer_name,
+                                peer_os,
+                                peer_screen,
+                                cx,
+                                cy,
+                                ctrl_tx,
+                                bulk_tx,
+                                udp_peer,
+                                host_screen,
+                                dead_zone,
+                                swap_macos,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                let Some((
+                    target_id,
+                    peer_name,
+                    peer_os,
+                    peer_screen,
+                    cx,
+                    cy,
+                    ctrl_tx,
+                    bulk_tx,
+                    udp_peer,
+                    host_screen,
+                    _dead_zone,
+                    swap_macos,
+                )) = setup
+                else {
+                    capture.set_remote_file_dragging(false);
+                    return;
+                };
+
+                let Some(bulk_tx) = bulk_tx else {
+                    self.inner.write().outgoing_file_drag = None;
+                    self.inner.write().active_target = ActiveTarget::Local;
+                    capture.set_remote_file_dragging(false);
+                    self.push_log(
+                        "warn",
+                        format!("跨屏拖拽失败：{peer_name} 的文件传输通道尚未就绪"),
+                    );
+                    return;
+                };
+
+                let ver = self.hot_state_version.fetch_add(1, Ordering::AcqRel) + 1;
+                *hot_remote = Some(HotRemoteState {
+                    version: ver,
+                    device_id: target_id,
+                    os: peer_os,
+                    screen: peer_screen,
+                    cursor_x: cx,
+                    cursor_y: cy,
+                    control_tx: ctrl_tx.clone(),
+                    udp_peer,
+                    swap_macos,
+                });
+                *edge_dwell = None;
+                *last_switch_time = Instant::now();
+
+                // Enter remote mode so the user smoothly glides across the remote screen while holding LButton.
+                let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
+                let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
+                capture.enter_remote_mode(anchor_x, anchor_y);
+
+                let _ = ctrl_tx.try_send(ControlMessage::FileDragStart {
+                    transfer_id: transfer_id.clone(),
+                    files: offers,
+                    total_bytes,
+                    edge: edge.opposite(),
+                    normalized_pos,
+                });
+
+                self.record_transfer_progress(TransferProgress {
+                    transfer_id: transfer_id.clone(),
+                    peer_name: peer_name.clone(),
+                    direction: TransferDirection::Send,
+                    status: TransferStatus::InProgress,
+                    current_file: entries[0].0.clone(),
+                    completed_files: 0,
+                    total_files: file_count,
+                    transferred_bytes: 0,
+                    total_bytes,
+                    saved_paths: Vec::new(),
+                    error: None,
+                });
+
+                // Immediately pre-stream files over BulkTransfer while the user moves to their drop target!
+                let tid_send = transfer_id.clone();
+                rt.spawn(async move {
+                    let _ = bulk_tx
+                        .send(BulkSendJob::Files {
+                            transfer_id: tid_send,
+                            entries,
+                            drop_behavior: FileDropBehavior::CrossScreenDrop,
+                        })
+                        .await;
+                });
+
+                self.push_log(
+                    "info",
+                    format!("跨屏拖拽已触发：向 {peer_name} 拖入 {file_count} 个文件（松开鼠标即可放入）"),
+                );
+                self.broadcast_topology_sync();
+                rt.spawn({
+                    let eng = self.clone();
+                    async move {
+                        eng.emit_snapshot().await;
+                    }
+                });
+            }
+            CapturedEvent::EdgeFileDragDrop => {
+                let drop_info = {
+                    let mut g = self.inner.write();
+                    g.outgoing_file_drag.take().map(|d| {
+                        let tx = g
+                            .peers
+                            .get(&d.target_device_id)
+                            .map(|p| p.control_tx.clone());
+                        (d.transfer_id, d.target_device_name, tx)
+                    })
+                };
+                if let Some((transfer_id, peer_name, Some(tx))) = drop_info {
+                    let _ = tx.try_send(ControlMessage::FileDragDrop { transfer_id });
+                    self.push_log(
+                        "info",
+                        format!("已释放鼠标，通知 {peer_name} 落盘跨屏拖入文件"),
+                    );
+                    rt.spawn({
+                        let eng = self.clone();
+                        async move {
+                            eng.emit_snapshot().await;
+                        }
+                    });
+                }
+            }
             CapturedEvent::LocalMouseMove { x, y } => {
-                let (paused, host_screen, delay_ms, dead_zone) = {
+                if self.paused_atomic.load(Ordering::Relaxed)
+                    || last_switch_time.elapsed() < Duration::from_millis(120)
+                {
+                    return;
+                }
+                let (host_screen, delay_ms, dead_zone) = {
                     let g = self.inner.read();
                     if g.paused || !matches!(g.active_target, ActiveTarget::Local) {
                         *edge_dwell = None;
                         return;
                     }
                     (
-                        g.paused,
                         g.local_screen.clone(),
                         g.config.edge_switch_delay_ms,
                         g.config.corner_dead_zone_px,
                     )
                 };
-                if paused || last_switch_time.elapsed() < Duration::from_millis(120) {
-                    return;
-                }
 
                 let Some((edge, norm_pos)) = detect_edge_hit(&host_screen, x, y, dead_zone) else {
                     *edge_dwell = None;
@@ -1041,25 +1601,50 @@ impl KvmEngine {
                     let peer_name = peer.identity.device_name.clone();
                     let peer_os = peer.identity.os;
                     let tx = peer.control_tx.clone();
+                    let udp_peer = peer.udp_peer.clone();
+                    let swap_macos = g.config.swap_ctrl_meta_for_macos;
                     let (cx, cy) = edge_entry_coords(&peer_screen, edge.opposite(), norm_pos);
 
                     g.active_target = ActiveTarget::Remote {
                         device_id: target_id.clone(),
                         device_name: peer_name.clone(),
                         os: peer_os,
-                        screen: peer_screen,
+                        screen: peer_screen.clone(),
                         cursor_x: cx,
                         cursor_y: cy,
                     };
-                    (target_id, peer_name, tx)
+                    (
+                        target_id,
+                        peer_name,
+                        peer_os,
+                        peer_screen,
+                        cx,
+                        cy,
+                        tx,
+                        udp_peer,
+                        swap_macos,
+                    )
                 };
+
+                let ver = self.hot_state_version.fetch_add(1, Ordering::AcqRel) + 1;
+                *hot_remote = Some(HotRemoteState {
+                    version: ver,
+                    device_id: target.0,
+                    os: target.2,
+                    screen: target.3,
+                    cursor_x: target.4,
+                    cursor_y: target.5,
+                    control_tx: target.6.clone(),
+                    udp_peer: target.7,
+                    swap_macos: target.8,
+                });
 
                 *edge_dwell = None;
                 *last_switch_time = Instant::now();
 
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
                 let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
-                let _ = target.2.try_send(ControlMessage::Enter {
+                let _ = target.6.try_send(ControlMessage::Enter {
                     edge: edge.opposite(),
                     normalized_pos: norm_pos,
                 });
@@ -1075,12 +1660,84 @@ impl KvmEngine {
                 });
             }
             CapturedEvent::RemoteInput(input_ev) => {
+                if self.paused_atomic.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                // === ULTRA-LOW-LATENCY LOCK-FREE HOT PATH ===
+                let cur_ver = self.hot_state_version.load(Ordering::Acquire);
+                if let Some(hr) = hot_remote.as_mut() {
+                    if hr.version == cur_ver {
+                        match input_ev {
+                            InputEvent::MouseMoveRel { dx, dy } => {
+                                let nx = hr.cursor_x + dx;
+                                let ny = hr.cursor_y + dy;
+                                let min_x = hr.screen.virtual_x;
+                                let min_y = hr.screen.virtual_y;
+                                let max_x =
+                                    hr.screen.virtual_x + (hr.screen.virtual_width - 1).max(1);
+                                let max_y =
+                                    hr.screen.virtual_y + (hr.screen.virtual_height - 1).max(1);
+
+                                let inside = nx >= min_x && nx <= max_x && ny >= min_y && ny <= max_y;
+                                if inside {
+                                    hr.cursor_x = nx;
+                                    hr.cursor_y = ny;
+                                    // Prefer encrypted 41-byte UDP Fast-Lane (zero locks, zero allocs, zero Tokio hop)!
+                                    let sent_udp = hr
+                                        .udp_peer
+                                        .as_ref()
+                                        .map(|u| u.send_mouse_rel(dx, dy))
+                                        .unwrap_or(false);
+                                    if !sent_udp {
+                                        let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                            InputEvent::MouseMoveRel { dx, dy },
+                                        ));
+                                    }
+                                    return;
+                                }
+                                // Otherwise cursor hit/crossed an edge -> fall through to edge-switch slow path!
+                            }
+                            InputEvent::Key { code, pressed } => {
+                                let should_swap = hr.swap_macos
+                                    && ((OsKind::current() == OsKind::MacOS)
+                                        != (hr.os == OsKind::MacOS));
+                                let final_code = if should_swap {
+                                    code.swap_ctrl_meta()
+                                } else {
+                                    code
+                                };
+                                let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                    InputEvent::Key {
+                                        code: final_code,
+                                        pressed,
+                                    },
+                                ));
+                                return;
+                            }
+                            other => {
+                                let _ = hr.control_tx.try_send(ControlMessage::Input(other));
+                                return;
+                            }
+                        }
+                    } else {
+                        *hot_remote = None;
+                    }
+                }
+
+                // === SLOW PATH: Edge Crossing / State Refresh ===
                 let mut switch_action: Option<(
                     Option<mpsc::Sender<ControlMessage>>,
+                    Option<String>,
                     Option<(mpsc::Sender<ControlMessage>, Edge, f32)>,
                     Option<(i32, i32)>,
                 )> = None;
-                let mut forward_packet: Option<(mpsc::Sender<ControlMessage>, InputEvent)> = None;
+                let mut forward_packet: Option<(
+                    mpsc::Sender<ControlMessage>,
+                    Option<Arc<UdpPeerHandle>>,
+                    InputEvent,
+                )> = None;
+                let mut refreshed_hot: Option<HotRemoteState> = None;
 
                 {
                     let mut g = self.inner.write();
@@ -1089,7 +1746,25 @@ impl KvmEngine {
                     }
                     let dead_zone = g.config.corner_dead_zone_px;
                     let swap_macos = g.config.swap_ctrl_meta_for_macos;
+                    let _ = dead_zone;
                     let host_screen = g.local_screen.clone();
+
+                    // Sync hot_remote cursor coords back into g.active_target before edge checks.
+                    if let (
+                        Some(hr),
+                        ActiveTarget::Remote {
+                            device_id,
+                            cursor_x,
+                            cursor_y,
+                            ..
+                        },
+                    ) = (hot_remote.as_ref(), &mut g.active_target)
+                    {
+                        if hr.device_id == *device_id {
+                            *cursor_x = hr.cursor_x;
+                            *cursor_y = hr.cursor_y;
+                        }
+                    }
 
                     let ActiveTarget::Remote {
                         device_id,
@@ -1100,10 +1775,16 @@ impl KvmEngine {
                         ..
                     } = g.active_target.clone()
                     else {
+                        *hot_remote = None;
                         return;
                     };
 
-                    let Some(cur_tx) = g.peers.get(&device_id).map(|p| p.control_tx.clone()) else {
+                    let Some((cur_tx, cur_udp)) = g
+                        .peers
+                        .get(&device_id)
+                        .map(|p| (p.control_tx.clone(), p.udp_peer.clone()))
+                    else {
+                        *hot_remote = None;
                         return;
                     };
 
@@ -1152,6 +1833,8 @@ impl KvmEngine {
                                 if let Some(neighbor) = g.topology.neighbor_of(&device_id, out_edge)
                                 {
                                     let next_id = neighbor.device_id.clone();
+                                    let cancelled_drag =
+                                        g.outgoing_file_drag.take().map(|d| d.transfer_id);
                                     if next_id == HOST_NODE_ID {
                                         let ret = reentry_coords(
                                             &host_screen,
@@ -1159,27 +1842,45 @@ impl KvmEngine {
                                             norm_pos,
                                         );
                                         g.active_target = ActiveTarget::Local;
-                                        switch_action = Some((Some(cur_tx.clone()), None, Some(ret)));
+                                        switch_action = Some((
+                                            Some(cur_tx.clone()),
+                                            cancelled_drag,
+                                            None,
+                                            Some(ret),
+                                        ));
                                     } else if let Some(next_peer) = g.peers.get(&next_id) {
                                         let next_screen = next_peer.screen.clone();
                                         let next_name = next_peer.identity.device_name.clone();
                                         let next_os = next_peer.identity.os;
                                         let next_tx = next_peer.control_tx.clone();
+                                        let next_udp = next_peer.udp_peer.clone();
                                         let (ecx, ecy) = edge_entry_coords(
                                             &next_screen,
                                             out_edge.opposite(),
                                             norm_pos,
                                         );
                                         g.active_target = ActiveTarget::Remote {
-                                            device_id: next_id,
+                                            device_id: next_id.clone(),
                                             device_name: next_name,
+                                            os: next_os,
+                                            screen: next_screen.clone(),
+                                            cursor_x: ecx,
+                                            cursor_y: ecy,
+                                        };
+                                        refreshed_hot = Some(HotRemoteState {
+                                            version: 0, // populated below
+                                            device_id: next_id,
                                             os: next_os,
                                             screen: next_screen,
                                             cursor_x: ecx,
                                             cursor_y: ecy,
-                                        };
+                                            control_tx: next_tx.clone(),
+                                            udp_peer: next_udp,
+                                            swap_macos,
+                                        });
                                         switch_action = Some((
                                             Some(cur_tx.clone()),
+                                            cancelled_drag,
                                             Some((next_tx, out_edge.opposite(), norm_pos)),
                                             None,
                                         ));
@@ -1199,8 +1900,22 @@ impl KvmEngine {
                                     *cx = clamped_x;
                                     *cy = clamped_y;
                                 }
-                                forward_packet =
-                                    Some((cur_tx, InputEvent::MouseMoveRel { dx, dy }));
+                                refreshed_hot = Some(HotRemoteState {
+                                    version: self.hot_state_version.load(Ordering::Acquire),
+                                    device_id,
+                                    os,
+                                    screen,
+                                    cursor_x: clamped_x,
+                                    cursor_y: clamped_y,
+                                    control_tx: cur_tx.clone(),
+                                    udp_peer: cur_udp.clone(),
+                                    swap_macos,
+                                });
+                                forward_packet = Some((
+                                    cur_tx,
+                                    cur_udp,
+                                    InputEvent::MouseMoveRel { dx, dy },
+                                ));
                             }
                         }
                         InputEvent::Key { code, pressed } => {
@@ -1211,8 +1926,20 @@ impl KvmEngine {
                             } else {
                                 code
                             };
+                            refreshed_hot = Some(HotRemoteState {
+                                version: self.hot_state_version.load(Ordering::Acquire),
+                                device_id,
+                                os,
+                                screen,
+                                cursor_x,
+                                cursor_y,
+                                control_tx: cur_tx.clone(),
+                                udp_peer: cur_udp,
+                                swap_macos,
+                            });
                             forward_packet = Some((
                                 cur_tx,
+                                None,
                                 InputEvent::Key {
                                     code: final_code,
                                     pressed,
@@ -1220,14 +1947,36 @@ impl KvmEngine {
                             ));
                         }
                         other => {
-                            forward_packet = Some((cur_tx, other));
+                            refreshed_hot = Some(HotRemoteState {
+                                version: self.hot_state_version.load(Ordering::Acquire),
+                                device_id,
+                                os,
+                                screen,
+                                cursor_x,
+                                cursor_y,
+                                control_tx: cur_tx.clone(),
+                                udp_peer: cur_udp,
+                                swap_macos,
+                            });
+                            forward_packet = Some((cur_tx, None, other));
                         }
                     }
                 }
 
-                if let Some((leave_tx, enter_next, return_local)) = switch_action {
+                if let Some((leave_tx, cancelled_drag, enter_next, return_local)) = switch_action {
+                    let ver = self.hot_state_version.fetch_add(1, Ordering::AcqRel) + 1;
+                    if let Some(mut hr) = refreshed_hot {
+                        hr.version = ver;
+                        *hot_remote = Some(hr);
+                    } else {
+                        *hot_remote = None;
+                    }
                     *last_switch_time = Instant::now();
                     if let Some(tx) = leave_tx {
+                        if let Some(transfer_id) = cancelled_drag {
+                            capture.set_remote_file_dragging(false);
+                            let _ = tx.try_send(ControlMessage::FileDragCancel { transfer_id });
+                        }
                         let _ = tx.try_send(ControlMessage::Leave);
                     }
                     if let Some((rx, ry)) = return_local {
@@ -1246,8 +1995,23 @@ impl KvmEngine {
                             eng.emit_snapshot().await;
                         }
                     });
-                } else if let Some((tx, ev)) = forward_packet {
-                    let _ = tx.try_send(ControlMessage::Input(ev));
+                } else {
+                    if let Some(hr) = refreshed_hot {
+                        *hot_remote = Some(hr);
+                    }
+                    if let Some((tx, udp_opt, ev)) = forward_packet {
+                        if let InputEvent::MouseMoveRel { dx, dy } = ev {
+                            let sent_udp = udp_opt
+                                .as_ref()
+                                .map(|u| u.send_mouse_rel(dx, dy))
+                                .unwrap_or(false);
+                            if !sent_udp {
+                                let _ = tx.try_send(ControlMessage::Input(ev));
+                            }
+                        } else {
+                            let _ = tx.try_send(ControlMessage::Input(ev));
+                        }
+                    }
                 }
             }
         }
@@ -1270,16 +2034,20 @@ impl KvmEngine {
 
         let injector =
             create_injector().map_err(|e| format!("无法初始化本机输入注入器: {e}"))?;
-        let injector_arc: Arc<Box<dyn crosslink_input::InputInjector>> = Arc::new(injector);
+        let injector_arc: Arc<Box<dyn InputInjector>> = Arc::new(injector);
+        *self.client_injector.write() = Some(injector_arc.clone());
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let local_screen = get_screen_info();
 
+        self.paused_atomic.store(false, Ordering::Release);
         {
             let mut g = self.inner.write();
             g.role = DeviceRole::Client;
             g.paused = false;
             g.local_screen = local_screen;
+            g.client_udp_active = false;
+            g.incoming_file_drag = None;
             g.client_status_message = format!("正在连接 {host_addr} ...");
             g.session_shutdown = Some(shutdown_tx);
             g.config.last_host_addr = host_addr.clone();
@@ -1311,10 +2079,36 @@ impl KvmEngine {
                     Ok(conn) => {
                         let host_name = conn.peer_identity.device_name.clone();
                         let host_id = conn.peer_identity.device_id.clone();
+                        let host_udp_addr = conn.peer_addr;
+                        let udp_keys = conn.udp_keys;
 
                         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(512);
                         let (bulk_tx, mut bulk_rx) = mpsc::channel::<BulkSendJob>(32);
                         let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
+
+                        // Launch zero-hop encrypted UDP Fast-Lane receiver on its own OS thread.
+                        let udp_inj = injector_arc.clone();
+                        let udp_paused = eng.paused_atomic.clone();
+                        let udp_eng_ready = eng.clone();
+                        let udp_rt = tokio::runtime::Handle::current();
+                        let udp_client = UdpFastClient::start(
+                            host_udp_addr,
+                            udp_keys,
+                            move |dx, dy| {
+                                if !udp_paused.load(Ordering::Relaxed) {
+                                    let _ = udp_inj.inject(InputEvent::MouseMoveRel { dx, dy }, false);
+                                }
+                            },
+                            move || {
+                                let e = udp_eng_ready.clone();
+                                udp_rt.spawn(async move {
+                                    e.inner.write().client_udp_active = true;
+                                    e.push_log("info", "已激活加密 UDP 超低延迟鼠标快车道");
+                                    e.emit_snapshot().await;
+                                });
+                            },
+                        )
+                        .ok();
 
                         {
                             let mut g = eng.inner.write();
@@ -1323,15 +2117,20 @@ impl KvmEngine {
                             g.client_status_message = format!("已连接到 {host_name}");
                             g.client_control_tx = Some(ctrl_tx.clone());
                             g.client_bulk_tx = Some(bulk_tx);
+                            g.client_udp_active = udp_client
+                                .as_ref()
+                                .map(|u| u.is_active())
+                                .unwrap_or(false);
                         }
                         eng.push_log("info", format!("已加密连接主控端: {host_name} ({host_addr})"));
                         eng.emit_snapshot().await;
 
-                        // Open paired BulkTransfer channel to Host (enables bidirectional file transfer)
+                        // Open paired BulkTransfer channel to Host (enables bidirectional file transfer & cross-screen drop)
                         let eng_bulk = eng.clone();
                         let bulk_host_addr = host_addr.clone();
                         let bulk_pin = pin.clone();
                         let bulk_host_name = host_name.clone();
+                        let bulk_host_id = host_id.clone();
                         let mut bulk_stop = conn_stop_rx.clone();
                         tokio::spawn(async move {
                             match connect_handshake(
@@ -1358,15 +2157,40 @@ impl KvmEngine {
                                                 }
                                                 job = bulk_rx.recv() => {
                                                     let Some(job) = job else { break; };
-                                                    let prog_eng = eng_tx.clone();
-                                                    if send_files(
-                                                        &mut b_writer,
-                                                        job.transfer_id,
-                                                        name_tx.clone(),
-                                                        &job.entries,
-                                                        job.set_clipboard_on_complete,
-                                                        move |p| prog_eng.record_transfer_progress(p),
-                                                    ).await.is_err() {
+                                                    let res = match job {
+                                                        BulkSendJob::Files {
+                                                            transfer_id,
+                                                            entries,
+                                                            drop_behavior,
+                                                        } => {
+                                                            let prog_eng = eng_tx.clone();
+                                                            send_files(
+                                                                &mut b_writer,
+                                                                transfer_id,
+                                                                name_tx.clone(),
+                                                                &entries,
+                                                                drop_behavior,
+                                                                move |p| prog_eng.record_transfer_progress(p),
+                                                            ).await
+                                                        }
+                                                        BulkSendJob::ClipboardImage {
+                                                            origin_device_id,
+                                                            content_hash,
+                                                            width,
+                                                            height,
+                                                            png_bytes,
+                                                        } => {
+                                                            send_clipboard_image_bulk(
+                                                                &mut b_writer,
+                                                                origin_device_id,
+                                                                content_hash,
+                                                                width,
+                                                                height,
+                                                                png_bytes,
+                                                            ).await
+                                                        }
+                                                    };
+                                                    if res.is_err() {
                                                         break;
                                                     }
                                                 }
@@ -1379,7 +2203,7 @@ impl KvmEngine {
                                             eng_bulk.inner.read().config.receive_dir.clone(),
                                         );
                                         let prog_eng = eng_bulk.clone();
-                                        let recv_fut = receive_files(
+                                        let recv_fut = receive_bulk_item(
                                             &mut b_reader,
                                             bulk_host_name.clone(),
                                             &dest_dir,
@@ -1391,15 +2215,60 @@ impl KvmEngine {
                                             }
                                             res = recv_fut => {
                                                 match res {
-                                                    Ok((saved, set_cb)) => {
-                                                        eng_bulk.push_log(
-                                                            "info",
-                                                            format!("已接收来自 {bulk_host_name} 的 {} 个文件", saved.len()),
-                                                        );
-                                                        if set_cb && !saved.is_empty() {
-                                                            let _ = eng_bulk.clipboard.write_remote_files(&saved);
+                                                    Ok(BulkReceivedItem::Files {
+                                                        transfer_id,
+                                                        saved_paths,
+                                                        drop_behavior,
+                                                    }) => {
+                                                        match drop_behavior {
+                                                            FileDropBehavior::CrossScreenDrop => {
+                                                                eng_bulk
+                                                                    .on_cross_screen_drag_files_ready(
+                                                                        transfer_id,
+                                                                        dest_dir,
+                                                                        saved_paths,
+                                                                    )
+                                                                    .await;
+                                                            }
+                                                            FileDropBehavior::SetClipboard => {
+                                                                eng_bulk.push_log(
+                                                                    "info",
+                                                                    format!("已接收来自 {bulk_host_name} 的 {} 个文件", saved_paths.len()),
+                                                                );
+                                                                if !saved_paths.is_empty() {
+                                                                    let _ = eng_bulk.clipboard.write_remote_files(&saved_paths);
+                                                                }
+                                                                eng_bulk.emit_snapshot().await;
+                                                            }
+                                                            FileDropBehavior::SaveOnly => {
+                                                                eng_bulk.push_log(
+                                                                    "info",
+                                                                    format!("已接收来自 {bulk_host_name} 的 {} 个文件", saved_paths.len()),
+                                                                );
+                                                                eng_bulk.emit_snapshot().await;
+                                                            }
                                                         }
-                                                        eng_bulk.emit_snapshot().await;
+                                                    }
+                                                    Ok(BulkReceivedItem::ClipboardImage {
+                                                        origin_device_id: _,
+                                                        content_hash,
+                                                        width,
+                                                        height,
+                                                        png_bytes,
+                                                    }) => {
+                                                        eng_bulk
+                                                            .apply_incoming_clipboard(
+                                                                &bulk_host_id,
+                                                                &bulk_host_name,
+                                                                content_hash,
+                                                                ClipboardPayload::ImagePng {
+                                                                    width,
+                                                                    height,
+                                                                    data: png_bytes,
+                                                                },
+                                                                false,
+                                                            )
+                                                            .await;
                                                     }
                                                     Err(_) => break,
                                                 }
@@ -1461,12 +2330,17 @@ impl KvmEngine {
                             }
                         }
 
+                        if let Some(u) = udp_client {
+                            u.stop();
+                        }
                         let _ = conn_stop_tx.send(true);
                         let _ = injector_arc.release_all();
                         {
                             let mut g = eng.inner.write();
                             g.client_connected_host = None;
                             g.client_is_focused = false;
+                            g.client_udp_active = false;
+                            g.incoming_file_drag = None;
                             g.client_topology_devices.clear();
                             g.client_active_focus_id = None;
                             g.client_control_tx = None;
@@ -1558,21 +2432,249 @@ impl KvmEngine {
                 self.apply_incoming_clipboard(host_id, host_name, content_hash, payload, false)
                     .await;
             }
+            ControlMessage::FileDragStart {
+                transfer_id,
+                files,
+                total_bytes,
+                edge,
+                normalized_pos,
+            } => {
+                if self.paused_atomic.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = injector.warp_to_edge(edge, normalized_pos);
+                let file_count = files.len() as u32;
+                let names = files
+                    .iter()
+                    .take(2)
+                    .map(|f| f.relative_path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let summary = if files.len() > 2 {
+                    format!("{names} 等 {} 个文件", files.len())
+                } else {
+                    names
+                };
+                {
+                    let mut g = self.inner.write();
+                    g.client_is_focused = true;
+                    g.incoming_file_drag = Some(IncomingFileDrag {
+                        transfer_id,
+                        host_name: host_name.to_string(),
+                        file_count,
+                        summary: summary.clone(),
+                        total_bytes,
+                        transferred_bytes: 0,
+                        dropped: false,
+                        cancelled: false,
+                        saved_paths: None,
+                    });
+                }
+                self.push_log(
+                    "info",
+                    format!("正在跨屏拖入 {file_count} 个文件（{summary}），松开鼠标即可落盘"),
+                );
+                self.emit_snapshot().await;
+            }
+            ControlMessage::FileDragDrop { transfer_id } => {
+                let ready_delivery = {
+                    let mut g = self.inner.write();
+                    if let Some(ref mut drag) = g.incoming_file_drag {
+                        if drag.transfer_id == transfer_id {
+                            drag.dropped = true;
+                            if let Some(paths) = drag.saved_paths.take() {
+                                g.incoming_file_drag = None;
+                                Some(paths)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((dest_dir, saved_paths)) = ready_delivery {
+                    self.deliver_cross_screen_drop(dest_dir, saved_paths, Some(injector.clone()))
+                        .await;
+                } else {
+                    self.push_log("info", "已松开鼠标，等待文件传输完成后自动落盘...");
+                    self.emit_snapshot().await;
+                }
+            }
+            ControlMessage::FileDragCancel { transfer_id } => {
+                let cleared = {
+                    let mut g = self.inner.write();
+                    if g.incoming_file_drag
+                        .as_ref()
+                        .map(|d| d.transfer_id == transfer_id)
+                        .unwrap_or(false)
+                    {
+                        g.incoming_file_drag = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cleared {
+                    self.push_log("info", "已取消跨屏文件拖拽");
+                    self.emit_snapshot().await;
+                }
+            }
             ControlMessage::RequestFileTransfer { transfer_id } => {
                 let entries = self.inner.read().pending_offers.get(&transfer_id).cloned();
                 let bulk_tx = self.inner.read().client_bulk_tx.clone();
                 if let (Some(entries), Some(tx)) = (entries, bulk_tx) {
                     let _ = tx
-                        .send(BulkSendJob {
+                        .send(BulkSendJob::Files {
                             transfer_id,
                             entries,
-                            set_clipboard_on_complete: true,
+                            drop_behavior: FileDropBehavior::SetClipboard,
                         })
                         .await;
                 }
             }
             _ => {}
         }
+    }
+
+    async fn on_cross_screen_drag_files_ready(
+        self: &Arc<Self>,
+        transfer_id: String,
+        dest_dir: PathBuf,
+        saved_paths: Vec<PathBuf>,
+    ) {
+        let should_deliver_now = {
+            let mut g = self.inner.write();
+            if let Some(ref mut drag) = g.incoming_file_drag {
+                if drag.transfer_id == transfer_id {
+                    if drag.cancelled {
+                        g.incoming_file_drag = None;
+                        return;
+                    }
+                    if drag.dropped {
+                        g.incoming_file_drag = None;
+                        true
+                    } else {
+                        // Fast LAN transfer completed BEFORE user released left mouse button:
+                        // hold paths until `FileDragDrop` arrives!
+                        drag.saved_paths = Some((dest_dir.clone(), saved_paths.clone()));
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                // Fallback: if drag metadata already cleared, still put onto clipboard safely.
+                if !saved_paths.is_empty() {
+                    let _ = self.clipboard.write_remote_files(&saved_paths);
+                }
+                self.push_log(
+                    "info",
+                    format!("已接收跨屏拖入的 {} 个文件（已存入接收目录与剪贴板）", saved_paths.len()),
+                );
+                false
+            }
+        };
+
+        if should_deliver_now {
+            let inj = self.client_injector.read().clone();
+            self.deliver_cross_screen_drop(dest_dir, saved_paths, inj)
+                .await;
+        } else {
+            self.emit_snapshot().await;
+        }
+    }
+
+    async fn deliver_cross_screen_drop(
+        self: &Arc<Self>,
+        dest_dir: PathBuf,
+        saved_paths: Vec<PathBuf>,
+        injector: Option<Arc<Box<dyn InputInjector>>>,
+    ) {
+        if saved_paths.is_empty() {
+            self.emit_snapshot().await;
+            return;
+        }
+        let top_paths = resolve_top_level_paths(&dest_dir, &saved_paths);
+        let cb = self.clipboard.clone();
+
+        let outcome = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let over_desktop = is_cursor_over_desktop();
+            if over_desktop {
+                if let Some(desktop) = dirs::desktop_dir() {
+                    let mut placed = 0usize;
+                    for src in &top_paths {
+                        if copy_entry_to_desktop(src, &desktop).is_ok() {
+                            placed += 1;
+                        }
+                    }
+                    if placed > 0 {
+                        let _ = cb.write_remote_files(&top_paths);
+                        return Ok(format!(
+                            "跨屏拖放成功：已直接放入桌面（共 {placed} 项，同时备份于接收目录）"
+                        ));
+                    }
+                }
+            }
+
+            // Cursor is over an app/Finder/Explorer window -> write native OS file clipboard & paste!
+            cb.write_remote_files(&top_paths)
+                .map_err(|e| format!("写入系统文件剪贴板失败: {e}"))?;
+            focus_window_under_cursor();
+            std::thread::sleep(Duration::from_millis(45));
+
+            if let Some(inj) = injector {
+                let mod_key = if OsKind::current() == OsKind::MacOS {
+                    KeyCode::MetaLeft
+                } else {
+                    KeyCode::ControlLeft
+                };
+                let _ = inj.inject(
+                    InputEvent::Key {
+                        code: mod_key,
+                        pressed: true,
+                    },
+                    false,
+                );
+                let _ = inj.inject(
+                    InputEvent::Key {
+                        code: KeyCode::KeyV,
+                        pressed: true,
+                    },
+                    false,
+                );
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = inj.inject(
+                    InputEvent::Key {
+                        code: KeyCode::KeyV,
+                        pressed: false,
+                    },
+                    false,
+                );
+                let _ = inj.inject(
+                    InputEvent::Key {
+                        code: mod_key,
+                        pressed: false,
+                    },
+                    false,
+                );
+            }
+
+            Ok(format!(
+                "跨屏拖放成功：已自动粘贴至当前窗口（共 {} 项，同时备份于接收目录）",
+                top_paths.len()
+            ))
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(msg)) => self.push_log("info", msg),
+            Ok(Err(err)) => self.push_log("warn", format!("跨屏拖放落盘提示: {err}")),
+            Err(err) => self.push_log("warn", format!("跨屏拖放任务异常: {err}")),
+        }
+        self.emit_snapshot().await;
     }
 
     async fn apply_incoming_clipboard(
@@ -1685,26 +2787,94 @@ impl KvmEngine {
         let rt = tokio::runtime::Handle::current();
 
         self.clipboard.start_watching(move |item| {
-            let (role, paused, local_id, local_name, targets) = {
+            let (role, paused, local_id, local_name, ctrl_targets, bulk_targets) = {
                 let g = engine.inner.read();
                 if g.paused || g.role == DeviceRole::Stopped {
                     return;
                 }
-                let targets: Vec<mpsc::Sender<ControlMessage>> = match g.role {
-                    DeviceRole::Host => g.peers.values().map(|p| p.control_tx.clone()).collect(),
-                    DeviceRole::Client => g.client_control_tx.iter().cloned().collect(),
-                    DeviceRole::Stopped => Vec::new(),
-                };
+                let ctrl_targets: Vec<(Option<mpsc::Sender<BulkSendJob>>, mpsc::Sender<ControlMessage>)> =
+                    match g.role {
+                        DeviceRole::Host => g
+                            .peers
+                            .values()
+                            .map(|p| (p.bulk_tx.clone(), p.control_tx.clone()))
+                            .collect(),
+                        DeviceRole::Client => g
+                            .client_control_tx
+                            .iter()
+                            .map(|ctx| (g.client_bulk_tx.clone(), ctx.clone()))
+                            .collect(),
+                        DeviceRole::Stopped => Vec::new(),
+                    };
+                let has_any = !ctrl_targets.is_empty();
                 (
                     g.role,
                     g.paused,
                     g.config.device_id.clone(),
                     g.config.device_name.clone(),
-                    targets,
+                    ctrl_targets,
+                    has_any,
                 )
             };
 
-            if paused || role == DeviceRole::Stopped || targets.is_empty() {
+            if paused || role == DeviceRole::Stopped || !bulk_targets {
+                return;
+            }
+
+            // Offload large PNG screenshots (> 64 KiB) to the independent BulkTransfer channel
+            // so Retina screenshots never cause head-of-line blocking on mouse/keyboard frames!
+            if let LocalClipboardItem::ImagePng {
+                width,
+                height,
+                png_bytes,
+                hash,
+            } = item
+            {
+                let sz = png_bytes.len() as u64;
+                engine.push_clipboard_history(ClipboardHistoryEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: now_hms(),
+                    source_device: format!("{local_name} (本机)"),
+                    kind: ClipboardEntryKind::Image,
+                    summary: format!("图片 {width}×{height}"),
+                    size_bytes: sz,
+                    transfer_id: None,
+                });
+
+                let seq = engine.clipboard_seq.fetch_add(1, Ordering::Relaxed);
+                let offload = png_bytes.len() > CLIPBOARD_IMAGE_BULK_THRESHOLD;
+                let eng_emit = engine.clone();
+                rt.spawn(async move {
+                    for (btx, ctx) in ctrl_targets {
+                        if offload {
+                            if let Some(tx) = btx {
+                                let _ = tx
+                                    .send(BulkSendJob::ClipboardImage {
+                                        origin_device_id: local_id.clone(),
+                                        content_hash: hash,
+                                        width,
+                                        height,
+                                        png_bytes: png_bytes.clone(),
+                                    })
+                                    .await;
+                                continue;
+                            }
+                        }
+                        let _ = ctx
+                            .send(ControlMessage::ClipboardSync {
+                                seq,
+                                origin_device_id: local_id.clone(),
+                                content_hash: hash,
+                                payload: ClipboardPayload::ImagePng {
+                                    width,
+                                    height,
+                                    data: png_bytes.clone(),
+                                },
+                            })
+                            .await;
+                    }
+                    eng_emit.emit_snapshot().await;
+                });
                 return;
             }
 
@@ -1727,31 +2897,7 @@ impl KvmEngine {
                         },
                     )
                 }
-                LocalClipboardItem::ImagePng {
-                    width,
-                    height,
-                    png_bytes,
-                    hash,
-                } => {
-                    let sz = png_bytes.len() as u64;
-                    (
-                        hash,
-                        ClipboardPayload::ImagePng {
-                            width,
-                            height,
-                            data: png_bytes,
-                        },
-                        ClipboardHistoryEntry {
-                            id: Uuid::new_v4().to_string(),
-                            timestamp: now_hms(),
-                            source_device: format!("{local_name} (本机)"),
-                            kind: ClipboardEntryKind::Image,
-                            summary: format!("图片 {width}×{height}"),
-                            size_bytes: sz,
-                            transfer_id: None,
-                        },
-                    )
-                }
+                LocalClipboardItem::ImagePng { .. } => unreachable!(),
                 LocalClipboardItem::Files { paths, hash } => {
                     let Ok(entries) = collect_transfer_entries(&paths) else {
                         return;
@@ -1797,7 +2943,7 @@ impl KvmEngine {
 
             let eng_emit = engine.clone();
             rt.spawn(async move {
-                for tx in targets {
+                for (_, tx) in ctrl_targets {
                     let _ = tx.send(msg.clone()).await;
                 }
                 eng_emit.emit_snapshot().await;
@@ -1806,10 +2952,21 @@ impl KvmEngine {
     }
 
     fn record_transfer_progress(&self, progress: TransferProgress) {
-        self.inner
-            .write()
-            .transfers
-            .insert(progress.transfer_id.clone(), progress.clone());
+        {
+            let mut g = self.inner.write();
+            if let Some(ref mut d) = g.outgoing_file_drag {
+                if d.transfer_id == progress.transfer_id {
+                    d.transferred_bytes = progress.transferred_bytes;
+                }
+            }
+            if let Some(ref mut d) = g.incoming_file_drag {
+                if d.transfer_id == progress.transfer_id {
+                    d.transferred_bytes = progress.transferred_bytes;
+                }
+            }
+            g.transfers
+                .insert(progress.transfer_id.clone(), progress.clone());
+        }
         let _ = self
             .events_tx
             .send(EngineEvent::TransferProgress(progress));
@@ -1877,10 +3034,10 @@ impl KvmEngine {
         });
 
         bulk_tx
-            .send(BulkSendJob {
+            .send(BulkSendJob::Files {
                 transfer_id: transfer_id.clone(),
                 entries,
-                set_clipboard_on_complete: false,
+                drop_behavior: FileDropBehavior::SaveOnly,
             })
             .await
             .map_err(|_| "文件发送队列已关闭".to_string())?;
@@ -1894,7 +3051,10 @@ impl KvmEngine {
     }
 
     pub async fn set_paused(self: &Arc<Self>, paused: bool) {
+        self.paused_atomic.store(paused, Ordering::Release);
+        self.bump_hot_version();
         let mut release_tx = None;
+        let mut cancel_drag = None;
         let cap_screen = {
             let mut g = self.inner.write();
             g.paused = paused;
@@ -1902,6 +3062,7 @@ impl KvmEngine {
                 if let ActiveTarget::Remote { device_id, .. } = &g.active_target {
                     release_tx = g.peers.get(device_id).map(|p| p.control_tx.clone());
                 }
+                cancel_drag = g.outgoing_file_drag.take().map(|d| d.transfer_id);
                 g.active_target = ActiveTarget::Local;
             }
             (g.capture_handle.clone(), g.local_screen.clone())
@@ -1914,6 +3075,11 @@ impl KvmEngine {
                 );
             }
             if let Some(tx) = release_tx {
+                if let Some(transfer_id) = cancel_drag {
+                    let _ = tx
+                        .send(ControlMessage::FileDragCancel { transfer_id })
+                        .await;
+                }
                 let _ = tx.send(ControlMessage::Input(InputEvent::ReleaseAll)).await;
                 let _ = tx.send(ControlMessage::Leave).await;
             }
@@ -1925,7 +3091,8 @@ impl KvmEngine {
     }
 
     pub async fn force_release_focus(self: &Arc<Self>) {
-        let (release_tx, cap, screen) = {
+        self.bump_hot_version();
+        let (release_tx, cancel_drag, cap, screen) = {
             let mut g = self.inner.write();
             let tx = match &g.active_target {
                 ActiveTarget::Remote { device_id, .. } => {
@@ -1933,8 +3100,9 @@ impl KvmEngine {
                 }
                 ActiveTarget::Local => None,
             };
+            let drag = g.outgoing_file_drag.take().map(|d| d.transfer_id);
             g.active_target = ActiveTarget::Local;
-            (tx, g.capture_handle.clone(), g.local_screen.clone())
+            (tx, drag, g.capture_handle.clone(), g.local_screen.clone())
         };
         if let Some(cap) = cap {
             cap.exit_remote_mode(
@@ -1943,6 +3111,11 @@ impl KvmEngine {
             );
         }
         if let Some(tx) = release_tx {
+            if let Some(transfer_id) = cancel_drag {
+                let _ = tx
+                    .send(ControlMessage::FileDragCancel { transfer_id })
+                    .await;
+            }
             let _ = tx.send(ControlMessage::Input(InputEvent::ReleaseAll)).await;
             let _ = tx.send(ControlMessage::Leave).await;
         }
@@ -1987,6 +3160,8 @@ impl KvmEngine {
             g.config.peer_positions = g.topology.all_positions();
             let _ = g.config.save();
         }
+        self.bump_hot_version();
+        self.sync_connected_edges();
         self.broadcast_topology_sync();
         self.push_log("info", format!("已调整屏幕拓扑位置至 ({}, {})", pos.x, pos.y));
         self.emit_snapshot().await;
@@ -2017,6 +3192,7 @@ impl KvmEngine {
                 .map_err(|e| format!("保存配置失败: {e}"))?;
             g.config = new_cfg.clone();
         }
+        self.bump_hot_version();
         self.clipboard.update_options(ClipboardOptions {
             sync_text: new_cfg.clipboard_sync_text,
             sync_image: new_cfg.clipboard_sync_image,
@@ -2047,4 +3223,76 @@ impl KvmEngine {
         self.emit_snapshot().await;
         pin
     }
+}
+
+/// Collapse received nested file paths back into their top-level files/folders inside `dest_dir`
+/// so dragging a folder across screens places the intact folder onto Desktop or clipboard.
+fn resolve_top_level_paths(dest_dir: &Path, saved_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for path in saved_paths {
+        let top = if let Ok(rel) = path.strip_prefix(dest_dir) {
+            if let Some(first) = rel.components().next() {
+                dest_dir.join(first.as_os_str())
+            } else {
+                path.clone()
+            }
+        } else {
+            path.clone()
+        };
+        if seen.insert(top.clone()) {
+            out.push(top);
+        }
+    }
+    out
+}
+
+fn deduplicate_desktop_path(dest: &Path) -> PathBuf {
+    if !dest.exists() {
+        return dest.to_path_buf();
+    }
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = dest
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for idx in 1..10_000 {
+        let candidate = parent.join(format!("{stem} ({idx}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest.to_path_buf()
+}
+
+fn copy_entry_to_desktop(src: &Path, desktop: &Path) -> std::io::Result<PathBuf> {
+    let name = src
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?;
+    let target = deduplicate_desktop_path(&desktop.join(name));
+    if src.is_dir() {
+        copy_dir_recursive(src, &target)?;
+    } else {
+        std::fs::copy(src, &target)?;
+    }
+    Ok(target)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else {
+            std::fs::copy(&sp, &dp)?;
+        }
+    }
+    Ok(())
 }

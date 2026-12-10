@@ -1,5 +1,5 @@
 use crate::{EncryptedReader, EncryptedWriter, NetError};
-use crosslink_protocol::{BulkMessage, FileOfferEntry, FILE_CHUNK_SIZE};
+use crosslink_protocol::{BulkMessage, FileDropBehavior, FileOfferEntry, FILE_CHUNK_SIZE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
@@ -154,13 +154,51 @@ pub fn build_file_offers(entries: &[(String, PathBuf, u64)]) -> (Vec<FileOfferEn
     (list, total)
 }
 
+/// Result of receiving one complete item from a persistent `BulkTransfer` stream.
+#[derive(Debug, Clone)]
+pub enum BulkReceivedItem {
+    Files {
+        transfer_id: String,
+        saved_paths: Vec<PathBuf>,
+        drop_behavior: FileDropBehavior,
+    },
+    ClipboardImage {
+        origin_device_id: String,
+        content_hash: [u8; 32],
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+    },
+}
+
+/// Send a large clipboard PNG image over the `BulkTransfer` channel so it never blocks
+/// low-latency mouse/keyboard frames on the control channel.
+pub async fn send_clipboard_image_bulk(
+    writer: &mut EncryptedWriter,
+    origin_device_id: String,
+    content_hash: [u8; 32],
+    width: u32,
+    height: u32,
+    png_bytes: Vec<u8>,
+) -> Result<(), NetError> {
+    writer
+        .send(&BulkMessage::ClipboardImageBulk {
+            origin_device_id,
+            content_hash,
+            width,
+            height,
+            png_bytes,
+        })
+        .await
+}
+
 /// Stream files over an encrypted `BulkTransfer` writer with SHA-256 checksums.
 pub async fn send_files<F>(
     writer: &mut EncryptedWriter,
     transfer_id: String,
     peer_name: String,
     entries: &[(String, PathBuf, u64)],
-    set_clipboard_on_complete: bool,
+    drop_behavior: FileDropBehavior,
     mut on_progress: F,
 ) -> Result<(), NetError>
 where
@@ -180,7 +218,7 @@ where
                 total_files,
                 relative_path: rel_path.clone(),
                 size: *size,
-                set_clipboard_on_complete,
+                drop_behavior,
             })
             .await?;
 
@@ -253,14 +291,14 @@ where
     Ok(())
 }
 
-/// Receive a streamed transfer into `dest_dir`, validating SHA-256 hashes per file.
-/// Returns `(saved_paths, set_clipboard_on_complete)`.
-pub async fn receive_files<F>(
+/// Receive one complete bulk item (either a streamed file batch with SHA-256 verification
+/// or an offloaded large clipboard PNG image) from a persistent `BulkTransfer` stream.
+pub async fn receive_bulk_item<F>(
     reader: &mut EncryptedReader,
     peer_name: String,
     dest_dir: &Path,
     mut on_progress: F,
-) -> Result<(Vec<PathBuf>, bool), NetError>
+) -> Result<BulkReceivedItem, NetError>
 where
     F: FnMut(TransferProgress),
 {
@@ -278,7 +316,7 @@ where
 
     let mut active: Option<ActiveFile> = None;
     let mut saved_paths = Vec::new();
-    let mut should_set_clipboard = false;
+    let mut drop_behavior = FileDropBehavior::SaveOnly;
     let mut total_files = 0u32;
     let mut completed_files = 0u32;
     let mut transferred_bytes = 0u64;
@@ -288,17 +326,32 @@ where
     loop {
         let msg: BulkMessage = reader.recv().await?;
         match msg {
+            BulkMessage::ClipboardImageBulk {
+                origin_device_id,
+                content_hash,
+                width,
+                height,
+                png_bytes,
+            } => {
+                return Ok(BulkReceivedItem::ClipboardImage {
+                    origin_device_id,
+                    content_hash,
+                    width,
+                    height,
+                    png_bytes,
+                });
+            }
             BulkMessage::FileHeader {
                 transfer_id,
                 file_index: _,
                 total_files: tf,
                 relative_path,
                 size,
-                set_clipboard_on_complete,
+                drop_behavior: hdr_behavior,
             } => {
                 current_transfer_id = transfer_id;
                 total_files = tf;
-                should_set_clipboard |= set_clipboard_on_complete;
+                drop_behavior = hdr_behavior;
                 observed_total_bytes = observed_total_bytes.saturating_add(size);
 
                 let safe_rel = sanitize_relative_path(&relative_path)?;
@@ -368,7 +421,7 @@ where
             }
             BulkMessage::TransferComplete { transfer_id } => {
                 on_progress(TransferProgress {
-                    transfer_id,
+                    transfer_id: transfer_id.clone(),
                     peer_name,
                     direction: TransferDirection::Receive,
                     status: TransferStatus::Completed,
@@ -383,7 +436,11 @@ where
                         .collect(),
                     error: None,
                 });
-                return Ok((saved_paths, should_set_clipboard));
+                return Ok(BulkReceivedItem::Files {
+                    transfer_id,
+                    saved_paths,
+                    drop_behavior,
+                });
             }
             BulkMessage::TransferCancel {
                 transfer_id,

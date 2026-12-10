@@ -1,6 +1,9 @@
 pub mod crypto;
 pub mod discovery;
 pub mod transfer;
+pub mod udp_fast;
+
+pub use udp_fast::{UdpFastClient, UdpFastHost, UdpPeerHandle, UdpSessionKeys};
 
 use crate::crypto::{
     compute_auth_proof, derive_session_ciphers, generate_ephemeral_keypair, handshake_transcript,
@@ -48,9 +51,10 @@ pub enum NetError {
 async fn write_plain_frame<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<(), NetError> {
     let payload = encode_message(msg)?;
     let len = payload.len() as u32;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(&payload).await?;
-    stream.flush().await?;
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    stream.write_all(&frame).await?;
     Ok(())
 }
 
@@ -102,9 +106,10 @@ impl EncryptedWriter {
         let plaintext = encode_message(msg)?;
         let ciphertext = self.cipher.encrypt(&plaintext)?;
         let len = ciphertext.len() as u32;
-        self.writer.write_all(&len.to_be_bytes()).await?;
-        self.writer.write_all(&ciphertext).await?;
-        self.writer.flush().await?;
+        let mut frame = Vec::with_capacity(4 + ciphertext.len());
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&ciphertext);
+        self.writer.write_all(&frame).await?;
         Ok(())
     }
 }
@@ -116,6 +121,7 @@ pub struct HandshakedConnection {
     pub peer_addr: SocketAddr,
     pub reader: EncryptedReader,
     pub writer: EncryptedWriter,
+    pub udp_keys: UdpSessionKeys,
 }
 
 /// Accept an incoming client TCP connection, perform X25519 + mutual PIN HMAC handshake,
@@ -198,6 +204,13 @@ pub async fn accept_handshake(
         .await?;
 
         let ciphers = derive_session_ciphers(&shared, &transcript, pin, true)?;
+        let udp_keys = UdpSessionKeys {
+            session_token: ciphers.udp_session_token,
+            tx_key: ciphers.udp_tx_key,
+            rx_key: ciphers.udp_rx_key,
+            tx_prefix: ciphers.udp_tx_prefix,
+            rx_prefix: ciphers.udp_rx_prefix,
+        };
         let (read_half, write_half) = stream.into_split();
         Ok(HandshakedConnection {
             channel: client_hello.channel,
@@ -212,6 +225,7 @@ pub async fn accept_handshake(
                 writer: write_half,
                 cipher: ciphers.tx,
             },
+            udp_keys,
         })
     })
     .await
@@ -284,6 +298,13 @@ pub async fn connect_handshake(
         }
 
         let ciphers = derive_session_ciphers(&shared, &transcript, pin, false)?;
+        let udp_keys = UdpSessionKeys {
+            session_token: ciphers.udp_session_token,
+            tx_key: ciphers.udp_tx_key,
+            rx_key: ciphers.udp_rx_key,
+            tx_prefix: ciphers.udp_tx_prefix,
+            rx_prefix: ciphers.udp_rx_prefix,
+        };
         let (read_half, write_half) = stream.into_split();
         Ok(HandshakedConnection {
             channel,
@@ -298,6 +319,7 @@ pub async fn connect_handshake(
                 writer: write_half,
                 cipher: ciphers.tx,
             },
+            udp_keys,
         })
     })
     .await

@@ -1,6 +1,6 @@
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Nonce,
+    aead::{Aead, AeadInPlace, KeyInit},
+    ChaCha20Poly1305, Nonce, Tag,
 };
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -149,10 +149,15 @@ impl CipherHalf {
 pub struct SessionCipherPair {
     pub tx: CipherHalf,
     pub rx: CipherHalf,
+    pub udp_session_token: [u8; 8],
+    pub udp_tx_key: [u8; 32],
+    pub udp_rx_key: [u8; 32],
+    pub udp_tx_prefix: [u8; 4],
+    pub udp_rx_prefix: [u8; 4],
 }
 
-/// Derive distinct unidirectional TX/RX AEAD keys from the X25519 shared secret,
-/// transcript salt, and pairing PIN.
+/// Derive distinct unidirectional TX/RX AEAD keys (both TCP stream and UDP fast-lane)
+/// from the X25519 shared secret, transcript salt, and pairing PIN.
 pub fn derive_session_ciphers(
     shared_secret: &[u8; 32],
     transcript: &[u8; 32],
@@ -169,6 +174,11 @@ pub fn derive_session_ciphers(
     let mut s2c_key = [0u8; 32];
     let mut c2s_prefix = [0u8; 4];
     let mut s2c_prefix = [0u8; 4];
+    let mut udp_token = [0u8; 8];
+    let mut udp_c2s_key = [0u8; 32];
+    let mut udp_s2c_key = [0u8; 32];
+    let mut udp_c2s_prefix = [0u8; 4];
+    let mut udp_s2c_prefix = [0u8; 4];
 
     hk.expand(b"crosslink-c2s-key-v1", &mut c2s_key)
         .map_err(|_| CryptoError::KdfFailed)?;
@@ -178,17 +188,119 @@ pub fn derive_session_ciphers(
         .map_err(|_| CryptoError::KdfFailed)?;
     hk.expand(b"crosslink-s2c-nonce-v1", &mut s2c_prefix)
         .map_err(|_| CryptoError::KdfFailed)?;
+    hk.expand(b"crosslink-udp-token-v1", &mut udp_token)
+        .map_err(|_| CryptoError::KdfFailed)?;
+    hk.expand(b"crosslink-udp-c2s-key-v1", &mut udp_c2s_key)
+        .map_err(|_| CryptoError::KdfFailed)?;
+    hk.expand(b"crosslink-udp-s2c-key-v1", &mut udp_s2c_key)
+        .map_err(|_| CryptoError::KdfFailed)?;
+    hk.expand(b"crosslink-udp-c2s-nonce-v1", &mut udp_c2s_prefix)
+        .map_err(|_| CryptoError::KdfFailed)?;
+    hk.expand(b"crosslink-udp-s2c-nonce-v1", &mut udp_s2c_prefix)
+        .map_err(|_| CryptoError::KdfFailed)?;
 
     if is_server {
         Ok(SessionCipherPair {
             tx: CipherHalf::new(s2c_key, s2c_prefix),
             rx: CipherHalf::new(c2s_key, c2s_prefix),
+            udp_session_token: udp_token,
+            udp_tx_key: udp_s2c_key,
+            udp_rx_key: udp_c2s_key,
+            udp_tx_prefix: udp_s2c_prefix,
+            udp_rx_prefix: udp_c2s_prefix,
         })
     } else {
         Ok(SessionCipherPair {
             tx: CipherHalf::new(c2s_key, c2s_prefix),
             rx: CipherHalf::new(s2c_key, s2c_prefix),
+            udp_session_token: udp_token,
+            udp_tx_key: udp_c2s_key,
+            udp_rx_key: udp_s2c_key,
+            udp_tx_prefix: udp_c2s_prefix,
+            udp_rx_prefix: udp_s2c_prefix,
         })
+    }
+}
+
+/// Stateless-nonce ChaCha20-Poly1305 AEAD helper for UDP Fast-Lane datagrams.
+/// Uses explicit packet sequence number as nonce suffix so out-of-order/dropped
+/// UDP datagrams never desynchronize the cipher.
+pub struct UdpDatagramCipher {
+    cipher: ChaCha20Poly1305,
+    nonce_prefix: [u8; 4],
+}
+
+impl UdpDatagramCipher {
+    pub fn new(key: [u8; 32], nonce_prefix: [u8; 4]) -> Self {
+        Self {
+            cipher: ChaCha20Poly1305::new((&key).into()),
+            nonce_prefix,
+        }
+    }
+
+    fn make_nonce(&self, seq: u64) -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&self.nonce_prefix);
+        nonce[4..].copy_from_slice(&seq.to_be_bytes());
+        nonce
+    }
+
+    pub fn encrypt_seq(&self, seq: u64, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let n = self.make_nonce(seq);
+        self.cipher
+            .encrypt(Nonce::from_slice(&n), plaintext)
+            .map_err(|_| CryptoError::EncryptFailed)
+    }
+
+    pub fn decrypt_seq(&self, seq: u64, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let n = self.make_nonce(seq);
+        self.cipher
+            .decrypt(Nonce::from_slice(&n), ciphertext)
+            .map_err(|_| CryptoError::DecryptFailed)
+    }
+
+    /// Zero-allocation stack encryption: writes `plaintext.len() + 16` bytes into `out`.
+    pub fn encrypt_seq_into(
+        &self,
+        seq: u64,
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        let total = plaintext.len() + 16;
+        if out.len() < total {
+            return Err(CryptoError::EncryptFailed);
+        }
+        out[..plaintext.len()].copy_from_slice(plaintext);
+        let n = self.make_nonce(seq);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&n), b"", &mut out[..plaintext.len()])
+            .map_err(|_| CryptoError::EncryptFailed)?;
+        out[plaintext.len()..total].copy_from_slice(tag.as_slice());
+        Ok(total)
+    }
+
+    /// Zero-allocation stack decryption: writes `ciphertext.len() - 16` bytes into `out`.
+    pub fn decrypt_seq_into(
+        &self,
+        seq: u64,
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        if ciphertext.len() < 16 {
+            return Err(CryptoError::DecryptFailed);
+        }
+        let pt_len = ciphertext.len() - 16;
+        if out.len() < pt_len {
+            return Err(CryptoError::DecryptFailed);
+        }
+        out[..pt_len].copy_from_slice(&ciphertext[..pt_len]);
+        let tag = Tag::from_slice(&ciphertext[pt_len..]);
+        let n = self.make_nonce(seq);
+        self.cipher
+            .decrypt_in_place_detached(Nonce::from_slice(&n), b"", &mut out[..pt_len], tag)
+            .map_err(|_| CryptoError::DecryptFailed)?;
+        Ok(pt_len)
     }
 }
 

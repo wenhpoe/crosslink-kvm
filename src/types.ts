@@ -33,7 +33,18 @@ export interface ConnectedPeerInfo {
   grid_pos: GridPos;
   rtt_ms: number | null;
   has_bulk_channel: boolean;
+  udp_fast_lane_active: boolean;
   is_focused: boolean;
+}
+
+export interface ActiveFileDragInfo {
+  transfer_id: string;
+  peer_name: string;
+  direction: "outgoing" | "incoming" | string;
+  file_count: number;
+  summary: string;
+  total_bytes: number;
+  transferred_bytes: number;
 }
 
 export interface TopologyDeviceSnapshot {
@@ -134,6 +145,8 @@ export interface EngineSnapshot {
   active_focus_device_name: string;
   client_connected_host: string | null;
   client_status_message: string;
+  udp_fast_lane_active: boolean;
+  active_file_drag: ActiveFileDragInfo | null;
   peers: ConnectedPeerInfo[];
   topology_devices: TopologyDeviceSnapshot[];
   discovered: DiscoveredPeerInfo[];

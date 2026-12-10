@@ -5,38 +5,80 @@ use crate::{
 use crosslink_protocol::{Edge, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind, ScreenInfo};
 use parking_lot::Mutex;
 use std::collections::HashSet;
+use std::ffi::{c_void, OsString};
 use std::mem::size_of;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
-use windows_sys::Win32::Foundation::{BOOL, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
+use windows_sys::core::{GUID, HRESULT};
+use windows_sys::Win32::Foundation::{
+    BOOL, E_NOINTERFACE, HWND, LPARAM, LRESULT, POINT, RECT, S_OK, TRUE, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
+use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Ole::{
+    OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+    DROPEFFECT_NONE,
+};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_ESCAPE,
 };
+use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    PostThreadMessageW, SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSLLHOOKSTRUCT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
+    GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, PostMessageW, PostThreadMessageW,
+    RegisterClassW, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint,
+    GA_ROOT, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
+    LWA_ALPHA, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
 };
 
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+const CF_HDROP_FMT: u16 = 15;
+const WM_APP_SHOW_CATCHER: u32 = WM_APP + 10;
+const WM_APP_HIDE_CATCHER: u32 = WM_APP + 11;
+
+const EDGE_BIT_LEFT: u8 = 1 << 0;
+const EDGE_BIT_RIGHT: u8 = 1 << 1;
+const EDGE_BIT_TOP: u8 = 1 << 2;
+const EDGE_BIT_BOTTOM: u8 = 1 << 3;
+
+const IID_IUNKNOWN: GUID = GUID {
+    data1: 0x0000_0000,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_IDROPTARGET: GUID = GUID {
+    data1: 0x0000_0122,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -120,6 +162,88 @@ pub fn check_diagnostics() -> PlatformDiagnostics {
     }
 }
 
+/// Detect whether the cursor is currently directly over the Windows Desktop wallpaper/icons.
+pub fn is_cursor_over_desktop() -> bool {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.is_null() {
+            return true;
+        }
+        let mut cls_buf = [0u16; 128];
+        let n = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let cls = String::from_utf16_lossy(&cls_buf[..n.max(0) as usize]);
+
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let root_cls = if !root.is_null() {
+            let rn = GetClassNameW(root, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            String::from_utf16_lossy(&cls_buf[..rn.max(0) as usize])
+        } else {
+            String::new()
+        };
+
+        matches!(root_cls.as_str(), "Progman" | "WorkerW")
+            || matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32"
+            )
+    }
+}
+
+/// Focus the top-level window currently under the cursor so a cross-screen Ctrl+V lands inside it.
+pub fn focus_window_under_cursor() {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.is_null() {
+            return;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if !root.is_null() { root } else { hwnd };
+        SetForegroundWindow(target);
+    }
+}
+
+/// Synthesize a clean Escape keypress to cancel Explorer's local `DoDragDrop` loop
+/// while keeping the user's physical left mouse button held down.
+fn send_synthetic_escape() {
+    unsafe {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_ESCAPE,
+                        wScan: 0x01,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_ESCAPE,
+                        wScan: 0x01,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32);
+    }
+}
+
 struct HookSharedState {
     captured: AtomicBool,
     anchor_x: AtomicI32,
@@ -127,6 +251,23 @@ struct HookSharedState {
     capture_entered_ms: AtomicU64,
     ctrl_down: AtomicBool,
     alt_down: AtomicBool,
+    // Cross-screen file drag state
+    local_left_down: AtomicBool,
+    remote_file_dragging: AtomicBool,
+    connected_edges_mask: AtomicU8,
+    catcher_hwnd: AtomicIsize,
+    catcher_visible: AtomicBool,
+    catcher_edge: AtomicU8,
+    catcher_cursor_x: AtomicI32,
+    catcher_cursor_y: AtomicI32,
+    catcher_last_x: AtomicI32,
+    catcher_last_y: AtomicI32,
+    drag_catch_suppressed: AtomicBool,
+    last_drag_trigger_ms: AtomicU64,
+    vx: AtomicI32,
+    vy: AtomicI32,
+    vw: AtomicI32,
+    vh: AtomicI32,
     tx: Mutex<Option<SyncSender<CapturedEvent>>>,
 }
 
@@ -134,6 +275,7 @@ static HOOK_STATE: OnceLock<Arc<HookSharedState>> = OnceLock::new();
 
 fn shared_hook_state() -> &'static Arc<HookSharedState> {
     HOOK_STATE.get_or_init(|| {
+        let s = get_screen_info();
         Arc::new(HookSharedState {
             captured: AtomicBool::new(false),
             anchor_x: AtomicI32::new(500),
@@ -141,9 +283,33 @@ fn shared_hook_state() -> &'static Arc<HookSharedState> {
             capture_entered_ms: AtomicU64::new(0),
             ctrl_down: AtomicBool::new(false),
             alt_down: AtomicBool::new(false),
+            local_left_down: AtomicBool::new(false),
+            remote_file_dragging: AtomicBool::new(false),
+            connected_edges_mask: AtomicU8::new(0),
+            catcher_hwnd: AtomicIsize::new(0),
+            catcher_visible: AtomicBool::new(false),
+            catcher_edge: AtomicU8::new(0),
+            catcher_cursor_x: AtomicI32::new(0),
+            catcher_cursor_y: AtomicI32::new(0),
+            catcher_last_x: AtomicI32::new(0),
+            catcher_last_y: AtomicI32::new(0),
+            drag_catch_suppressed: AtomicBool::new(false),
+            last_drag_trigger_ms: AtomicU64::new(0),
+            vx: AtomicI32::new(s.virtual_x),
+            vy: AtomicI32::new(s.virtual_y),
+            vw: AtomicI32::new(s.virtual_width),
+            vh: AtomicI32::new(s.virtual_height),
             tx: Mutex::new(None),
         })
     })
+}
+
+fn refresh_hook_screen_bounds(state: &HookSharedState) {
+    let s = get_screen_info();
+    state.vx.store(s.virtual_x, Ordering::Relaxed);
+    state.vy.store(s.virtual_y, Ordering::Relaxed);
+    state.vw.store(s.virtual_width.max(1), Ordering::Relaxed);
+    state.vh.store(s.virtual_height.max(1), Ordering::Relaxed);
 }
 
 fn emit_event(evt: CapturedEvent) {
@@ -152,6 +318,385 @@ fn emit_event(evt: CapturedEvent) {
             let _ = tx.try_send(evt);
         }
     }
+}
+
+fn post_hide_catcher(state: &HookSharedState) {
+    if state.catcher_visible.swap(false, Ordering::AcqRel) {
+        let raw = state.catcher_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_APP_HIDE_CATCHER, 0, 0);
+            }
+        }
+    }
+}
+
+/// Detect whether `(x, y)` is within `margin` pixels of any currently connected screen edge.
+/// Returns `Some(edge_idx)` where `0=Left, 1=Right, 2=Top, 3=Bottom`.
+fn detect_near_connected_edge(state: &HookSharedState, x: i32, y: i32, margin: i32) -> Option<u8> {
+    let mask = state.connected_edges_mask.load(Ordering::Relaxed);
+    if mask == 0 {
+        return None;
+    }
+    let vx = state.vx.load(Ordering::Relaxed);
+    let vy = state.vy.load(Ordering::Relaxed);
+    let vw = state.vw.load(Ordering::Relaxed).max(1);
+    let vh = state.vh.load(Ordering::Relaxed).max(1);
+    let max_x = vx + vw - 1;
+    let max_y = vy + vh - 1;
+
+    if (mask & EDGE_BIT_LEFT) != 0 && x <= vx + margin {
+        return Some(0);
+    }
+    if (mask & EDGE_BIT_RIGHT) != 0 && x >= max_x - margin {
+        return Some(1);
+    }
+    if (mask & EDGE_BIT_TOP) != 0 && y <= vy + margin {
+        return Some(2);
+    }
+    if (mask & EDGE_BIT_BOTTOM) != 0 && y >= max_y - margin {
+        return Some(3);
+    }
+    None
+}
+
+fn edge_and_norm_from_idx(state: &HookSharedState, edge_idx: u8, x: i32, y: i32) -> (Edge, f32) {
+    let vx = state.vx.load(Ordering::Relaxed);
+    let vy = state.vy.load(Ordering::Relaxed);
+    let vw = state.vw.load(Ordering::Relaxed).max(1) as f32;
+    let vh = state.vh.load(Ordering::Relaxed).max(1) as f32;
+    match edge_idx {
+        0 => (Edge::Left, ((y - vy) as f32 / vh).clamp(0.02, 0.98)),
+        1 => (Edge::Right, ((y - vy) as f32 / vh).clamp(0.02, 0.98)),
+        2 => (Edge::Top, ((x - vx) as f32 / vw).clamp(0.02, 0.98)),
+        _ => (Edge::Bottom, ((x - vx) as f32 / vw).clamp(0.02, 0.98)),
+    }
+}
+
+// =========================================================================
+// Minimal Pure-Rust COM IDropTarget for Catching Cross-Screen File Drags
+// =========================================================================
+
+#[repr(C)]
+struct IDropTargetVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    drag_enter: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u64, *mut u32) -> HRESULT,
+    drag_over: unsafe extern "system" fn(*mut c_void, u32, u64, *mut u32) -> HRESULT,
+    drag_leave: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    drop: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u64, *mut u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct EdgeDropTarget {
+    vtbl: *const IDropTargetVtbl,
+    ref_count: AtomicU32,
+    hwnd: HWND,
+}
+
+static EDGE_DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
+    query_interface: dt_query_interface,
+    add_ref: dt_add_ref,
+    release: dt_release,
+    drag_enter: dt_drag_enter,
+    drag_over: dt_drag_over,
+    drag_leave: dt_drag_leave,
+    drop: dt_drop,
+};
+
+unsafe extern "system" fn dt_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if riid.is_null() || ppv.is_null() {
+        return E_NOINTERFACE;
+    }
+    let iid = &*riid;
+    if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_IDROPTARGET) {
+        dt_add_ref(this);
+        *ppv = this;
+        S_OK
+    } else {
+        *ppv = null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn dt_add_ref(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const EdgeDropTarget);
+    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn dt_release(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const EdgeDropTarget);
+    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        drop(Box::from_raw(this as *mut EdgeDropTarget));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe fn extract_hdrop_paths(p_data_obj: *mut c_void) -> Vec<PathBuf> {
+    if p_data_obj.is_null() {
+        return Vec::new();
+    }
+    let vtbl = *(p_data_obj as *const *const *const c_void);
+    if vtbl.is_null() {
+        return Vec::new();
+    }
+    // Slot 3 of IDataObject vtable is `GetData(this, pformatetcIn, pmedium) -> HRESULT`.
+    let get_data: unsafe extern "system" fn(
+        *mut c_void,
+        *const FORMATETC,
+        *mut STGMEDIUM,
+    ) -> HRESULT = std::mem::transmute(*vtbl.add(3));
+
+    let fmt = FORMATETC {
+        cfFormat: CF_HDROP_FMT,
+        ptd: null_mut(),
+        dwAspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL as u32,
+    };
+    let mut medium: STGMEDIUM = std::mem::zeroed();
+    let hr = get_data(p_data_obj, &fmt, &mut medium);
+    if hr < 0 || medium.tymed != TYMED_HGLOBAL as u32 {
+        return Vec::new();
+    }
+
+    let mut result = Vec::new();
+    let hglobal = medium.u.hGlobal;
+    if !hglobal.is_null() {
+        let hdrop = hglobal as HDROP;
+        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, null_mut(), 0);
+        for idx in 0..count {
+            let len = DragQueryFileW(hdrop, idx, null_mut(), 0);
+            if len > 0 {
+                let mut buf = vec![0u16; (len + 1) as usize];
+                DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), len + 1);
+                let os = OsString::from_wide(&buf[..len as usize]);
+                result.push(PathBuf::from(os));
+            }
+        }
+    }
+    ReleaseStgMedium(&mut medium);
+    result
+}
+
+unsafe extern "system" fn dt_drag_enter(
+    this: *mut c_void,
+    p_data_obj: *mut c_void,
+    _grf_key_state: u32,
+    pt: u64,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if !pdw_effect.is_null() {
+        *pdw_effect = DROPEFFECT_NONE;
+    }
+    let obj = &*(this as *const EdgeDropTarget);
+    let state = shared_hook_state();
+
+    // Hide the invisible edge strip immediately so Explorer cannot interact further with it.
+    state.catcher_visible.store(false, Ordering::Release);
+    ShowWindow(obj.hwnd, SW_HIDE);
+
+    let paths = extract_hdrop_paths(p_data_obj);
+    if paths.is_empty() {
+        // Non-file OLE drag (e.g. browser text/link): suppress catcher until mouse button released.
+        state.drag_catch_suppressed.store(true, Ordering::Release);
+        return S_OK;
+    }
+
+    let now = now_ms();
+    let prev = state.last_drag_trigger_ms.swap(now, Ordering::AcqRel);
+    if now.saturating_sub(prev) < 350 {
+        return S_OK;
+    }
+
+    let px = (pt & 0xFFFF_FFFF) as i32;
+    let py = ((pt >> 32) & 0xFFFF_FFFF) as i32;
+    let edge_idx = state.catcher_edge.load(Ordering::Relaxed);
+    let (edge, normalized_pos) = edge_and_norm_from_idx(state, edge_idx, px, py);
+
+    debug!(
+        "Cross-screen file drag caught on {:?} edge ({} item(s))",
+        edge,
+        paths.len()
+    );
+
+    // Mark remote drag active BEFORE emitting event, and cancel local Explorer drag cleanly.
+    state.remote_file_dragging.store(true, Ordering::Release);
+    send_synthetic_escape();
+    emit_event(CapturedEvent::EdgeFileDragStart {
+        edge,
+        normalized_pos,
+        paths,
+    });
+
+    S_OK
+}
+
+unsafe extern "system" fn dt_drag_over(
+    _this: *mut c_void,
+    _grf_key_state: u32,
+    _pt: u64,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if !pdw_effect.is_null() {
+        *pdw_effect = DROPEFFECT_NONE;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dt_drag_leave(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn dt_drop(
+    _this: *mut c_void,
+    _p_data_obj: *mut c_void,
+    _grf_key_state: u32,
+    _pt: u64,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if !pdw_effect.is_null() {
+        *pdw_effect = DROPEFFECT_NONE;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn catcher_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_SHOW_CATCHER => {
+            let state = shared_hook_state();
+            if !state.local_left_down.load(Ordering::Acquire)
+                || state.captured.load(Ordering::Acquire)
+                || state.drag_catch_suppressed.load(Ordering::Acquire)
+            {
+                state.catcher_visible.store(false, Ordering::Release);
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            let edge_idx = state.catcher_edge.load(Ordering::Relaxed);
+            let cx = state.catcher_cursor_x.load(Ordering::Relaxed);
+            let cy = state.catcher_cursor_y.load(Ordering::Relaxed);
+            let vx = state.vx.load(Ordering::Relaxed);
+            let vy = state.vy.load(Ordering::Relaxed);
+            let vw = state.vw.load(Ordering::Relaxed).max(1);
+            let vh = state.vh.load(Ordering::Relaxed).max(1);
+            let max_x = vx + vw - 1;
+            let max_y = vy + vh - 1;
+
+            let strip_thick = 14;
+            let strip_span = 280;
+            let (wx, wy, ww, wh) = match edge_idx {
+                0 => {
+                    let h = strip_span.min(vh);
+                    let y = (cy - h / 2).clamp(vy, vy + vh - h);
+                    (vx, y, strip_thick, h)
+                }
+                1 => {
+                    let h = strip_span.min(vh);
+                    let y = (cy - h / 2).clamp(vy, vy + vh - h);
+                    (max_x - strip_thick + 1, y, strip_thick, h)
+                }
+                2 => {
+                    let w = strip_span.min(vw);
+                    let x = (cx - w / 2).clamp(vx, vx + vw - w);
+                    (x, vy, w, strip_thick)
+                }
+                _ => {
+                    let w = strip_span.min(vw);
+                    let x = (cx - w / 2).clamp(vx, vx + vw - w);
+                    (x, max_y - strip_thick + 1, w, strip_thick)
+                }
+            };
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                wx,
+                wy,
+                ww,
+                wh,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            state.catcher_visible.store(true, Ordering::Release);
+            0
+        }
+        WM_APP_HIDE_CATCHER => {
+            let state = shared_hook_state();
+            state.catcher_visible.store(false, Ordering::Release);
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+unsafe fn create_edge_catcher_window(hmod: *mut c_void) -> Option<(HWND, *mut EdgeDropTarget)> {
+    let class_name: Vec<u16> = "CrossLinkEdgeDropCatcher\0".encode_utf16().collect();
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(catcher_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hmod,
+        hIcon: null_mut(),
+        hCursor: null_mut(),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: class_name.as_ptr(),
+    };
+    RegisterClassW(&wc);
+
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        class_name.as_ptr(),
+        class_name.as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        14,
+        280,
+        null_mut(),
+        null_mut(),
+        hmod,
+        null_mut(),
+    );
+    if hwnd.is_null() {
+        warn!("Failed to create invisible edge drop-catcher window");
+        return None;
+    }
+
+    // Alpha = 1/255: completely invisible to the eye while still receiving OLE DragEnter hit-tests.
+    SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+    ShowWindow(hwnd, SW_HIDE);
+
+    let target = Box::into_raw(Box::new(EdgeDropTarget {
+        vtbl: &EDGE_DROP_TARGET_VTBL,
+        ref_count: AtomicU32::new(1),
+        hwnd,
+    }));
+
+    let hr = RegisterDragDrop(hwnd, target as *mut c_void);
+    if hr < 0 {
+        warn!("RegisterDragDrop failed with HRESULT 0x{:08x}", hr as u32);
+        dt_release(target as *mut c_void);
+        DestroyWindow(hwnd);
+        return None;
+    }
+
+    Some((hwnd, target))
 }
 
 unsafe extern "system" fn low_level_mouse_proc(
@@ -171,11 +716,56 @@ unsafe extern "system" fn low_level_mouse_proc(
         let msg = w_param as u32;
 
         if !captured {
-            if msg == WM_MOUSEMOVE {
-                emit_event(CapturedEvent::LocalMouseMove {
-                    x: info.pt.x,
-                    y: info.pt.y,
-                });
+            match msg {
+                WM_LBUTTONDOWN => {
+                    state.local_left_down.store(true, Ordering::Release);
+                    state.drag_catch_suppressed.store(false, Ordering::Release);
+                }
+                WM_LBUTTONUP => {
+                    state.local_left_down.store(false, Ordering::Release);
+                    state.drag_catch_suppressed.store(false, Ordering::Release);
+                    post_hide_catcher(state);
+                }
+                WM_MOUSEMOVE => {
+                    if state.local_left_down.load(Ordering::Acquire) {
+                        if !state.drag_catch_suppressed.load(Ordering::Acquire) {
+                            if let Some(edge_idx) =
+                                detect_near_connected_edge(state, info.pt.x, info.pt.y, 18)
+                            {
+                                state.catcher_edge.store(edge_idx, Ordering::Relaxed);
+                                state.catcher_cursor_x.store(info.pt.x, Ordering::Relaxed);
+                                state.catcher_cursor_y.store(info.pt.y, Ordering::Relaxed);
+                                let already_vis = state.catcher_visible.load(Ordering::Acquire);
+                                let lx = state.catcher_last_x.load(Ordering::Relaxed);
+                                let ly = state.catcher_last_y.load(Ordering::Relaxed);
+                                if !already_vis
+                                    || (info.pt.x - lx).abs() > 50
+                                    || (info.pt.y - ly).abs() > 50
+                                {
+                                    state.catcher_last_x.store(info.pt.x, Ordering::Relaxed);
+                                    state.catcher_last_y.store(info.pt.y, Ordering::Relaxed);
+                                    let raw = state.catcher_hwnd.load(Ordering::Acquire);
+                                    if raw != 0 {
+                                        PostMessageW(raw as HWND, WM_APP_SHOW_CATCHER, 0, 0);
+                                    }
+                                }
+                            } else if state.catcher_visible.load(Ordering::Acquire)
+                                && detect_near_connected_edge(state, info.pt.x, info.pt.y, 36)
+                                    .is_none()
+                            {
+                                post_hide_catcher(state);
+                            }
+                        }
+                        // Suppress normal edge-crossing while left button is held so window snapping
+                        // doesn't jump screens and OLE IDropTarget has a race-free runway for files.
+                    } else {
+                        emit_event(CapturedEvent::LocalMouseMove {
+                            x: info.pt.x,
+                            y: info.pt.y,
+                        });
+                    }
+                }
+                _ => {}
             }
             return CallNextHookEx(null_mut(), n_code, w_param, l_param);
         }
@@ -189,7 +779,8 @@ unsafe extern "system" fn low_level_mouse_proc(
                 let dy = info.pt.y - ay;
 
                 // Filter out any single huge jump caused by pre-warp queued cursor coordinates.
-                let elapsed = now_ms().saturating_sub(state.capture_entered_ms.load(Ordering::Relaxed));
+                let elapsed =
+                    now_ms().saturating_sub(state.capture_entered_ms.load(Ordering::Relaxed));
                 if elapsed < 50 && (dx.abs() > 240 || dy.abs() > 240) {
                     return 1;
                 }
@@ -210,6 +801,11 @@ unsafe extern "system" fn low_level_mouse_proc(
                 return 1;
             }
             WM_LBUTTONUP => {
+                state.local_left_down.store(false, Ordering::Release);
+                if state.remote_file_dragging.swap(false, Ordering::AcqRel) {
+                    emit_event(CapturedEvent::EdgeFileDragDrop);
+                    return 1;
+                }
                 emit_event(CapturedEvent::RemoteInput(InputEvent::MouseButton {
                     button: MouseButton::Left,
                     pressed: false,
@@ -322,6 +918,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
             && state.alt_down.load(Ordering::Relaxed)
         {
             if state.captured.swap(false, Ordering::AcqRel) {
+                state.remote_file_dragging.store(false, Ordering::Release);
                 emit_event(CapturedEvent::EmergencyRelease);
                 return 1;
             }
@@ -343,6 +940,7 @@ struct WindowsCaptureHandle {
 impl InputCaptureHandle for WindowsCaptureHandle {
     fn enter_remote_mode(&self, anchor_x: i32, anchor_y: i32) {
         let state = shared_hook_state();
+        post_hide_catcher(state);
         state.anchor_x.store(anchor_x, Ordering::Relaxed);
         state.anchor_y.store(anchor_y, Ordering::Relaxed);
         state.capture_entered_ms.store(now_ms(), Ordering::Relaxed);
@@ -355,6 +953,9 @@ impl InputCaptureHandle for WindowsCaptureHandle {
     fn exit_remote_mode(&self, return_x: i32, return_y: i32) {
         let state = shared_hook_state();
         state.captured.store(false, Ordering::Release);
+        state.remote_file_dragging.store(false, Ordering::Release);
+        state.local_left_down.store(false, Ordering::Release);
+        post_hide_catcher(state);
         unsafe {
             SetCursorPos(return_x, return_y);
         }
@@ -364,12 +965,44 @@ impl InputCaptureHandle for WindowsCaptureHandle {
         shared_hook_state().captured.load(Ordering::Acquire)
     }
 
+    fn set_connected_edges(&self, edges: [bool; 4]) {
+        let state = shared_hook_state();
+        let mut mask = 0u8;
+        if edges[0] {
+            mask |= EDGE_BIT_LEFT;
+        }
+        if edges[1] {
+            mask |= EDGE_BIT_RIGHT;
+        }
+        if edges[2] {
+            mask |= EDGE_BIT_TOP;
+        }
+        if edges[3] {
+            mask |= EDGE_BIT_BOTTOM;
+        }
+        state.connected_edges_mask.store(mask, Ordering::Relaxed);
+        refresh_hook_screen_bounds(state);
+        if mask == 0 {
+            post_hide_catcher(state);
+        }
+    }
+
+    fn set_remote_file_dragging(&self, active: bool) {
+        shared_hook_state()
+            .remote_file_dragging
+            .store(active, Ordering::Release);
+    }
+
     fn stop(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
         let state = shared_hook_state();
         state.captured.store(false, Ordering::Release);
+        state.remote_file_dragging.store(false, Ordering::Release);
+        state.local_left_down.store(false, Ordering::Release);
+        state.connected_edges_mask.store(0, Ordering::Relaxed);
+        post_hide_catcher(state);
         *state.tx.lock() = None;
         let tid = self.thread_id.load(Ordering::Acquire);
         if tid != 0 {
@@ -393,6 +1026,10 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         state.captured.store(false, Ordering::Release);
         state.ctrl_down.store(false, Ordering::Relaxed);
         state.alt_down.store(false, Ordering::Relaxed);
+        state.local_left_down.store(false, Ordering::Release);
+        state.remote_file_dragging.store(false, Ordering::Release);
+        state.drag_catch_suppressed.store(false, Ordering::Release);
+        refresh_hook_screen_bounds(state);
         *state.tx.lock() = Some(tx);
     }
 
@@ -406,10 +1043,32 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
             let tid = GetCurrentThreadId();
             thread_id_clone.store(tid, Ordering::Release);
 
+            // Initialize OLE STA on the hook thread so our invisible edge strip can catch CF_HDROP.
+            let ole_ok = OleInitialize(null_mut()) >= 0;
             let hmod = GetModuleHandleW(null());
+            let catcher = if ole_ok {
+                create_edge_catcher_window(hmod)
+            } else {
+                None
+            };
+            if let Some((hwnd, _)) = catcher {
+                shared_hook_state()
+                    .catcher_hwnd
+                    .store(hwnd as isize, Ordering::Release);
+            }
+
             let mouse_hook: HHOOK =
                 SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
             if mouse_hook.is_null() {
+                if let Some((hwnd, target)) = catcher {
+                    shared_hook_state().catcher_hwnd.store(0, Ordering::Release);
+                    let _ = RevokeDragDrop(hwnd);
+                    DestroyWindow(hwnd);
+                    dt_release(target as *mut c_void);
+                }
+                if ole_ok {
+                    OleUninitialize();
+                }
                 let _ = ready_tx.send(Err("SetWindowsHookExW(WH_MOUSE_LL) failed".to_string()));
                 return;
             }
@@ -417,11 +1076,20 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0);
             if kb_hook.is_null() {
                 UnhookWindowsHookEx(mouse_hook);
+                if let Some((hwnd, target)) = catcher {
+                    shared_hook_state().catcher_hwnd.store(0, Ordering::Release);
+                    let _ = RevokeDragDrop(hwnd);
+                    DestroyWindow(hwnd);
+                    dt_release(target as *mut c_void);
+                }
+                if ole_ok {
+                    OleUninitialize();
+                }
                 let _ = ready_tx.send(Err("SetWindowsHookExW(WH_KEYBOARD_LL) failed".to_string()));
                 return;
             }
 
-            debug!("Win32 low-level mouse & keyboard hooks installed (tid={tid})");
+            debug!("Win32 low-level mouse/keyboard hooks & OLE edge catcher active (tid={tid})");
             let _ = ready_tx.send(Ok(()));
 
             let mut msg = std::mem::zeroed();
@@ -432,7 +1100,19 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
 
             UnhookWindowsHookEx(mouse_hook);
             UnhookWindowsHookEx(kb_hook);
-            debug!("Win32 low-level hooks uninstalled");
+            if let Some((hwnd, target)) = catcher {
+                shared_hook_state().catcher_hwnd.store(0, Ordering::Release);
+                shared_hook_state()
+                    .catcher_visible
+                    .store(false, Ordering::Release);
+                let _ = RevokeDragDrop(hwnd);
+                DestroyWindow(hwnd);
+                dt_release(target as *mut c_void);
+            }
+            if ole_ok {
+                OleUninitialize();
+            }
+            debug!("Win32 low-level hooks & OLE edge catcher cleaned up");
         })
         .map_err(|e| InputError::CaptureInit(e.to_string()))?;
 
@@ -449,12 +1129,41 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
     }
 }
 
+struct CachedScreen {
+    info: ScreenInfo,
+    updated_at: Instant,
+}
+
 struct WindowsInjector {
     pressed_keys: Mutex<HashSet<KeyCode>>,
     pressed_buttons: Mutex<HashSet<MouseButton>>,
+    cached_screen: Mutex<CachedScreen>,
 }
 
 impl WindowsInjector {
+    /// Zero-IPC hot-path screen geometry lookup (refreshed at most once every 2 seconds).
+    fn cached_screen_bounds(&self) -> (i32, i32, i32, i32) {
+        let mut guard = self.cached_screen.lock();
+        if guard.updated_at.elapsed() >= Duration::from_secs(2) {
+            guard.info = get_screen_info();
+            guard.updated_at = Instant::now();
+        }
+        (
+            guard.info.virtual_x,
+            guard.info.virtual_y,
+            guard.info.virtual_width,
+            guard.info.virtual_height,
+        )
+    }
+
+    fn refresh_screen_info(&self) -> ScreenInfo {
+        let info = get_screen_info();
+        let mut guard = self.cached_screen.lock();
+        guard.info = info.clone();
+        guard.updated_at = Instant::now();
+        info
+    }
+
     fn send_mouse_input(&self, mi: MOUSEINPUT) -> Result<(), InputError> {
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -524,23 +1233,17 @@ impl InputInjector for WindowsInjector {
     fn inject(&self, event: InputEvent, swap_ctrl_meta: bool) -> Result<(), InputError> {
         match event {
             InputEvent::MouseMoveRel { dx, dy } => {
-                // Using SetCursorPos with current point keeps 1:1 DPI-consistent virtual desktop movement,
-                // while also emitting MOUSEEVENTF_MOVE for games/apps watching mouse motion.
                 unsafe {
                     let mut pt = POINT { x: 0, y: 0 };
                     if GetCursorPos(&mut pt) != 0 {
-                        let screen = get_screen_info();
-                        let min_x = screen.virtual_x;
-                        let min_y = screen.virtual_y;
-                        let max_x = screen.virtual_x + (screen.virtual_width - 1).max(1);
-                        let max_y = screen.virtual_y + (screen.virtual_height - 1).max(1);
+                        let (min_x, min_y, vw, vh) = self.cached_screen_bounds();
+                        let max_x = min_x + (vw - 1).max(1);
+                        let max_y = min_y + (vh - 1).max(1);
                         let nx = (pt.x + dx).clamp(min_x, max_x);
                         let ny = (pt.y + dy).clamp(min_y, max_y);
-                        let abs_x = (((nx - min_x) as f64) * 65535.0
-                            / (screen.virtual_width - 1).max(1) as f64)
+                        let abs_x = (((nx - min_x) as f64) * 65535.0 / (vw - 1).max(1) as f64)
                             .round() as i32;
-                        let abs_y = (((ny - min_y) as f64) * 65535.0
-                            / (screen.virtual_height - 1).max(1) as f64)
+                        let abs_y = (((ny - min_y) as f64) * 65535.0 / (vh - 1).max(1) as f64)
                             .round() as i32;
                         return self.send_mouse_input(MOUSEINPUT {
                             dx: abs_x,
@@ -591,7 +1294,7 @@ impl InputInjector for WindowsInjector {
                     self.send_mouse_input(MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (dy as i32) as u32,
+                        mouseData: dy as u32,
                         dwFlags: MOUSEEVENTF_WHEEL,
                         time: 0,
                         dwExtraInfo: 0,
@@ -601,7 +1304,7 @@ impl InputInjector for WindowsInjector {
                     self.send_mouse_input(MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (dx as i32) as u32,
+                        mouseData: dx as u32,
                         dwFlags: MOUSEEVENTF_HWHEEL,
                         time: 0,
                         dwExtraInfo: 0,
@@ -626,7 +1329,7 @@ impl InputInjector for WindowsInjector {
     }
 
     fn warp_to_edge(&self, edge: Edge, normalized_pos: f32) -> Result<(i32, i32), InputError> {
-        let screen = get_screen_info();
+        let screen = self.refresh_screen_info();
         let (x, y) = edge_entry_coords(&screen, edge, normalized_pos);
         self.warp_to(x, y)?;
         Ok((x, y))
@@ -652,7 +1355,7 @@ impl InputInjector for WindowsInjector {
     }
 
     fn screen_info(&self) -> ScreenInfo {
-        get_screen_info()
+        self.refresh_screen_info()
     }
 }
 
@@ -660,5 +1363,9 @@ pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
     Ok(Box::new(WindowsInjector {
         pressed_keys: Mutex::new(HashSet::new()),
         pressed_buttons: Mutex::new(HashSet::new()),
+        cached_screen: Mutex::new(CachedScreen {
+            info: get_screen_info(),
+            updated_at: Instant::now(),
+        }),
     }))
 }
