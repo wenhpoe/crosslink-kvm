@@ -1,7 +1,8 @@
-use crate::config::{AppConfig, GridPos};
+use crate::config::{AppConfig, GridPos, PeerProfile};
+use crate::vault::VaultItem;
 use crosslink_input::PlatformDiagnostics;
 use crosslink_net::transfer::TransferProgress;
-use crosslink_protocol::{DeviceRole, OsKind, ScreenInfo, TopologyDeviceSnapshot};
+use crosslink_protocol::{DeviceRole, Edge, OsKind, ScreenInfo, StreamQuality, TopologyDeviceSnapshot};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -11,11 +12,18 @@ pub struct ConnectedPeerInfo {
     pub os: OsKind,
     pub ip: String,
     pub fingerprint: String,
+    pub mac_address: Option<String>,
     pub screen: ScreenInfo,
     pub grid_pos: GridPos,
     pub rtt_ms: Option<u64>,
     pub has_bulk_channel: bool,
     pub udp_fast_lane_active: bool,
+    pub audio_supported: bool,
+    pub audio_streaming: bool,
+    pub audio_level: f32,
+    pub virtual_display_supported: bool,
+    pub screen_streaming: bool,
+    pub profile: PeerProfile,
     pub is_focused: bool,
 }
 
@@ -70,6 +78,54 @@ pub struct LogEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "effect", rename_all = "snake_case")]
+pub enum OverlayEffectEvent {
+    EdgePortal {
+        edge: Edge,
+        normalized_pos: f32,
+        target_name: String,
+        incoming: bool,
+    },
+    CursorSonar {
+        norm_x: f32,
+        norm_y: f32,
+        label: String,
+    },
+    DragBadge {
+        visible: bool,
+        summary: String,
+        progress_pct: u8,
+    },
+    HandoffToast {
+        from_device: String,
+        kind: String,
+        preview: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenFrameEvent {
+    pub device_id: String,
+    pub monitor_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub quality: StreamQuality,
+    pub data_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum UiActionEvent {
+    ToggleClipboardVault,
+    OpenSidecar {
+        host_name: String,
+        width: u32,
+        height: u32,
+    },
+    CloseSidecar,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub role: DeviceRole,
     pub paused: bool,
@@ -77,19 +133,26 @@ pub struct EngineSnapshot {
     pub local_device_name: String,
     pub local_os: OsKind,
     pub local_ip: String,
+    pub local_mac_address: Option<String>,
     pub local_fingerprint: String,
     pub local_screen: ScreenInfo,
+    pub local_virtual_display_supported: bool,
     pub active_focus_device_id: String,
     pub active_focus_device_name: String,
     pub client_connected_host: Option<String>,
     pub client_status_message: String,
     pub udp_fast_lane_active: bool,
+    pub audio_bridge_active: bool,
+    pub audio_device_name: Option<String>,
+    pub sidecar_active_peer_id: Option<String>,
+    pub sidecar_is_virtual: bool,
     pub active_file_drag: Option<ActiveFileDragInfo>,
     pub peers: Vec<ConnectedPeerInfo>,
     pub topology_devices: Vec<TopologyDeviceSnapshot>,
     pub discovered: Vec<DiscoveredPeerInfo>,
     pub transfers: Vec<TransferProgress>,
     pub clipboard_history: Vec<ClipboardHistoryEntry>,
+    pub vault_items: Vec<VaultItem>,
     pub logs: Vec<LogEntry>,
     pub diagnostics: PlatformDiagnostics,
     pub config: AppConfig,
@@ -100,4 +163,7 @@ pub struct EngineSnapshot {
 pub enum EngineEvent {
     Snapshot(EngineSnapshot),
     TransferProgress(TransferProgress),
+    OverlayEffect(OverlayEffectEvent),
+    ScreenFrame(ScreenFrameEvent),
+    UiAction(UiActionEvent),
 }

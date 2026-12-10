@@ -1,8 +1,10 @@
 use crate::{
-    edge_entry_coords, maybe_swap_key, CapturedEvent, InputCaptureHandle, InputError,
-    InputInjector, PlatformDiagnostics,
+    edge_entry_coords, maybe_swap_key, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
+    InputInjector, ModifierState, PlatformDiagnostics,
 };
-use crosslink_protocol::{Edge, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind, ScreenInfo};
+use crosslink_protocol::{
+    Edge, HandoffKind, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind, ScreenInfo,
+};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::ffi::{c_void, OsString};
@@ -21,10 +23,15 @@ use windows_sys::Win32::Foundation::{
     BOOL, E_NOINTERFACE, HWND, LPARAM, LRESULT, POINT, RECT, S_OK, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Ole::{
     OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
     DROPEFFECT_NONE,
@@ -35,22 +42,28 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_ESCAPE,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE,
 };
-use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::Shell::{DragQueryFileW, ShellExecuteW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-    GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, PostMessageW, PostThreadMessageW,
-    RegisterClassW, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint,
-    GA_ROOT, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
-    LWA_ALPHA, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect,
+    GetWindowTextW, PostMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HHOOK, HWND_TOPMOST,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSLLHOOKSTRUCT,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
 };
+
+#[link(name = "user32")]
+extern "system" {
+    fn LockWorkStation() -> BOOL;
+}
 
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const CF_HDROP_FMT: u16 = 15;
@@ -210,6 +223,218 @@ pub fn focus_window_under_cursor() {
     }
 }
 
+pub fn get_cursor_position() -> (i32, i32) {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) != 0 {
+            (pt.x, pt.y)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// Detect whether the foreground Windows window covers an entire monitor (fullscreen game/video/PPT).
+pub fn is_foreground_fullscreen() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut cls_buf = [0u16; 128];
+        let n = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let cls = String::from_utf16_lossy(&cls_buf[..n.max(0) as usize]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "CrossLinkEdgeDropCatcher"
+        ) {
+            return false;
+        }
+
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return false;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        rect.left <= m.left + 2
+            && rect.top <= m.top + 2
+            && rect.right >= m.right - 2
+            && rect.bottom >= m.bottom - 2
+    }
+}
+
+pub fn lock_workstation() -> Result<(), InputError> {
+    let ok = unsafe { LockWorkStation() };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(InputError::InjectFailed("LockWorkStation failed".into()))
+    }
+}
+
+fn send_vk_chord(modifier_vk: u16, key_vk: u16) {
+    unsafe {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: modifier_vk,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: key_vk,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: key_vk,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: modifier_vk,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        SendInput(4, inputs.as_ptr(), size_of::<INPUT>() as i32);
+    }
+}
+
+fn read_clipboard_unicode_text() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            return None;
+        }
+        if OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if !handle.is_null() {
+            let ptr = GlobalLock(handle) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 8192 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                out = Some(String::from_utf16_lossy(slice));
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+/// Grab active browser tab URL on Windows via `Ctrl+L` -> `Ctrl+C` -> `Esc` when a browser is focused.
+pub fn capture_active_browser_url() -> Option<(HandoffKind, String)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut cls_buf = [0u16; 128];
+        let cn = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let cls = String::from_utf16_lossy(&cls_buf[..cn.max(0) as usize]);
+
+        let mut title_buf = [0u16; 256];
+        let tn = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = String::from_utf16_lossy(&title_buf[..tn.max(0) as usize]).to_lowercase();
+
+        let is_browser = cls == "Chrome_WidgetWin_1"
+            || cls == "MozillaWindowClass"
+            || title.contains("chrome")
+            || title.contains("edge")
+            || title.contains("firefox")
+            || title.contains("brave")
+            || title.contains("arc")
+            || title.contains("lucent")
+            || title.contains("vivaldi")
+            || title.contains("opera");
+        if !is_browser {
+            return None;
+        }
+    }
+
+    // Focus address bar, copy URL, restore focus.
+    send_vk_chord(VK_CONTROL, b'L' as u16);
+    thread::sleep(Duration::from_millis(55));
+    send_vk_chord(VK_CONTROL, b'C' as u16);
+    thread::sleep(Duration::from_millis(75));
+    send_synthetic_escape();
+
+    let text = read_clipboard_unicode_text()?;
+    let trimmed = text.trim().to_string();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some((HandoffKind::Url, trimmed))
+    } else {
+        None
+    }
+}
+
+pub fn open_url_in_default_browser(url: &str) -> Result<(), InputError> {
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = format!("{url}\0").encode_utf16().collect();
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) > 32 {
+        Ok(())
+    } else {
+        Err(InputError::InjectFailed("ShellExecuteW open URL failed".into()))
+    }
+}
+
 /// Synthesize a clean Escape keypress to cancel Explorer's local `DoDragDrop` loop
 /// while keeping the user's physical left mouse button held down.
 fn send_synthetic_escape() {
@@ -251,6 +476,7 @@ struct HookSharedState {
     capture_entered_ms: AtomicU64,
     ctrl_down: AtomicBool,
     alt_down: AtomicBool,
+    shift_down: AtomicBool,
     // Cross-screen file drag state
     local_left_down: AtomicBool,
     remote_file_dragging: AtomicBool,
@@ -283,6 +509,7 @@ fn shared_hook_state() -> &'static Arc<HookSharedState> {
             capture_entered_ms: AtomicU64::new(0),
             ctrl_down: AtomicBool::new(false),
             alt_down: AtomicBool::new(false),
+            shift_down: AtomicBool::new(false),
             local_left_down: AtomicBool::new(false),
             remote_file_dragging: AtomicBool::new(false),
             connected_edges_mask: AtomicU8::new(0),
@@ -901,7 +1128,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let code = KeyCode::from_windows_scancode(info.scanCode as u16, extended);
         let state = shared_hook_state();
 
-        // Track modifier state for instant fail-safe unlock hotkey (`Ctrl + Alt + Esc`).
+        // Track modifier state for instant fail-safe unlock (`Ctrl+Alt+Esc`), edge gate, & hotkeys.
         match code {
             KeyCode::ControlLeft | KeyCode::ControlRight => {
                 state.ctrl_down.store(pressed, Ordering::Relaxed);
@@ -909,18 +1136,43 @@ unsafe extern "system" fn low_level_keyboard_proc(
             KeyCode::AltLeft | KeyCode::AltRight => {
                 state.alt_down.store(pressed, Ordering::Relaxed);
             }
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                state.shift_down.store(pressed, Ordering::Relaxed);
+            }
             _ => {}
         }
 
-        if pressed
-            && code == KeyCode::Escape
-            && state.ctrl_down.load(Ordering::Relaxed)
-            && state.alt_down.load(Ordering::Relaxed)
-        {
-            if state.captured.swap(false, Ordering::AcqRel) {
-                state.remote_file_dragging.store(false, Ordering::Release);
-                emit_event(CapturedEvent::EmergencyRelease);
-                return 1;
+        let ctrl = state.ctrl_down.load(Ordering::Relaxed);
+        let alt = state.alt_down.load(Ordering::Relaxed);
+
+        if pressed && ctrl && alt {
+            match code {
+                KeyCode::Escape => {
+                    if state.captured.swap(false, Ordering::AcqRel) {
+                        state.remote_file_dragging.store(false, Ordering::Release);
+                        emit_event(CapturedEvent::EmergencyRelease);
+                        return 1;
+                    }
+                }
+                KeyCode::KeyV => {
+                    emit_event(CapturedEvent::HotkeyTriggered(
+                        GlobalHotkey::OpenClipboardVault,
+                    ));
+                    return 1;
+                }
+                KeyCode::KeyB => {
+                    emit_event(CapturedEvent::HotkeyTriggered(GlobalHotkey::HandoffBeam));
+                    return 1;
+                }
+                KeyCode::KeyF => {
+                    emit_event(CapturedEvent::HotkeyTriggered(GlobalHotkey::FindCursorSonar));
+                    return 1;
+                }
+                KeyCode::KeyL => {
+                    emit_event(CapturedEvent::HotkeyTriggered(GlobalHotkey::SyncLockAll));
+                    return 1;
+                }
+                _ => {}
             }
         }
 
@@ -993,6 +1245,15 @@ impl InputCaptureHandle for WindowsCaptureHandle {
             .store(active, Ordering::Release);
     }
 
+    fn active_modifiers(&self) -> ModifierState {
+        let s = shared_hook_state();
+        ModifierState {
+            ctrl: s.ctrl_down.load(Ordering::Relaxed),
+            alt: s.alt_down.load(Ordering::Relaxed),
+            shift: s.shift_down.load(Ordering::Relaxed),
+        }
+    }
+
     fn stop(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -1026,6 +1287,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         state.captured.store(false, Ordering::Release);
         state.ctrl_down.store(false, Ordering::Relaxed);
         state.alt_down.store(false, Ordering::Relaxed);
+        state.shift_down.store(false, Ordering::Relaxed);
         state.local_left_down.store(false, Ordering::Release);
         state.remote_file_dragging.store(false, Ordering::Release);
         state.drag_catch_suppressed.store(false, Ordering::Release);

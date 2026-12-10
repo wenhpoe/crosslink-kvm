@@ -1,11 +1,16 @@
-use crosslink_engine::config::{AppConfig, GridPos};
-use crosslink_engine::state::{EngineEvent, EngineSnapshot};
+use crosslink_engine::config::{AppConfig, GridPos, PeerProfile};
+use crosslink_engine::state::{EngineEvent, EngineSnapshot, OverlayEffectEvent, UiActionEvent};
 use crosslink_engine::KvmEngine;
-use crosslink_protocol::DeviceRole;
+use crosslink_protocol::{DeviceRole, InputEvent, StreamQuality};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
@@ -118,11 +123,317 @@ fn set_window_theme(app: AppHandle, theme: String) {
     }
 }
 
+// =========================================================================
+// v0.2.0 Breakthrough Commands (Audio, Ergonomics, Lock, WoL, Handoff, Vault, Peek, Sidecar)
+// =========================================================================
+
+#[tauri::command]
+async fn update_peer_profile(
+    state: State<'_, AppState>,
+    device_id: String,
+    profile: PeerProfile,
+) -> Result<EngineSnapshot, String> {
+    state.engine.update_peer_profile(device_id, profile).await?;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn set_audio_bridge_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<EngineSnapshot, String> {
+    state.engine.set_audio_bridge_enabled(enabled).await?;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn sync_lock_all(state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.sync_lock_all().await
+}
+
+#[tauri::command]
+async fn wake_device(
+    state: State<'_, AppState>,
+    mac_address: String,
+    ip: Option<String>,
+) -> Result<EngineSnapshot, String> {
+    state.engine.wake_device(mac_address, ip).await?;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn forget_remembered_peer(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<EngineSnapshot, String> {
+    state.engine.forget_remembered_peer(device_id).await?;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn trigger_handoff(
+    state: State<'_, AppState>,
+    target_device_id: Option<String>,
+) -> Result<String, String> {
+    state.engine.trigger_handoff(target_device_id).await
+}
+
+#[tauri::command]
+async fn trigger_cursor_sonar(state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.trigger_cursor_sonar().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn paste_vault_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+    auto_paste: bool,
+) -> Result<(), String> {
+    if auto_paste {
+        if let Some(vwin) = app.get_webview_window("vault") {
+            let _ = vwin.hide();
+        }
+    }
+    state.engine.paste_vault_item(item_id, auto_paste).await
+}
+
+#[tauri::command]
+async fn toggle_vault_pin(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<EngineSnapshot, String> {
+    state.engine.toggle_vault_pin(item_id).await;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn delete_vault_item(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<EngineSnapshot, String> {
+    state.engine.delete_vault_item(item_id).await;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn clear_vault_unpinned(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+    state.engine.clear_vault_unpinned().await;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+fn open_clipboard_vault_popup(app: AppHandle) -> Result<(), String> {
+    toggle_vault_window(&app, true)
+}
+
+#[tauri::command]
+async fn set_live_oled_peek_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<EngineSnapshot, String> {
+    state.engine.set_live_oled_peek_enabled(enabled).await?;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn open_pip_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+    device_name: String,
+) -> Result<EngineSnapshot, String> {
+    state
+        .engine
+        .set_peer_screen_stream(device_id.clone(), true, StreamQuality::PipLive, Some(0))
+        .await?;
+
+    let url = format!(
+        "index.html#pip?deviceId={}&name={}",
+        url_encode(&device_id),
+        url_encode(&device_name)
+    );
+    if let Some(existing) = app.get_webview_window("pip") {
+        let _ = existing.close();
+    }
+    let win = WebviewWindowBuilder::new(&app, "pip", WebviewUrl::App(url.into()))
+        .title(format!("CrossLink PiP · {device_name}"))
+        .inner_size(640.0, 390.0)
+        .min_inner_size(360.0, 230.0)
+        .always_on_top(true)
+        .decorations(true)
+        .resizable(true)
+        .build()
+        .map_err(|e| format!("无法创建画中画窗口: {e}"))?;
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn stop_peer_pip(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<EngineSnapshot, String> {
+    let keep_oled = state.engine.snapshot().await.config.live_oled_peek_enabled;
+    if keep_oled {
+        let _ = state
+            .engine
+            .set_peer_screen_stream(device_id, true, StreamQuality::OledThumb, Some(0))
+            .await;
+    } else {
+        let _ = state
+            .engine
+            .set_peer_screen_stream(device_id, false, StreamQuality::OledThumb, Some(0))
+            .await;
+    }
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn start_sidecar(
+    state: State<'_, AppState>,
+    peer_id: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<String, String> {
+    state.engine.start_sidecar(peer_id, width, height, fps).await
+}
+
+#[tauri::command]
+async fn stop_sidecar(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+    state.engine.stop_sidecar().await;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn send_sidecar_input(
+    state: State<'_, AppState>,
+    monitor_index: u32,
+    event: InputEvent,
+) -> Result<(), String> {
+    state.engine.send_sidecar_input(monitor_index, event).await;
+    Ok(())
+}
+
+// =========================================================================
+// Auxiliary Multi-Window Helpers (Overlay HUD, Vault Spotlight, Sidecar)
+// =========================================================================
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+fn ensure_overlay_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(win) = app.get_webview_window("overlay") {
+        return Some(win);
+    }
+    let builder = WebviewWindowBuilder::new(
+        app,
+        "overlay",
+        WebviewUrl::App("index.html#overlay".into()),
+    )
+    .title("CrossLink Overlay")
+    .transparent(true)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .focused(false)
+    .resizable(false)
+    .visible(false);
+
+    match builder.build() {
+        Ok(win) => {
+            if let Ok(Some(mon)) = win.primary_monitor() {
+                let pos = mon.position();
+                let size = mon.size();
+                let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
+                let _ = win.set_size(PhysicalSize::new(size.width, size.height));
+            }
+            let _ = win.set_ignore_cursor_events(true);
+            Some(win)
+        }
+        Err(e) => {
+            tracing::warn!("Could not build transparent overlay window: {e}");
+            None
+        }
+    }
+}
+
+fn toggle_vault_window(app: &AppHandle, force_show: bool) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("vault") {
+        let is_vis = win.is_visible().unwrap_or(false);
+        if is_vis && !force_show {
+            let _ = win.hide();
+        } else {
+            let _ = win.center();
+            let _ = win.show();
+            let _ = win.set_focus();
+            let _ = app.emit("crosslink://vault-focus", ());
+        }
+        return Ok(());
+    }
+    let win = WebviewWindowBuilder::new(app, "vault", WebviewUrl::App("index.html#vault".into()))
+        .title("CrossLink 剪贴板时光机")
+        .inner_size(580.0, 520.0)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .center()
+        .build()
+        .map_err(|e| format!("无法打开剪贴板时光机窗口: {e}"))?;
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+fn open_sidecar_viewer_window(app: &AppHandle, host_name: &str, width: u32, height: u32) {
+    let url = format!(
+        "index.html#sidecar?hostName={}&w={}&h={}",
+        url_encode(host_name),
+        width,
+        height
+    );
+    if let Some(existing) = app.get_webview_window("sidecar") {
+        let _ = existing.close();
+    }
+    if let Ok(win) = WebviewWindowBuilder::new(app, "sidecar", WebviewUrl::App(url.into()))
+        .title(format!("CrossLink Sidecar · {host_name}"))
+        .inner_size(1280.0, 760.0)
+        .decorations(false)
+        .fullscreen(true)
+        .always_on_top(true)
+        .build()
+    {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn close_sidecar_viewer_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("sidecar") {
+        let _ = win.close();
     }
 }
 
@@ -160,12 +471,16 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(AppState { engine })
         .setup(move |app| {
-            // Start async background services (LAN discovery + clipboard watcher)
             let eng_bg = engine_setup.clone();
             let app_handle = app.handle().clone();
 
-            // Build native System Tray
+            // Build native System Tray with v0.2.0 quick actions
             let show_item = MenuItem::with_id(app, "show", "打开 CrossLink 主界面", true, None::<&str>)?;
+            let vault_item = MenuItem::with_id(app, "vault", "剪贴板时光机 (Ctrl+Alt+V)", true, None::<&str>)?;
+            let handoff_item = MenuItem::with_id(app, "handoff", "跨机 Handoff 瞬移 (Ctrl+Alt+B)", true, None::<&str>)?;
+            let sonar_item = MenuItem::with_id(app, "sonar", "寻找光标声呐 (Ctrl+Alt+F)", true, None::<&str>)?;
+            let lock_item = MenuItem::with_id(app, "sync_lock", "一键联动锁屏 (Ctrl+Alt+L)", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
             let pause_item = MenuItem::with_id(app, "toggle_pause", "暂停 / 恢复共享", true, None::<&str>)?;
             let release_item = MenuItem::with_id(
                 app,
@@ -175,17 +490,22 @@ pub fn run() {
                 None::<&str>,
             )?;
             let stop_item = MenuItem::with_id(app, "stop", "停止当前共享", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 CrossLink", true, None::<&str>)?;
 
             let tray_menu = Menu::with_items(
                 app,
                 &[
                     &show_item,
+                    &vault_item,
+                    &handoff_item,
+                    &sonar_item,
+                    &lock_item,
+                    &sep1,
                     &pause_item,
                     &release_item,
                     &stop_item,
-                    &sep,
+                    &sep2,
                     &quit_item,
                 ],
             )?;
@@ -209,6 +529,24 @@ pub fn run() {
                     let eng = eng_menu.clone();
                     match event.id.as_ref() {
                         "show" => show_main_window(app),
+                        "vault" => {
+                            let _ = toggle_vault_window(app, false);
+                        }
+                        "handoff" => {
+                            tauri::async_runtime::spawn(async move {
+                                let _ = eng.trigger_handoff(None).await;
+                            });
+                        }
+                        "sonar" => {
+                            tauri::async_runtime::spawn(async move {
+                                eng.trigger_cursor_sonar().await;
+                            });
+                        }
+                        "sync_lock" => {
+                            tauri::async_runtime::spawn(async move {
+                                let _ = eng.sync_lock_all().await;
+                            });
+                        }
                         "toggle_pause" => {
                             tauri::async_runtime::spawn(async move {
                                 let paused = eng.snapshot().await.paused;
@@ -243,7 +581,6 @@ pub fn run() {
             tracing::info!("CrossLink system tray initialized");
 
             if let Some(window) = app.get_webview_window("main") {
-                tracing::info!("Main window found; explicitly showing and focusing");
                 let saved_theme = engine_setup.saved_theme();
                 let target = if saved_theme == "dark" {
                     tauri::Theme::Dark
@@ -254,11 +591,15 @@ pub fn run() {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
-            } else {
-                tracing::warn!("Main window 'main' not found during setup!");
             }
 
-            // Subscribe to engine events -> push to frontend & update tray tooltip live
+            // Pre-create hidden click-through Overlay window so Edge Portal / Sonar pulses fire with 0ms lag.
+            let _ = ensure_overlay_window(&app_handle);
+
+            let overlay_seq = Arc::new(AtomicU64::new(0));
+            let drag_badge_pinned = Arc::new(AtomicBool::new(false));
+
+            // Subscribe to engine events -> route to main, overlay, vault, pip & sidecar windows
             tauri::async_runtime::spawn(async move {
                 eng_bg.start_services();
                 let mut rx = eng_bg.subscribe();
@@ -273,6 +614,51 @@ pub fn run() {
                         Ok(EngineEvent::TransferProgress(prog)) => {
                             let _ = app_handle.emit("crosslink://transfer", prog);
                         }
+                        Ok(EngineEvent::ScreenFrame(frame)) => {
+                            let _ = app_handle.emit("crosslink://screen-frame", frame);
+                        }
+                        Ok(EngineEvent::OverlayEffect(effect)) => {
+                            match &effect {
+                                OverlayEffectEvent::DragBadge { visible, .. } => {
+                                    drag_badge_pinned.store(*visible, Ordering::Release);
+                                }
+                                _ => {}
+                            }
+                            if let Some(win) = ensure_overlay_window(&app_handle) {
+                                let _ = win.set_ignore_cursor_events(true);
+                                let _ = win.show();
+                            }
+                            let _ = app_handle.emit("crosslink://overlay", effect);
+                            let seq = overlay_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                            let seq_ref = overlay_seq.clone();
+                            let pin_ref = drag_badge_pinned.clone();
+                            let app_hide = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(2600)).await;
+                                if seq_ref.load(Ordering::Acquire) == seq
+                                    && !pin_ref.load(Ordering::Acquire)
+                                {
+                                    if let Some(win) = app_hide.get_webview_window("overlay") {
+                                        let _ = win.hide();
+                                    }
+                                }
+                            });
+                        }
+                        Ok(EngineEvent::UiAction(action)) => match action {
+                            UiActionEvent::ToggleClipboardVault => {
+                                let _ = toggle_vault_window(&app_handle, false);
+                            }
+                            UiActionEvent::OpenSidecar {
+                                host_name,
+                                width,
+                                height,
+                            } => {
+                                open_sidecar_viewer_window(&app_handle, &host_name, width, height);
+                            }
+                            UiActionEvent::CloseSidecar => {
+                                close_sidecar_viewer_window(&app_handle);
+                            }
+                        },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -283,9 +669,18 @@ pub fn run() {
         })
         .on_window_event(move |window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if engine_close.minimize_to_tray_on_close() {
-                    api.prevent_close();
-                    let _ = window.hide();
+                match window.label() {
+                    "main" => {
+                        if engine_close.minimize_to_tray_on_close() {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                    "vault" | "overlay" => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    _ => {}
                 }
             }
         })
@@ -303,6 +698,24 @@ pub fn run() {
             send_files,
             open_receive_dir,
             set_window_theme,
+            update_peer_profile,
+            set_audio_bridge_enabled,
+            sync_lock_all,
+            wake_device,
+            forget_remembered_peer,
+            trigger_handoff,
+            trigger_cursor_sonar,
+            paste_vault_item,
+            toggle_vault_pin,
+            delete_vault_item,
+            clear_vault_unpinned,
+            open_clipboard_vault_popup,
+            set_live_oled_peek_enabled,
+            open_pip_window,
+            stop_peer_pip,
+            start_sidecar,
+            stop_sidecar,
+            send_sidecar_input,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CrossLink KVM application");

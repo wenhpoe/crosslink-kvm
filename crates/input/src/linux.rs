@@ -1,5 +1,5 @@
 use crate::{
-    edge_entry_coords, maybe_swap_key, CapturedEvent, InputCaptureHandle, InputError,
+    edge_entry_coords, maybe_swap_key, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
     InputInjector, PlatformDiagnostics,
 };
 use crosslink_protocol::{Edge, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind, ScreenInfo};
@@ -333,10 +333,39 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                                     }
                                     _ => {}
                                 }
-                                if pressed && code == KeyCode::Escape && ctrl_down && alt_down {
-                                    st.desired_captured.store(false, Ordering::Release);
-                                    let _ = tx.try_send(CapturedEvent::EmergencyRelease);
-                                    continue;
+                                if pressed && ctrl_down && alt_down {
+                                    match code {
+                                        KeyCode::Escape => {
+                                            st.desired_captured.store(false, Ordering::Release);
+                                            let _ = tx.try_send(CapturedEvent::EmergencyRelease);
+                                            continue;
+                                        }
+                                        KeyCode::KeyV => {
+                                            let _ = tx.try_send(CapturedEvent::HotkeyTriggered(
+                                                GlobalHotkey::OpenClipboardVault,
+                                            ));
+                                            continue;
+                                        }
+                                        KeyCode::KeyB => {
+                                            let _ = tx.try_send(CapturedEvent::HotkeyTriggered(
+                                                GlobalHotkey::HandoffBeam,
+                                            ));
+                                            continue;
+                                        }
+                                        KeyCode::KeyF => {
+                                            let _ = tx.try_send(CapturedEvent::HotkeyTriggered(
+                                                GlobalHotkey::FindCursorSonar,
+                                            ));
+                                            continue;
+                                        }
+                                        KeyCode::KeyL => {
+                                            let _ = tx.try_send(CapturedEvent::HotkeyTriggered(
+                                                GlobalHotkey::SyncLockAll,
+                                            ));
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
                                 }
                                 let _ = tx.try_send(CapturedEvent::RemoteInput(InputEvent::Key {
                                     code,
@@ -822,3 +851,46 @@ pub fn is_cursor_over_desktop() -> bool {
 }
 
 pub fn focus_window_under_cursor() {}
+
+pub fn is_foreground_fullscreen() -> bool {
+    false
+}
+
+pub fn get_cursor_position() -> (i32, i32) {
+    if let Ok((conn, screen_num)) = RustConnection::connect(None) {
+        let root = conn.setup().roots[screen_num].root;
+        if let Ok(cookie) = conn.query_pointer(root) {
+            if let Ok(reply) = cookie.reply() {
+                return (reply.root_x as i32, reply.root_y as i32);
+            }
+        }
+    }
+    (0, 0)
+}
+
+pub fn lock_workstation() -> Result<(), InputError> {
+    if std::process::Command::new("loginctl")
+        .arg("lock-session")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let _ = std::process::Command::new("xdg-screensaver")
+        .arg("lock")
+        .spawn();
+    Ok(())
+}
+
+pub fn capture_active_browser_url() -> Option<(crosslink_protocol::HandoffKind, String)> {
+    None
+}
+
+pub fn open_url_in_default_browser(url: &str) -> Result<(), InputError> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map_err(|e| InputError::InjectFailed(format!("xdg-open failed: {e}")))?;
+    Ok(())
+}

@@ -1,4 +1,4 @@
-use crosslink_protocol::{Edge, InputEvent, KeyCode, MouseButton, OsKind, ScreenInfo};
+use crosslink_protocol::{Edge, HandoffKind, InputEvent, KeyCode, MouseButton, OsKind, ScreenInfo};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -23,6 +23,26 @@ pub enum InputError {
     Unsupported(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobalHotkey {
+    /// `Ctrl+Alt+V`: toggle cross-machine Unified Clipboard Vault popup.
+    OpenClipboardVault,
+    /// `Ctrl+Alt+B`: Cross-OS Handoff (beam active browser URL/context to peer).
+    HandoffBeam,
+    /// `Ctrl+Alt+F`: trigger visual Cursor Sonar pulse on currently focused screen.
+    FindCursorSonar,
+    /// `Ctrl+Alt+L`: Sync Lock all connected machines.
+    SyncLockAll,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModifierState {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum CapturedEvent {
     /// Emitted in local monitoring mode so the engine can detect screen edges.
@@ -37,6 +57,8 @@ pub enum CapturedEvent {
     },
     /// User released the physical left mouse button on a remote screen during cross-screen drag.
     EdgeFileDragDrop,
+    /// Global productivity hotkey triggered inside the native OS hook.
+    HotkeyTriggered(GlobalHotkey),
     /// Emergency fail-safe hotkey (`Ctrl + Alt + Esc`) triggered inside the OS hook.
     EmergencyRelease,
 }
@@ -69,6 +91,11 @@ pub trait InputCaptureHandle: Send + Sync {
     /// Inform the native capture backend whether a cross-screen file drag session is active.
     /// While active, releasing the physical left mouse button emits `EdgeFileDragDrop`.
     fn set_remote_file_dragging(&self, _active: bool) {}
+
+    /// Read the currently held modifier keys (used for Edge Modifier Gate).
+    fn active_modifiers(&self) -> ModifierState {
+        ModifierState::default()
+    }
 
     /// Stop hooks cleanly and terminate the native capture thread.
     fn stop(&self);
@@ -233,6 +260,113 @@ pub fn focus_window_under_cursor() {
     #[cfg(target_os = "linux")]
     {
         linux::focus_window_under_cursor();
+    }
+}
+
+/// Detect whether the foreground window on this machine is a fullscreen application
+/// (such as a fullscreen game, video player, or presentation) so edge-crossing can auto-lock.
+pub fn is_foreground_fullscreen() -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_foreground_fullscreen()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_foreground_fullscreen()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::is_foreground_fullscreen()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Read the current global cursor position `(x, y)` in virtual desktop coordinates.
+pub fn get_cursor_position() -> (i32, i32) {
+    #[cfg(windows)]
+    {
+        windows::get_cursor_position()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::get_cursor_position()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::get_cursor_position()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        (0, 0)
+    }
+}
+
+/// Immediately lock the local OS desktop/screen (used by Sync Lock).
+pub fn lock_workstation() -> Result<(), InputError> {
+    #[cfg(windows)]
+    {
+        windows::lock_workstation()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::lock_workstation()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::lock_workstation()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        Err(InputError::Unsupported("Unsupported OS".into()))
+    }
+}
+
+/// Capture the active browser tab URL for Cross-OS Handoff if a browser is focused.
+pub fn capture_active_browser_url() -> Option<(HandoffKind, String)> {
+    #[cfg(windows)]
+    {
+        windows::capture_active_browser_url()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::capture_active_browser_url()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::capture_active_browser_url()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Safely open an `http://` or `https://` URL in the OS default browser (blocks non-HTTP schemes).
+pub fn open_url_in_default_browser(url: &str) -> Result<(), InputError> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(InputError::Unsupported(
+            "安全限制：仅允许跨机打开 http:// 或 https:// 网页链接".into(),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        windows::open_url_in_default_browser(trimmed)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_url_in_default_browser(trimmed)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_url_in_default_browser(trimmed)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        Err(InputError::Unsupported("Unsupported OS".into()))
     }
 }
 

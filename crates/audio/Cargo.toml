@@ -1,0 +1,10 @@
+[package]
+name = "crosslink-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cpal.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

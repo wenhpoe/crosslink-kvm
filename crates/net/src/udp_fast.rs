@@ -9,13 +9,15 @@ use std::time::{Duration, Instant};
 
 const HEADER_LEN: usize = 16; // 8-byte session_token + 8-byte BE seq
 const AEAD_TAG_LEN: usize = 16;
-const MAX_PACKET_LEN: usize = 64;
+const MAX_PACKET_LEN: usize = 1500;
+const MAX_AUDIO_SAMPLES_PER_PKT: usize = 640; // 320 stereo frames (~6.6ms @ 48kHz) -> 1280B PCM + 36B overhead < 1472B MTU
 
 const TAG_REGISTER: u8 = 0x01;
 const TAG_REGISTER_ACK: u8 = 0x02;
 const TAG_MOUSE_REL: u8 = 0x03;
+const TAG_AUDIO_PCM: u8 = 0x04;
 
-/// Session-derived keys for the encrypted UDP Fast-Lane.
+/// Session-derived keys for the encrypted UDP Fast-Lane (mouse + LAN audio bridge).
 #[derive(Debug, Clone, Copy)]
 pub struct UdpSessionKeys {
     pub session_token: [u8; 8],
@@ -94,8 +96,7 @@ impl UdpPeerHandle {
     }
 }
 
-/// Host-side UDP Fast-Lane multiplexer (shares the same port number as TCP Host listener,
-/// since UDP and TCP have separate port namespaces).
+/// Host-side UDP Fast-Lane multiplexer (mouse fast-lane + encrypted LAN audio bridge receiver).
 pub struct UdpFastHost {
     socket: Arc<UdpSocket>,
     peers: Arc<RwLock<HashMap<[u8; 8], Arc<UdpPeerHandle>>>>,
@@ -107,6 +108,18 @@ impl UdpFastHost {
     pub fn bind<F>(port: u16, on_peer_ready: F) -> Result<Self, NetError>
     where
         F: Fn(String) + Send + Sync + 'static,
+    {
+        Self::bind_with_audio(port, on_peer_ready, |_, _, _, _| {})
+    }
+
+    pub fn bind_with_audio<FReady, FAudio>(
+        port: u16,
+        on_peer_ready: FReady,
+        on_audio_pcm: FAudio,
+    ) -> Result<Self, NetError>
+    where
+        FReady: Fn(String) + Send + Sync + 'static,
+        FAudio: Fn(&str, u32, u8, &[i16]) + Send + Sync + 'static,
     {
         let socket = UdpSocket::bind(format!("0.0.0.0:{port}"))?;
         let local_port = socket.local_addr()?.port();
@@ -121,12 +134,14 @@ impl UdpFastHost {
         let rx_peers = Arc::clone(&peers);
         let rx_stop = Arc::clone(&stop);
         let on_ready = Arc::new(on_peer_ready);
+        let on_audio = Arc::new(on_audio_pcm);
 
         std::thread::Builder::new()
             .name("crosslink-udp-fast-host".into())
             .spawn(move || {
                 let mut buf = [0u8; MAX_PACKET_LEN];
                 let mut pt = [0u8; MAX_PACKET_LEN];
+                let mut pcm_scratch = [0i16; MAX_AUDIO_SAMPLES_PER_PKT];
                 while !rx_stop.load(Ordering::Relaxed) {
                     let (n, src) = match rx_socket.recv_from(&mut buf) {
                         Ok(res) => res,
@@ -178,20 +193,42 @@ impl UdpFastHost {
                     }
                     peer.last_rx_seq.store(seq, Ordering::Relaxed);
 
-                    if pt[0] == TAG_REGISTER {
-                        if let Ok(mut addr_guard) = peer.remote_addr.write() {
-                            *addr_guard = Some(src);
+                    match pt[0] {
+                        TAG_REGISTER => {
+                            if let Ok(mut addr_guard) = peer.remote_addr.write() {
+                                *addr_guard = Some(src);
+                            }
+                            let was_active = peer.active.swap(true, Ordering::Release);
+                            peer.send_register_ack(src);
+                            if !was_active {
+                                tracing::info!(
+                                    "UDP Fast-Lane activated for peer {} at {}",
+                                    peer.device_id,
+                                    src
+                                );
+                                (on_ready)(peer.device_id.clone());
+                            }
                         }
-                        let was_active = peer.active.swap(true, Ordering::Release);
-                        peer.send_register_ack(src);
-                        if !was_active {
-                            tracing::info!(
-                                "UDP Fast-Lane activated for peer {} at {}",
-                                peer.device_id,
-                                src
-                            );
-                            (on_ready)(peer.device_id.clone());
+                        TAG_AUDIO_PCM if pt_len >= 4 => {
+                            let channels = pt[1].clamp(1, 2);
+                            let sr_div100 = u16::from_be_bytes([pt[2], pt[3]]) as u32;
+                            let sample_rate = sr_div100 * 100;
+                            let pcm_bytes = &pt[4..pt_len];
+                            let sample_count = (pcm_bytes.len() / 2).min(MAX_AUDIO_SAMPLES_PER_PKT);
+                            if sample_count > 0 && sample_rate >= 8000 {
+                                for i in 0..sample_count {
+                                    pcm_scratch[i] =
+                                        i16::from_le_bytes([pcm_bytes[i * 2], pcm_bytes[i * 2 + 1]]);
+                                }
+                                (on_audio)(
+                                    &peer.device_id,
+                                    sample_rate,
+                                    channels,
+                                    &pcm_scratch[..sample_count],
+                                );
+                            }
                         }
+                        _ => {}
                     }
                 }
             })
@@ -244,10 +281,13 @@ impl Drop for UdpFastHost {
     }
 }
 
-/// Client-side UDP Fast-Lane receiver. Performs encrypted NAT/port registration with the Host
-/// and dispatches decrypted `MouseMoveRel` deltas synchronously on a dedicated OS thread
-/// with zero Tokio scheduling hops.
+/// Client-side UDP Fast-Lane handle: receives zero-hop mouse deltas from Host AND streams
+/// encrypted lossless 48kHz stereo PCM audio frames back to Host's LAN Audio Bridge mixer.
 pub struct UdpFastClient {
+    socket: Arc<UdpSocket>,
+    token: [u8; 8],
+    tx_cipher: Arc<UdpDatagramCipher>,
+    tx_seq: Arc<AtomicU64>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
@@ -272,36 +312,39 @@ impl UdpFastClient {
         socket.connect(host_udp_addr)?;
         let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
 
+        let socket = Arc::new(socket);
+        let tx_cipher = Arc::new(UdpDatagramCipher::new(keys.tx_key, keys.tx_prefix));
+        let tx_seq = Arc::new(AtomicU64::new(0));
         let active = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
+        let rx_socket = Arc::clone(&socket);
+        let rx_tx_cipher = Arc::clone(&tx_cipher);
+        let rx_tx_seq = Arc::clone(&tx_seq);
         let rx_active = Arc::clone(&active);
         let rx_stop = Arc::clone(&stop);
 
         std::thread::Builder::new()
             .name("crosslink-udp-fast-client".into())
             .spawn(move || {
-                let tx_cipher = UdpDatagramCipher::new(keys.tx_key, keys.tx_prefix);
                 let rx_cipher = UdpDatagramCipher::new(keys.rx_key, keys.rx_prefix);
-                let mut tx_seq: u64 = 0;
                 let mut last_rx_seq: u64 = 0;
 
-                let send_register = |seq_counter: &mut u64| {
-                    *seq_counter += 1;
-                    let seq = *seq_counter;
+                let send_register = || {
+                    let seq = rx_tx_seq.fetch_add(1, Ordering::Relaxed) + 1;
                     let plaintext = [TAG_REGISTER];
                     let mut packet = [0u8; HEADER_LEN + 1 + AEAD_TAG_LEN];
                     packet[..8].copy_from_slice(&keys.session_token);
                     packet[8..16].copy_from_slice(&seq.to_be_bytes());
-                    if tx_cipher
+                    if rx_tx_cipher
                         .encrypt_seq_into(seq, &plaintext, &mut packet[HEADER_LEN..])
                         .is_ok()
                     {
-                        let _ = socket.send(&packet);
+                        let _ = rx_socket.send(&packet);
                     }
                 };
 
-                send_register(&mut tx_seq);
+                send_register();
                 let mut last_reg_sent = Instant::now();
 
                 let mut buf = [0u8; MAX_PACKET_LEN];
@@ -314,11 +357,11 @@ impl UdpFastClient {
                         Duration::from_millis(200)
                     };
                     if last_reg_sent.elapsed() >= interval {
-                        send_register(&mut tx_seq);
+                        send_register();
                         last_reg_sent = Instant::now();
                     }
 
-                    let n = match socket.recv(&mut buf) {
+                    let n = match rx_socket.recv(&mut buf) {
                         Ok(n) => n,
                         Err(e)
                             if matches!(
@@ -380,7 +423,55 @@ impl UdpFastClient {
             })
             .map_err(NetError::Io)?;
 
-        Ok(Self { active, stop })
+        Ok(Self {
+            socket,
+            token: keys.session_token,
+            tx_cipher,
+            tx_seq,
+            active,
+            stop,
+        })
+    }
+
+    /// Zero-allocation encrypted transmission of PCM audio chunks over the UDP Fast-Lane.
+    /// Automatically splits slices larger than `MAX_AUDIO_SAMPLES_PER_PKT` into MTU-safe packets.
+    pub fn send_audio_pcm(&self, sample_rate: u32, channels: u8, samples: &[i16]) -> bool {
+        if samples.is_empty() || !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let sr_div100 = ((sample_rate / 100).min(u16::MAX as u32)) as u16;
+        let sr_bytes = sr_div100.to_be_bytes();
+        let mut pt = [0u8; 4 + MAX_AUDIO_SAMPLES_PER_PKT * 2];
+        let mut packet = [0u8; HEADER_LEN + 4 + MAX_AUDIO_SAMPLES_PER_PKT * 2 + AEAD_TAG_LEN];
+
+        let mut all_ok = true;
+        for chunk in samples.chunks(MAX_AUDIO_SAMPLES_PER_PKT) {
+            let pt_len = 4 + chunk.len() * 2;
+            pt[0] = TAG_AUDIO_PCM;
+            pt[1] = channels.clamp(1, 2);
+            pt[2] = sr_bytes[0];
+            pt[3] = sr_bytes[1];
+            for (i, &s) in chunk.iter().enumerate() {
+                let le = s.to_le_bytes();
+                pt[4 + i * 2] = le[0];
+                pt[4 + i * 2 + 1] = le[1];
+            }
+
+            let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            packet[..8].copy_from_slice(&self.token);
+            packet[8..16].copy_from_slice(&seq.to_be_bytes());
+            if let Ok(ct_len) =
+                self.tx_cipher
+                    .encrypt_seq_into(seq, &pt[..pt_len], &mut packet[HEADER_LEN..])
+            {
+                if self.socket.send(&packet[..HEADER_LEN + ct_len]).is_err() {
+                    all_ok = false;
+                }
+            } else {
+                all_ok = false;
+            }
+        }
+        all_ok
     }
 
     pub fn is_active(&self) -> bool {
@@ -408,7 +499,7 @@ mod tests {
     use x25519_dalek::PublicKey;
 
     #[test]
-    fn udp_fast_lane_roundtrip_and_registration() {
+    fn udp_fast_lane_mouse_and_audio_roundtrip() {
         let (c_sec, c_pub) = generate_ephemeral_keypair();
         let (_s_sec, s_pub) = generate_ephemeral_keypair();
         let c_nonce = random_nonce32();
@@ -436,9 +527,21 @@ mod tests {
 
         let host_ready = Arc::new(AtomicBool::new(false));
         let host_ready_cb = Arc::clone(&host_ready);
-        let host = UdpFastHost::bind(0, move |_| {
-            host_ready_cb.store(true, Ordering::SeqCst);
-        })
+        let received_audio = Arc::new(Mutex::new(Vec::<i16>::new()));
+        let audio_cb = Arc::clone(&received_audio);
+
+        let host = UdpFastHost::bind_with_audio(
+            0,
+            move |_| {
+                host_ready_cb.store(true, Ordering::SeqCst);
+            },
+            move |peer_id, sr, ch, samples| {
+                assert_eq!(peer_id, "mac-client");
+                assert_eq!(sr, 48000);
+                assert_eq!(ch, 2);
+                audio_cb.lock().unwrap().extend_from_slice(samples);
+            },
+        )
         .unwrap();
         let port = host.local_port();
         let peer_handle = host.register_peer("mac-client".into(), srv_keys);
@@ -460,7 +563,6 @@ mod tests {
         )
         .unwrap();
 
-        // Wait for UDP registration handshake.
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && (!peer_handle.is_active() || !client.is_active()) {
             std::thread::sleep(Duration::from_millis(10));
@@ -470,15 +572,22 @@ mod tests {
         assert!(host_ready.load(Ordering::SeqCst));
         assert!(cli_ready.load(Ordering::SeqCst));
 
-        // Send relative mouse moves over encrypted UDP Fast-Lane.
+        // Mouse Host -> Client
         assert!(peer_handle.send_mouse_rel(12, -5));
         assert!(peer_handle.send_mouse_rel(-3, 27));
 
+        // Audio Client -> Host
+        let pcm: Vec<i16> = (0..480).map(|i| ((i as i32 * 37) - 8000) as i16).collect();
+        assert!(client.send_audio_pcm(48000, 2, &pcm));
+
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && received.lock().unwrap().len() < 2 {
+        while Instant::now() < deadline
+            && (received.lock().unwrap().len() < 2 || received_audio.lock().unwrap().len() < 480)
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(*received.lock().unwrap(), vec![(12, -5), (-3, 27)]);
+        assert_eq!(*received_audio.lock().unwrap(), pcm);
 
         client.stop();
         host.stop();

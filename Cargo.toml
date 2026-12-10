@@ -5,12 +5,14 @@ members = [
     "crates/net",
     "crates/input",
     "crates/clipboard",
+    "crates/audio",
+    "crates/capture",
     "crates/engine",
     "src-tauri",
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["CrossLink KVM"]
@@ -21,6 +23,8 @@ crosslink-protocol = { path = "crates/protocol" }
 crosslink-net = { path = "crates/net" }
 crosslink-input = { path = "crates/input" }
 crosslink-clipboard = { path = "crates/clipboard" }
+crosslink-audio = { path = "crates/audio" }
+crosslink-capture = { path = "crates/capture" }
 crosslink-engine = { path = "crates/engine" }
 
 # Async & serialization
@@ -44,9 +48,11 @@ sha2 = "0.10"
 rand = "0.8"
 hex = "0.4"
 
-# Clipboard & Image encoding
+# Clipboard, Audio & Image encoding
 arboard = "3.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
+cpal = "0.15"
 
 # Networking helpers
 socket2 = { version = "0.5", features = ["all"] }

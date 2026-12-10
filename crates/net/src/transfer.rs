@@ -1,5 +1,7 @@
 use crate::{EncryptedReader, EncryptedWriter, NetError};
-use crosslink_protocol::{BulkMessage, FileDropBehavior, FileOfferEntry, FILE_CHUNK_SIZE};
+use crosslink_protocol::{
+    BulkMessage, FileDropBehavior, FileOfferEntry, StreamQuality, FILE_CHUNK_SIZE,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
@@ -169,6 +171,36 @@ pub enum BulkReceivedItem {
         height: u32,
         png_bytes: Vec<u8>,
     },
+    ScreenFrame {
+        device_id: String,
+        monitor_index: u32,
+        width: u32,
+        height: u32,
+        quality: StreamQuality,
+        jpeg_bytes: Vec<u8>,
+    },
+}
+
+/// Send a Live OLED Peek / PiP / Sidecar JPEG display frame over the BulkTransfer stream.
+pub async fn send_screen_frame_bulk(
+    writer: &mut EncryptedWriter,
+    device_id: String,
+    monitor_index: u32,
+    width: u32,
+    height: u32,
+    quality: StreamQuality,
+    jpeg_bytes: Vec<u8>,
+) -> Result<(), NetError> {
+    writer
+        .send(&BulkMessage::ScreenFrame {
+            device_id,
+            monitor_index,
+            width,
+            height,
+            quality,
+            jpeg_bytes,
+        })
+        .await
 }
 
 /// Send a large clipboard PNG image over the `BulkTransfer` channel so it never blocks
@@ -339,6 +371,23 @@ where
                     width,
                     height,
                     png_bytes,
+                });
+            }
+            BulkMessage::ScreenFrame {
+                device_id,
+                monitor_index,
+                width,
+                height,
+                quality,
+                jpeg_bytes,
+            } => {
+                return Ok(BulkReceivedItem::ScreenFrame {
+                    device_id,
+                    monitor_index,
+                    width,
+                    height,
+                    quality,
+                    jpeg_bytes,
                 });
             }
             BulkMessage::FileHeader {

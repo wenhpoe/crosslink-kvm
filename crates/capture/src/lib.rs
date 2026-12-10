@@ -1,0 +1,597 @@
+use crosslink_input::get_screen_info;
+use crosslink_protocol::{MonitorRect, StreamQuality};
+use image::codecs::jpeg::JpegEncoder;
+use image::ColorType;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use tracing::{debug, warn};
+
+#[derive(Debug, Error)]
+pub enum CaptureError {
+    #[error("screen capture failed: {0}")]
+    Failed(String),
+    #[error("virtual display unavailable: {0}")]
+    VirtualDisplayUnavailable(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub monitor_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_bytes: Vec<u8>,
+}
+
+pub fn quality_params(quality: StreamQuality) -> (u32, u8, u64) {
+    // Returns (max_width, jpeg_quality, frame_interval_ms)
+    match quality {
+        StreamQuality::OledThumb => (400, 56, 500),  // 2 FPS lightweight OLED tile
+        StreamQuality::PipLive => (960, 70, 90),     // ~11 FPS crisp PiP live view
+        StreamQuality::SidecarHd => (1600, 76, 45),  // ~22 FPS HD Sidecar display
+    }
+}
+
+fn select_monitor(monitor_index: u32) -> MonitorRect {
+    let info = get_screen_info();
+    if let Some(m) = info.monitors.get(monitor_index as usize) {
+        return m.clone();
+    }
+    info.monitors
+        .into_iter()
+        .find(|m| m.is_primary)
+        .unwrap_or(MonitorRect {
+            x: info.virtual_x,
+            y: info.virtual_y,
+            width: info.virtual_width.max(1),
+            height: info.virtual_height.max(1),
+            scale_factor: 1.0,
+            is_primary: true,
+        })
+}
+
+fn encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, CaptureError> {
+    let mut out = Vec::with_capacity((width * height / 6).max(4096) as usize);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
+    enc.encode(rgb, width, height, ColorType::Rgb8.into())
+        .map_err(|e| CaptureError::Failed(format!("JPEG encode failed: {e}")))?;
+    Ok(out)
+}
+
+/// Fast single-pass BGRA -> scaled RGB downsampler (no intermediate full-res RGB buffer).
+#[cfg(any(windows, target_os = "linux"))]
+fn downscale_bgra_to_rgb(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    max_w: u32,
+) -> (Vec<u8>, u32, u32) {
+    let (dst_w, dst_h) = if src_w as u32 > max_w {
+        let scale = max_w as f64 / src_w as f64;
+        (max_w as usize, ((src_h as f64 * scale).round() as usize).max(1))
+    } else {
+        (src_w, src_h)
+    };
+
+    let mut rgb = vec![0u8; dst_w * dst_h * 3];
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let src_row = sy * src_w * 4;
+        let dst_row = dy * dst_w * 3;
+        for dx in 0..dst_w {
+            let sx = (dx * src_w) / dst_w;
+            let sp = src_row + sx * 4;
+            let dp = dst_row + dx * 3;
+            if sp + 2 < bgra.len() {
+                rgb[dp] = bgra[sp + 2];     // R
+                rgb[dp + 1] = bgra[sp + 1]; // G
+                rgb[dp + 2] = bgra[sp];     // B
+            }
+        }
+    }
+    (rgb, dst_w as u32, dst_h as u32)
+}
+
+/// Capture a single JPEG frame of `monitor_index` scaled to `quality`.
+pub fn capture_monitor_jpeg(
+    monitor_index: u32,
+    quality: StreamQuality,
+) -> Result<CapturedFrame, CaptureError> {
+    let mon = select_monitor(monitor_index);
+    let (max_w, jpeg_q, _) = quality_params(quality);
+
+    #[cfg(windows)]
+    {
+        win_capture::capture_rect_jpeg(&mon, monitor_index, max_w, jpeg_q)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac_capture::capture_rect_jpeg(&mon, monitor_index, max_w, jpeg_q)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_capture::capture_rect_jpeg(&mon, monitor_index, max_w, jpeg_q)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (mon, max_w, jpeg_q);
+        Err(CaptureError::Failed("Unsupported OS".into()))
+    }
+}
+
+/// Background adaptive-rate display streamer for Live OLED Peek, PiP, and Sidecar HD.
+pub struct ScreenStreamer {
+    stop: Arc<AtomicBool>,
+}
+
+impl ScreenStreamer {
+    pub fn start<F>(monitor_index: u32, quality: StreamQuality, on_frame: F) -> Self
+    where
+        F: Fn(CapturedFrame) + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let th_stop = Arc::clone(&stop);
+        let (_, _, interval_ms) = quality_params(quality);
+        let interval = Duration::from_millis(interval_ms);
+
+        let _ = thread::Builder::new()
+            .name("crosslink-screen-stream".into())
+            .spawn(move || {
+                debug!(
+                    "ScreenStreamer started (monitor={}, quality={:?}, interval={}ms)",
+                    monitor_index, quality, interval_ms
+                );
+                while !th_stop.load(Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    match capture_monitor_jpeg(monitor_index, quality) {
+                        Ok(frame) => on_frame(frame),
+                        Err(e) => {
+                            warn!("Screen capture frame error: {e}");
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                    }
+                    let elapsed = t0.elapsed();
+                    if elapsed < interval {
+                        let mut rem = interval - elapsed;
+                        while rem > Duration::ZERO && !th_stop.load(Ordering::Acquire) {
+                            let step = rem.min(Duration::from_millis(30));
+                            thread::sleep(step);
+                            rem = rem.saturating_sub(step);
+                        }
+                    }
+                }
+                debug!("ScreenStreamer stopped");
+            });
+
+        Self { stop }
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for ScreenStreamer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Cross-platform handle to a dynamically created virtual extended monitor (native on macOS 12+).
+pub struct VirtualDisplayHandle {
+    #[cfg(target_os = "macos")]
+    _inner: mac_virtual_display::MacVirtualDisplay,
+    pub display_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub is_virtual: bool,
+}
+
+/// Returns whether this OS can create a userspace virtual extended monitor without extra kernel drivers.
+pub fn is_virtual_display_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac_virtual_display::is_available()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // On Windows/Linux, Sidecar can immediately stream any secondary physical or installed virtual display.
+        get_screen_info().monitors.len() > 1
+    }
+}
+
+/// Attempt to create a virtual extended display (macOS native `CGVirtualDisplay`), or pick a
+/// secondary physical/virtual display if present, falling back cleanly to primary mirror/extend.
+pub fn open_sidecar_display(width: u32, height: u32, fps: u32) -> Result<VirtualDisplayHandle, CaptureError> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(vd) = mac_virtual_display::MacVirtualDisplay::create(width, height, fps) {
+            // Give CoreGraphics ~250ms to register the new virtual display in CGGetActiveDisplayList.
+            thread::sleep(Duration::from_millis(250));
+            let monitors = get_screen_info().monitors;
+            let idx = (monitors.len().saturating_sub(1)) as u32;
+            return Ok(VirtualDisplayHandle {
+                _inner: vd,
+                display_index: idx,
+                width,
+                height,
+                is_virtual: true,
+            });
+        }
+        Err(CaptureError::VirtualDisplayUnavailable(
+            "CGVirtualDisplay 创建失败，将直接串流现有屏幕".into(),
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (width, height, fps);
+        let monitors = get_screen_info().monitors;
+        let idx = if monitors.len() > 1 {
+            (monitors.len() - 1) as u32
+        } else {
+            0
+        };
+        let m = select_monitor(idx);
+        Ok(VirtualDisplayHandle {
+            display_index: idx,
+            width: m.width as u32,
+            height: m.height as u32,
+            is_virtual: monitors.len() > 1,
+        })
+    }
+}
+
+// =========================================================================
+// Windows Native GDI BitBlt Capture (zero external deps, multi-monitor safe)
+// =========================================================================
+
+#[cfg(windows)]
+mod win_capture {
+    use super::{downscale_bgra_to_rgb, encode_rgb_jpeg, CaptureError, CapturedFrame};
+    use crosslink_protocol::MonitorRect;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        SRCCOPY,
+    };
+
+    pub fn capture_rect_jpeg(
+        mon: &MonitorRect,
+        monitor_index: u32,
+        max_w: u32,
+        jpeg_quality: u8,
+    ) -> Result<CapturedFrame, CaptureError> {
+        let w = mon.width.max(1);
+        let h = mon.height.max(1);
+
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return Err(CaptureError::Failed("GetDC(NULL) returned null".into()));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(CaptureError::Failed("CreateCompatibleDC failed".into()));
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(CaptureError::Failed("CreateCompatibleBitmap failed".into()));
+            }
+
+            let old = SelectObject(mem_dc, bmp);
+            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, mon.x, mon.y, SRCCOPY);
+            if ok == 0 {
+                SelectObject(mem_dc, old);
+                DeleteObject(bmp);
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(CaptureError::Failed("BitBlt failed".into()));
+            }
+
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h; // Top-down DIB
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            let lines = GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                h as u32,
+                bgra.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+
+            if lines == 0 {
+                return Err(CaptureError::Failed("GetDIBits returned 0".into()));
+            }
+
+            let (rgb, dst_w, dst_h) = downscale_bgra_to_rgb(&bgra, w as usize, h as usize, max_w);
+            let jpeg_bytes = encode_rgb_jpeg(&rgb, dst_w, dst_h, jpeg_quality)?;
+            Ok(CapturedFrame {
+                monitor_index,
+                width: dst_w,
+                height: dst_h,
+                jpeg_bytes,
+            })
+        }
+    }
+}
+
+// =========================================================================
+// macOS Screen Capture + Native CGVirtualDisplay (Userspace Sidecar Monitor)
+// =========================================================================
+
+#[cfg(target_os = "macos")]
+mod mac_capture {
+    use super::{encode_rgb_jpeg, CaptureError, CapturedFrame};
+    use crosslink_protocol::MonitorRect;
+    use image::imageops::FilterType;
+    use std::process::Command;
+
+    pub fn capture_rect_jpeg(
+        mon: &MonitorRect,
+        monitor_index: u32,
+        max_w: u32,
+        jpeg_quality: u8,
+    ) -> Result<CapturedFrame, CaptureError> {
+        let tmp = std::env::temp_dir().join(format!("crosslink-cap-{}.jpg", uuid::Uuid::new_v4()));
+        let rect_arg = format!("{},{},{},{}", mon.x, mon.y, mon.width.max(1), mon.height.max(1));
+        let status = Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-t", "jpg", "-R", &rect_arg])
+            .arg(&tmp)
+            .status()
+            .map_err(|e| CaptureError::Failed(format!("screencapture launch failed: {e}")))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CaptureError::Failed(
+                "screencapture 失败（请在 macOS「隐私与安全性 -> 录屏」允许 CrossLink）".into(),
+            ));
+        }
+
+        let raw = std::fs::read(&tmp)
+            .map_err(|e| CaptureError::Failed(format!("read capture file failed: {e}")))?;
+        let _ = std::fs::remove_file(&tmp);
+
+        let img = image::load_from_memory(&raw)
+            .map_err(|e| CaptureError::Failed(format!("decode capture jpeg failed: {e}")))?;
+        let resized = if img.width() > max_w {
+            let new_h = ((img.height() as f64) * (max_w as f64 / img.width() as f64))
+                .round()
+                .max(1.0) as u32;
+            img.resize_exact(max_w, new_h, FilterType::Triangle)
+        } else {
+            img
+        };
+        let rgb = resized.to_rgb8();
+        let (w, h) = rgb.dimensions();
+        let jpeg_bytes = encode_rgb_jpeg(rgb.as_raw(), w, h, jpeg_quality)?;
+        Ok(CapturedFrame {
+            monitor_index,
+            width: w,
+            height: h,
+            jpeg_bytes,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_virtual_display {
+    use super::CaptureError;
+    use libc::{c_char, c_void};
+    use std::ffi::CString;
+    use std::ptr::{null, null_mut};
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+    type Cls = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Cls;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> Id;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    unsafe fn sel(name: &str) -> Sel {
+        let c = CString::new(name).unwrap();
+        sel_registerName(c.as_ptr())
+    }
+
+    unsafe fn cls(name: &str) -> Cls {
+        let c = CString::new(name).unwrap();
+        objc_getClass(c.as_ptr())
+    }
+
+    pub fn is_available() -> bool {
+        unsafe {
+            !cls("CGVirtualDisplay").is_null()
+                && !cls("CGVirtualDisplayDescriptor").is_null()
+                && !cls("CGVirtualDisplaySettings").is_null()
+                && !cls("CGVirtualDisplayMode").is_null()
+        }
+    }
+
+    pub struct MacVirtualDisplay {
+        display_obj: Id,
+    }
+
+    unsafe impl Send for MacVirtualDisplay {}
+    unsafe impl Sync for MacVirtualDisplay {}
+
+    impl MacVirtualDisplay {
+        /// Create a real userspace macOS virtual extended monitor (`CGVirtualDisplay`) with zero drivers.
+        pub fn create(width: u32, height: u32, fps: u32) -> Result<Self, CaptureError> {
+            if !is_available() {
+                return Err(CaptureError::VirtualDisplayUnavailable(
+                    "CGVirtualDisplay 不可用".into(),
+                ));
+            }
+            unsafe {
+                let send_ptr = objc_msgSend as *const ();
+                let msg0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(send_ptr);
+                let msg0_void: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(send_ptr);
+                let msg1_id: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(send_ptr);
+                let msg1_void_id: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(send_ptr);
+                let msg1_void_u32: unsafe extern "C" fn(Id, Sel, u32) = std::mem::transmute(send_ptr);
+                let msg1_void_size: unsafe extern "C" fn(Id, Sel, CGSize) = std::mem::transmute(send_ptr);
+                let msg1_u8_id: unsafe extern "C" fn(Id, Sel, Id) -> u8 = std::mem::transmute(send_ptr);
+                let msg_mode_init: unsafe extern "C" fn(Id, Sel, u32, u32, f64) -> Id =
+                    std::mem::transmute(send_ptr);
+
+                let alloc_sel = sel("alloc");
+                let init_sel = sel("init");
+                let release_sel = sel("release");
+
+                // 1. Descriptor
+                let desc = msg0(msg0(cls("CGVirtualDisplayDescriptor"), alloc_sel), init_sel);
+                if desc.is_null() {
+                    return Err(CaptureError::VirtualDisplayUnavailable("descriptor alloc failed".into()));
+                }
+                let cname = CString::new("CrossLink Sidecar").unwrap();
+                let cf_name = CFStringCreateWithCString(null(), cname.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+                msg1_void_id(desc, sel("setName:"), cf_name);
+                msg1_void_u32(desc, sel("setMaxPixelsWide:"), width.max(640));
+                msg1_void_u32(desc, sel("setMaxPixelsHigh:"), height.max(480));
+                msg1_void_size(desc, sel("setSizeInMillimeters:"), CGSize { width: 527.0, height: 296.0 });
+                msg1_void_u32(desc, sel("setVendorID:"), 0x1E6D);
+                msg1_void_u32(desc, sel("setProductID:"), 0x5B11);
+                msg1_void_u32(desc, sel("setSerialNum:"), 0x0001);
+
+                // 2. Display
+                let disp_alloc = msg0(cls("CGVirtualDisplay"), alloc_sel);
+                let display_obj = msg1_id(disp_alloc, sel("initWithDescriptor:"), desc);
+                CFRelease(cf_name);
+                msg0_void(desc, release_sel);
+
+                if display_obj.is_null() {
+                    return Err(CaptureError::VirtualDisplayUnavailable(
+                        "CGVirtualDisplay initWithDescriptor returned null".into(),
+                    ));
+                }
+
+                // 3. Mode & Settings
+                let mode_alloc = msg0(cls("CGVirtualDisplayMode"), alloc_sel);
+                let mode = msg_mode_init(
+                    mode_alloc,
+                    sel("initWithWidth:height:refreshRate:"),
+                    width.max(640),
+                    height.max(480),
+                    fps.clamp(24, 60) as f64,
+                );
+                let modes_arr = msg1_id(cls("NSArray"), sel("arrayWithObject:"), mode);
+                let settings = msg0(msg0(cls("CGVirtualDisplaySettings"), alloc_sel), init_sel);
+                msg1_void_id(settings, sel("setModes:"), modes_arr);
+                msg1_void_u32(settings, sel("setHiDPI:"), 0);
+
+                let applied = msg1_u8_id(display_obj, sel("applySettings:"), settings) != 0;
+                msg0_void(mode, release_sel);
+                msg0_void(settings, release_sel);
+
+                if !applied {
+                    msg0_void(display_obj, release_sel);
+                    return Err(CaptureError::VirtualDisplayUnavailable(
+                        "CGVirtualDisplay applySettings returned false".into(),
+                    ));
+                }
+
+                Ok(Self { display_obj })
+            }
+        }
+    }
+
+    impl Drop for MacVirtualDisplay {
+        fn drop(&mut self) {
+            if !self.display_obj.is_null() {
+                unsafe {
+                    let msg0_void: unsafe extern "C" fn(Id, Sel) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    msg0_void(self.display_obj, sel("release"));
+                    self.display_obj = null_mut();
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Linux X11 Screen Capture
+// =========================================================================
+
+#[cfg(target_os = "linux")]
+mod linux_capture {
+    use super::{downscale_bgra_to_rgb, encode_rgb_jpeg, CaptureError, CapturedFrame};
+    use crosslink_protocol::MonitorRect;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt as XprotoExt, ImageFormat};
+    use x11rb::rust_connection::RustConnection;
+
+    pub fn capture_rect_jpeg(
+        mon: &MonitorRect,
+        monitor_index: u32,
+        max_w: u32,
+        jpeg_quality: u8,
+    ) -> Result<CapturedFrame, CaptureError> {
+        let (conn, screen_num) = RustConnection::connect(None)
+            .map_err(|e| CaptureError::Failed(format!("X11 connect failed: {e}")))?;
+        let root = conn.setup().roots[screen_num].root;
+        let w = mon.width.max(1) as u16;
+        let h = mon.height.max(1) as u16;
+        let reply = conn
+            .get_image(ImageFormat::Z_PIXMAP, root, mon.x as i16, mon.y as i16, w, h, !0)
+            .map_err(|e| CaptureError::Failed(format!("X11 get_image failed: {e}")))?
+            .reply()
+            .map_err(|e| CaptureError::Failed(format!("X11 get_image reply failed: {e}")))?;
+
+        let (rgb, dst_w, dst_h) =
+            downscale_bgra_to_rgb(&reply.data, w as usize, h as usize, max_w);
+        let jpeg_bytes = encode_rgb_jpeg(&rgb, dst_w, dst_h, jpeg_quality)?;
+        Ok(CapturedFrame {
+            monitor_index,
+            width: dst_w,
+            height: dst_h,
+            jpeg_bytes,
+        })
+    }
+}

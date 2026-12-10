@@ -8,29 +8,39 @@ import {
   ArrowDownCircle,
   Check,
   Clipboard,
+  Clock,
   Copy,
+  Crosshair,
+  Eye,
   FileUp,
   FolderOpen,
+  Headphones,
   Laptop,
   Link2,
+  Lock,
   Monitor,
   Moon,
   Pause,
   Play,
+  Power,
   PowerOff,
   Radio,
   RefreshCw,
+  Send,
   ShieldAlert,
   Sliders,
   Sun,
+  Volume2,
+  VolumeX,
   Wifi,
   X,
   Zap,
 } from "lucide-react";
-import { AppConfig, EngineSnapshot, TransferProgress } from "./types";
+import { AppConfig, EngineSnapshot, PeerProfile, TransferProgress } from "./types";
 import { TopologyCanvas } from "./components/TopologyCanvas";
 import { ClipboardTransfersTab } from "./components/ClipboardTransfersTab";
 import { SettingsTab } from "./components/SettingsTab";
+import { PeerControlModal } from "./components/PeerControlModal";
 import { SpotlightCard } from "./components/SpotlightCard";
 import { PinKeycaps } from "./components/PinKeycaps";
 import { useAutoUpdater } from "./hooks/useAutoUpdater";
@@ -53,9 +63,18 @@ export const App: React.FC = () => {
   const [hostAddrInput, setHostAddrInput] = useState("");
   const [clientPinInput, setClientPinInput] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [activePeerModalId, setActivePeerModalId] = useState<string | null>(null);
   const [copiedPin, setCopiedPin] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [spinningRefresh, setSpinningRefresh] = useState(false);
+
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    window.setTimeout(() => {
+      setToastMsg((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  };
 
   const updater = useAutoUpdater(snapshot?.config.auto_check_updates ?? true);
 
@@ -171,6 +190,42 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleTriggerHandoff = async (targetDeviceId: string | null) => {
+    setErrorMsg(null);
+    try {
+      const msg = await invoke<string>("trigger_handoff", { targetDeviceId });
+      showToast(msg);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleToggleSidecar = async (peerId: string) => {
+    setErrorMsg(null);
+    try {
+      if (snapshot?.sidecar_active_peer_id === peerId) {
+        const snap = await invoke<EngineSnapshot>("stop_sidecar");
+        setSnapshot(snap);
+        showToast("已关闭跨系统随航副屏");
+      } else {
+        const msg = await invoke<string>("start_sidecar", {
+          peerId,
+          width: 1920,
+          height: 1080,
+          fps: 24,
+        });
+        showToast(msg);
+        refresh();
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleUpdatePeerProfile = (deviceId: string, profile: PeerProfile) => {
+    runAction(() => invoke("update_peer_profile", { deviceId, profile }));
+  };
+
   if (!snapshot) {
     return (
       <div
@@ -193,6 +248,13 @@ export const App: React.FC = () => {
   const canSendFiles =
     (snapshot.role === "host" && snapshot.peers.length > 0) ||
     (snapshot.role === "client" && snapshot.client_connected_host !== null);
+  const connectedPeerIds = new Set(snapshot.peers.map((p) => p.device_id));
+  const offlineRememberedPeers = (snapshot.config.remembered_peers ?? []).filter(
+    (rp) => rp.device_id !== snapshot.local_device_id && !connectedPeerIds.has(rp.device_id)
+  );
+  const modalPeer = activePeerModalId
+    ? snapshot.peers.find((p) => p.device_id === activePeerModalId) ?? null
+    : null;
 
   return (
     <>
@@ -292,6 +354,48 @@ export const App: React.FC = () => {
               <X size={13} />
             </button>
           </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Floating Hardware Feedback Toast */}
+      <AnimatePresence>
+        {toastMsg && !errorMsg && (
+          <motion.div
+            className="floating-toast"
+            initial={{ opacity: 0, y: -22, x: "-50%" }}
+            animate={{ opacity: 1, y: 0, x: "-50%" }}
+            exit={{ opacity: 0, y: -22, x: "-50%" }}
+            transition={{ type: "spring", stiffness: 460, damping: 32 }}
+          >
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                background: "#22c55e",
+                boxShadow: "0 0 8px #22c55e",
+              }}
+            />
+            <span>{toastMsg}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Per-Peer Ergonomics / Audio Mixer / Sidecar Control Modal */}
+      <AnimatePresence>
+        {modalPeer && (
+          <PeerControlModal
+            peer={modalPeer}
+            sidecarActive={snapshot.sidecar_active_peer_id === modalPeer.device_id}
+            localVirtualDisplaySupported={snapshot.local_virtual_display_supported}
+            onClose={() => setActivePeerModalId(null)}
+            onSaveProfile={handleUpdatePeerProfile}
+            onOpenPip={(deviceId, deviceName) =>
+              runAction(() => invoke("open_pip_window", { deviceId, deviceName }))
+            }
+            onToggleSidecar={handleToggleSidecar}
+            onHandoff={(deviceId) => handleTriggerHandoff(deviceId)}
+          />
         )}
       </AnimatePresence>
 
@@ -537,6 +641,40 @@ export const App: React.FC = () => {
               </>
             )}
 
+            {/* Global v0.2.0 Flagship Quick Hardware Keys */}
+            <button
+              className="key-icon-btn"
+              title="跨机剪贴板时光机悬浮窗 (Ctrl+Alt+V)"
+              onClick={() => runAction(() => invoke("open_clipboard_vault_popup"))}
+            >
+              <Clock size={13.5} />
+            </button>
+            <button
+              className="key-icon-btn"
+              title="声呐光环寻找鼠标位置 (Ctrl+Alt+F)"
+              onClick={() => runAction(() => invoke("trigger_cursor_sonar"))}
+            >
+              <Crosshair size={13.5} />
+            </button>
+            {canSendFiles && (
+              <>
+                <button
+                  className="key-icon-btn"
+                  title="Handoff 一键瞬移当前网页/文本至对端 (Ctrl+Alt+B)"
+                  onClick={() => handleTriggerHandoff(null)}
+                >
+                  <Send size={13.5} />
+                </button>
+                <button
+                  className="key-icon-btn"
+                  title="全网联动锁屏 (Ctrl+Alt+L)"
+                  onClick={() => runAction(() => invoke("sync_lock_all"))}
+                >
+                  <Lock size={13.5} />
+                </button>
+              </>
+            )}
+
             {/* Tactile Light/Dark Hardware Theme Switch */}
             <button
               className="key-icon-btn"
@@ -581,6 +719,14 @@ export const App: React.FC = () => {
                       runAction(() => invoke("disconnect_peer", { deviceId }))
                     }
                     onSendFilesToPeer={(deviceId) => handlePickAndSendFiles(deviceId)}
+                    onConfigurePeer={(deviceId) => setActivePeerModalId(deviceId)}
+                    onOpenPip={(deviceId, deviceName) =>
+                      runAction(() => invoke("open_pip_window", { deviceId, deviceName }))
+                    }
+                    onToggleSidecar={handleToggleSidecar}
+                    onToggleLivePeek={(enabled) =>
+                      runAction(() => invoke("set_live_oled_peek_enabled", { enabled }))
+                    }
                   />
 
                   <div className="side-deck">
@@ -811,13 +957,65 @@ export const App: React.FC = () => {
                           : "正在监听同网段广播；在另一台电脑开启「主控端」后将自动列在此处。"}
                       </div>
                     )}
+
+                    {/* Offline Remembered Peers with Wake-on-LAN */}
+                    {offlineRememberedPeers.length > 0 && (
+                      <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--hairline)" }}>
+                        <div className="panel-eyebrow" style={{ marginBottom: 8 }}>
+                          WAKE-ON-LAN // 已记忆离线设备
+                        </div>
+                        <div className="list-stack">
+                          {offlineRememberedPeers.map((rp) => (
+                            <div key={rp.device_id} className="tactile-row" style={{ padding: "8px 11px" }}>
+                              <div>
+                                <div style={{ fontWeight: 650, fontSize: 12.5, display: "flex", alignItems: "center", gap: 6 }}>
+                                  <span>{rp.device_name}</span>
+                                  <span className="tag-chip">{rp.os.toUpperCase()}</span>
+                                </div>
+                                <div className="mono" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 2 }}>
+                                  MAC {rp.mac_address} · {rp.last_ip}
+                                </div>
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <button
+                                  className="key-btn key-btn-orange key-btn-sm"
+                                  onClick={async () => {
+                                    await runAction(() =>
+                                      invoke("wake_device", {
+                                        macAddress: rp.mac_address,
+                                        ip: rp.last_ip,
+                                      })
+                                    );
+                                    showToast(`已向 ${rp.device_name} (${rp.mac_address}) 发送 WoL 魔术唤醒包`);
+                                  }}
+                                >
+                                  <Power size={12} /> WoL 唤醒
+                                </button>
+                                <button
+                                  className="key-icon-btn"
+                                  style={{ width: 26, height: 26 }}
+                                  title="移除记忆设备"
+                                  onClick={() =>
+                                    runAction(() =>
+                                      invoke("forget_remembered_peer", { deviceId: rp.device_id })
+                                    )
+                                  }
+                                >
+                                  <X size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </SpotlightCard>
 
                   <SpotlightCard delay={0.14}>
                     <div className="panel-head" style={{ marginBottom: 12 }}>
                       <div>
-                        <div className="panel-eyebrow">QUICK UTILITY DECK</div>
-                        <h2 className="panel-title">快捷传输与剪贴板状态</h2>
+                        <div className="panel-eyebrow">PRO TOOLBOX // AUDIO & CONTINUITY</div>
+                        <h2 className="panel-title">音频聚合 · 实时预览 · 快捷接力</h2>
                       </div>
                       <button
                         className="key-btn key-btn-sm"
@@ -827,29 +1025,158 @@ export const App: React.FC = () => {
                       </button>
                     </div>
 
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+                    {/* Flagship 4-Key Tactile Toolbox */}
+                    <div className="toolbox-grid">
+                      <button
+                        className={`toolbox-key ${snapshot.audio_bridge_active ? "active-green" : ""}`}
+                        onClick={() =>
+                          runAction(() =>
+                            invoke("set_audio_bridge_enabled", {
+                              enabled: !snapshot.audio_bridge_active,
+                            })
+                          )
+                        }
+                      >
+                        <Headphones size={15} />
+                        <span>音频聚合</span>
+                        <span className="toolbox-state">
+                          {snapshot.audio_bridge_active ? "LIVE" : "OFF"}
+                        </span>
+                      </button>
+
+                      <button
+                        className={`toolbox-key ${
+                          snapshot.config.live_oled_peek_enabled ? "active-orange" : ""
+                        }`}
+                        disabled={snapshot.role !== "host"}
+                        onClick={() =>
+                          runAction(() =>
+                            invoke("set_live_oled_peek_enabled", {
+                              enabled: !snapshot.config.live_oled_peek_enabled,
+                            })
+                          )
+                        }
+                      >
+                        <Eye size={15} />
+                        <span>OLED 预览</span>
+                        <span className="toolbox-state">
+                          {snapshot.config.live_oled_peek_enabled ? "ON" : "OFF"}
+                        </span>
+                      </button>
+
+                      <button
+                        className="toolbox-key"
+                        disabled={!canSendFiles}
+                        onClick={() => handleTriggerHandoff(null)}
+                      >
+                        <Send size={15} />
+                        <span>Handoff</span>
+                        <span className="toolbox-state">CTRL+ALT+B</span>
+                      </button>
+
+                      <button
+                        className="toolbox-key"
+                        onClick={() => runAction(() => invoke("open_clipboard_vault_popup"))}
+                      >
+                        <Clock size={15} />
+                        <span>时光机</span>
+                        <span className="toolbox-state">{snapshot.vault_items.length} 条</span>
+                      </button>
+                    </div>
+
+                    {/* Inline Multi-Peer LAN Audio Mixer when active */}
+                    {snapshot.audio_bridge_active && snapshot.peers.length > 0 && (
+                      <div className="list-stack" style={{ marginTop: 11, marginBottom: 12 }}>
+                        {snapshot.peers.map((peer) => (
+                          <div key={peer.device_id} className="tactile-row" style={{ padding: "8px 11px" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                              <button
+                                className="key-icon-btn"
+                                style={{ width: 26, height: 26, flexShrink: 0 }}
+                                title={peer.profile.audio_muted ? "取消静音" : "静音"}
+                                onClick={() =>
+                                  handleUpdatePeerProfile(peer.device_id, {
+                                    ...peer.profile,
+                                    audio_muted: !peer.profile.audio_muted,
+                                  })
+                                }
+                              >
+                                {peer.profile.audio_muted ? (
+                                  <VolumeX size={12.5} color="var(--signal-orange)" />
+                                ) : (
+                                  <Volume2 size={12.5} color="#149954" />
+                                )}
+                              </button>
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    fontSize: 12,
+                                    fontWeight: 650,
+                                  }}
+                                >
+                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {peer.device_name}
+                                  </span>
+                                  <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>
+                                    {Math.round(peer.profile.audio_volume * 100)}%
+                                  </span>
+                                </div>
+                                <div className="vu-meter-track" style={{ marginTop: 4 }}>
+                                  <div
+                                    className="vu-meter-fill"
+                                    style={{
+                                      width: `${
+                                        peer.profile.audio_muted
+                                          ? 0
+                                          : Math.min(100, Math.round(peer.audio_level * 100))
+                                      }%`,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                            <input
+                              type="range"
+                              className="hardware-slider"
+                              style={{ width: 78, flex: "none" }}
+                              min={0}
+                              max={1.5}
+                              step={0.05}
+                              value={peer.profile.audio_volume}
+                              onChange={(e) =>
+                                handleUpdatePeerProfile(peer.device_id, {
+                                  ...peer.profile,
+                                  audio_volume: Number(e.target.value),
+                                })
+                              }
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 11, marginBottom: 12 }}>
                       <span
                         className={`tag-chip ${
                           snapshot.config.clipboard_sync_text ? "ok" : ""
                         }`}
                       >
-                        文本同步:{snapshot.config.clipboard_sync_text ? "开" : "关"}
+                        文本:{snapshot.config.clipboard_sync_text ? "开" : "关"}
                       </span>
                       <span
                         className={`tag-chip ${
                           snapshot.config.clipboard_sync_image ? "ok" : ""
                         }`}
                       >
-                        截图同步:{snapshot.config.clipboard_sync_image ? "开" : "关"}
-                      </span>
-                      <span
-                        className={`tag-chip ${
-                          snapshot.config.clipboard_sync_files ? "ok" : ""
-                        }`}
-                      >
-                        文件剪贴板:{snapshot.config.clipboard_sync_files ? "开" : "关"}
+                        截图:{snapshot.config.clipboard_sync_image ? "开" : "关"}
                       </span>
                       <span className="tag-chip orange">跨屏拖放:开</span>
+                      {snapshot.config.fullscreen_guard_enabled && (
+                        <span className="tag-chip ok">全屏防误触</span>
+                      )}
                       {snapshot.udp_fast_lane_active && (
                         <span className="tag-chip ok">
                           <Zap size={10.5} /> UDP 快车道
@@ -867,7 +1194,7 @@ export const App: React.FC = () => {
                         <FileUp size={14} /> 发送文件给已连设备
                       </button>
                       <button className="key-btn" onClick={() => setActiveTab("clipboard")}>
-                        查看记录
+                        时光机记录
                       </button>
                     </div>
                   </SpotlightCard>
@@ -891,6 +1218,23 @@ export const App: React.FC = () => {
                   }
                   onPickAndSendFiles={handlePickAndSendFiles}
                   onOpenReceiveDir={() => runAction(() => invoke("open_receive_dir"))}
+                  onOpenVaultPopup={() =>
+                    runAction(() => invoke("open_clipboard_vault_popup"))
+                  }
+                  onCopyVaultItem={(itemId) =>
+                    runAction(() =>
+                      invoke("paste_vault_item", { itemId, autoPaste: false })
+                    )
+                  }
+                  onToggleVaultPin={(itemId) =>
+                    runAction(() => invoke("toggle_vault_pin", { itemId }))
+                  }
+                  onDeleteVaultItem={(itemId) =>
+                    runAction(() => invoke("delete_vault_item", { itemId }))
+                  }
+                  onClearVaultUnpinned={() =>
+                    runAction(() => invoke("clear_vault_unpinned"))
+                  }
                 />
               </motion.div>
             )}

@@ -1,0 +1,24 @@
+[package]
+name = "crosslink-capture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crosslink-protocol.workspace = true
+crosslink-input.workspace = true
+image.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13" }

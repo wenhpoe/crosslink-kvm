@@ -825,6 +825,8 @@ body,
 }
 
 .display-chassis {
+  position: relative;
+  overflow: hidden;
   width: 100%;
   flex: 1;
   border-radius: 9px;
@@ -1600,4 +1602,307 @@ body,
   pointer-events: none;
   z-index: 999;
   backdrop-filter: blur(8px);
+}
+
+/* ============================================================
+   v0.2.0 Flagship Controls: Live OLED Peek, Audio VU, Toolbox, Modal, Vault
+   ============================================================ */
+.display-live-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.48;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.display-live-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(12, 13, 17, 0.62) 0%,
+    rgba(12, 13, 17, 0.28) 50%,
+    rgba(12, 13, 17, 0.72) 100%
+  );
+  pointer-events: none;
+  z-index: 0;
+}
+
+.oled-mini-btn {
+  border: none;
+  background: rgba(255, 255, 255, 0.12);
+  color: #f7f5f0;
+  border-radius: 5px;
+  width: 19px;
+  height: 19px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.14s ease, transform 0.1s ease;
+}
+
+.oled-mini-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.oled-mini-btn:active {
+  transform: scale(0.92);
+}
+
+.oled-mini-btn.active {
+  background: var(--signal-orange);
+  color: #ffffff;
+  box-shadow: 0 0 8px rgba(234, 76, 29, 0.7);
+}
+
+.oled-mini-btn.danger {
+  background: rgba(234, 76, 29, 0.28);
+  color: #fca5a5;
+}
+
+.oled-mini-btn.danger:hover {
+  background: rgba(234, 76, 29, 0.45);
+}
+
+.display-vu-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.08);
+  z-index: 2;
+}
+
+.display-vu-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #22c55e 0%, #84cc16 70%, #f97316 100%);
+  transition: width 0.09s linear;
+}
+
+.vu-meter-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--chassis-recess);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.22);
+  overflow: hidden;
+}
+
+.vu-meter-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #149954 0%, #22c55e 60%, #f97316 90%, #ef4444 100%);
+  transition: width 0.08s linear;
+}
+
+.hardware-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--chassis-recess);
+  outline: none;
+  cursor: pointer;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+.hardware-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: linear-gradient(180deg, #ff6939 0%, #ea4c1d 100%);
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+}
+
+.modal-section {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--chassis);
+  border: 1px solid var(--hairline);
+}
+
+.modal-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.toolbox-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.toolbox-key {
+  border-radius: 10px;
+  border: 1px solid rgba(23, 23, 21, 0.12);
+  padding: 10px 6px 8px;
+  background: linear-gradient(180deg, #ffffff 0%, #ece8df 100%);
+  color: var(--ink-primary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 650;
+  box-shadow: 0 2.5px 0 #c7c2b7, inset 0 1px 0 #ffffff;
+  transition: all 0.12s ease;
+}
+
+.toolbox-key:hover:not(:disabled) {
+  background: linear-gradient(180deg, #ffffff 0%, #f5f2eb 100%);
+}
+
+.toolbox-key:active:not(:disabled) {
+  transform: translateY(1.5px);
+  box-shadow: 0 1px 0 #c7c2b7;
+}
+
+.toolbox-key:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.toolbox-key.active-green {
+  background: linear-gradient(180deg, #1b3125 0%, #122219 100%);
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #f2f0eb;
+  box-shadow: 0 2px 0 #0a140f, 0 0 14px rgba(34, 197, 94, 0.22);
+}
+
+.toolbox-key.active-orange {
+  background: linear-gradient(180deg, #f75d2c 0%, #ea4c1d 100%);
+  border-color: #bd3710;
+  color: #ffffff;
+  box-shadow: 0 2px 0 #9f2d0b, 0 0 14px rgba(234, 76, 29, 0.26);
+}
+
+.toolbox-state {
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  opacity: 0.72;
+}
+
+.vault-thumb-sm {
+  width: 36px;
+  height: 28px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--hairline-strong);
+  flex-shrink: 0;
+  background: #111215;
+}
+
+.vault-icon-box {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--ceramic);
+  border: 1px solid var(--hairline);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.shortcut-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.shortcut-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--chassis);
+  border: 1px solid var(--hairline);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.shortcut-item kbd {
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--ceramic-pure);
+  color: var(--ink-primary);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 1.5px 0 rgba(0, 0, 0, 0.14);
+  white-space: nowrap;
+}
+
+.floating-toast {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  z-index: 72;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  background: #18191d;
+  color: #fcfbf8;
+  border: 1px solid rgba(34, 197, 94, 0.55);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.3);
+  font-size: 12.5px;
+  font-weight: 550;
+  pointer-events: none;
+}
+
+:root[data-theme="dark"] .toolbox-key {
+  background: linear-gradient(180deg, #2b2f38 0%, #20232b 100%);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: var(--ink-primary);
+  box-shadow: 0 2.5px 0 #0e1014, inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+:root[data-theme="dark"] .toolbox-key:hover:not(:disabled) {
+  background: linear-gradient(180deg, #343945 0%, #262a33 100%);
+}
+
+:root[data-theme="dark"] .toolbox-key.active-green {
+  background: linear-gradient(180deg, #1b3426 0%, #112319 100%);
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .toolbox-key.active-orange {
+  background: linear-gradient(180deg, #ff6434 0%, #ea4c1d 100%);
+  border-color: #c23910;
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .modal-section {
+  background: #16181e;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+:root[data-theme="dark"] .shortcut-item {
+  background: #16181e;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+:root[data-theme="dark"] .shortcut-item kbd {
+  background: #252831;
+  color: #f2f0eb;
+  border-color: rgba(255, 255, 255, 0.14);
 }

@@ -1,24 +1,34 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { motion } from "framer-motion";
 import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Eye,
   GripHorizontal,
+  Headphones,
+  MonitorUp,
+  PictureInPicture2,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Unplug,
   Wifi,
   Zap,
 } from "lucide-react";
-import { EngineSnapshot, TopologyDeviceSnapshot } from "../types";
+import { EngineSnapshot, ScreenFrameEvent, TopologyDeviceSnapshot } from "../types";
 
 interface Props {
   snapshot: EngineSnapshot;
   onMovePeer: (deviceId: string, x: number, y: number) => void;
   onDisconnectPeer: (deviceId: string) => void;
   onSendFilesToPeer: (deviceId: string) => void;
+  onConfigurePeer: (deviceId: string) => void;
+  onOpenPip: (deviceId: string, deviceName: string) => void;
+  onToggleSidecar: (deviceId: string) => void;
+  onToggleLivePeek: (enabled: boolean) => void;
 }
 
 const COLS = [-2, -1, 0, 1, 2];
@@ -60,14 +70,38 @@ export const TopologyCanvas: React.FC<Props> = ({
   onMovePeer,
   onDisconnectPeer,
   onSendFilesToPeer,
+  onConfigurePeer,
+  onOpenPip,
+  onToggleSidecar,
+  onToggleLivePeek,
 }) => {
   const [drag, setDrag] = useState<DragState | null>(null);
   const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [liveThumbs, setLiveThumbs] = useState<Record<string, string>>({});
 
   const [demoMode, setDemoMode] = useState(false);
   const [demoDevices, setDemoDevices] = useState<TopologyDeviceSnapshot[]>([]);
   const [demoFocusId, setDemoFocusId] = useState<string>("");
+
+  // Listen to live OLED screen thumbnails when Live OLED Peek is enabled
+  useEffect(() => {
+    if (!snapshot.config.live_oled_peek_enabled) {
+      setLiveThumbs({});
+      return;
+    }
+    const unlisten = listen<ScreenFrameEvent>("crosslink://screen-frame", (event) => {
+      if (event.payload.quality === "oledthumb" || event.payload.quality === "piplive") {
+        setLiveThumbs((prev) => ({
+          ...prev,
+          [event.payload.device_id]: event.payload.data_url,
+        }));
+      }
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, [snapshot.config.live_oled_peek_enabled]);
 
   const hasRealPeers = snapshot.topology_devices.length > 1;
   const isShowingDemo = !hasRealPeers && demoMode;
@@ -312,7 +346,7 @@ export const TopologyCanvas: React.FC<Props> = ({
           </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
           {!hasRealPeers && (
             <button
               className={`key-btn key-btn-sm ${demoMode ? "key-btn-orange" : ""}`}
@@ -322,12 +356,34 @@ export const TopologyCanvas: React.FC<Props> = ({
               {demoMode ? "退出演示" : "演示多屏"}
             </button>
           )}
+          {hasRealPeers && snapshot.role === "host" && (
+            <button
+              className={`key-btn key-btn-sm ${
+                snapshot.config.live_oled_peek_enabled ? "key-btn-orange" : ""
+              }`}
+              title="在 OLED 拓扑屏幕上实时显示对端低帧率桌面缩略图"
+              onClick={() => onToggleLivePeek(!snapshot.config.live_oled_peek_enabled)}
+            >
+              <Eye size={12} />
+              LIVE PEEK
+            </button>
+          )}
+          {snapshot.audio_bridge_active && (
+            <span className="tag-chip ok" title="局域网音频聚合已开启：多机声音实时混音输出">
+              <Headphones size={11} /> AUDIO MIX
+            </span>
+          )}
+          {snapshot.sidecar_active_peer_id && (
+            <span className="tag-chip orange" title="跨系统随航副屏已激活">
+              <MonitorUp size={11} /> SIDECAR
+            </span>
+          )}
           {snapshot.udp_fast_lane_active && (
             <span
               className="tag-chip ok"
               title="加密 UDP Fast-Lane 已激活：鼠标位移零队头阻塞直传"
             >
-              <Zap size={11} /> UDP FAST
+              <Zap size={11} /> UDP
             </span>
           )}
           <span className="tag-chip ok">FOCUS · {activeFocusLabel}</span>
@@ -404,6 +460,16 @@ export const TopologyCanvas: React.FC<Props> = ({
               const isHover = hoverCell?.x === x && hoverCell?.y === y;
               const isBeingDragged = Boolean(drag?.moved && drag.device.device_id === dev?.device_id);
               const isSelected = Boolean(dev && selectedId === dev.device_id);
+              const peerInfo = dev
+                ? snapshot.peers.find((p) => p.device_id === dev.device_id)
+                : undefined;
+              const liveThumb =
+                dev && snapshot.config.live_oled_peek_enabled
+                  ? liveThumbs[dev.device_id]
+                  : undefined;
+              const isSidecarTarget = Boolean(
+                dev && snapshot.sidecar_active_peer_id === dev.device_id
+              );
 
               const slotCls = [
                 "oled-slot",
@@ -460,7 +526,13 @@ export const TopologyCanvas: React.FC<Props> = ({
                             dev.device_id === activeFocusId ? "focused-unit" : ""
                           } ${isSelected ? "selected-unit" : ""}`}
                         >
-                          <div className="unit-row">
+                          {liveThumb && (
+                            <>
+                              <img className="display-live-bg" src={liveThumb} alt="" />
+                              <div className="display-live-scrim" />
+                            </>
+                          )}
+                          <div className="unit-row" style={{ position: "relative", zIndex: 1 }}>
                             <span
                               className="unit-title"
                               title={dev.device_name}
@@ -488,7 +560,10 @@ export const TopologyCanvas: React.FC<Props> = ({
                             )}
                           </div>
 
-                          <div className="unit-row unit-meta">
+                          <div
+                            className="unit-row unit-meta"
+                            style={{ position: "relative", zIndex: 1 }}
+                          >
                             <span>
                               {osLabel(dev.os)} · {dev.screen.virtual_width}×
                               {dev.screen.virtual_height}
@@ -501,7 +576,7 @@ export const TopologyCanvas: React.FC<Props> = ({
                             )}
                           </div>
 
-                          <div className="unit-row">
+                          <div className="unit-row" style={{ position: "relative", zIndex: 1 }}>
                             {dev.device_id === activeFocusId ? (
                               <span className="oled-pill green">FOCUS</span>
                             ) : (
@@ -511,50 +586,75 @@ export const TopologyCanvas: React.FC<Props> = ({
                             {!isShowingDemo &&
                               snapshot.role === "host" &&
                               dev.device_id !== snapshot.local_device_id && (
-                                <div style={{ display: "flex", gap: 4 }}>
+                                <div style={{ display: "flex", gap: 3 }}>
                                   <button
-                                    title="发送文件"
-                                    style={{
-                                      border: "none",
-                                      background: "rgba(255,255,255,0.1)",
-                                      color: "#f7f5f0",
-                                      borderRadius: 5,
-                                      width: 20,
-                                      height: 20,
-                                      display: "grid",
-                                      placeItems: "center",
-                                      cursor: "pointer",
+                                    className="oled-mini-btn"
+                                    title="灵敏度 / 滚轮 / 独立混音控制"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onConfigurePeer(dev.device_id);
                                     }}
+                                  >
+                                    <SlidersHorizontal size={9.5} />
+                                  </button>
+                                  <button
+                                    className="oled-mini-btn"
+                                    title="开启画中画实时监控 (PiP)"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onOpenPip(dev.device_id, dev.device_name);
+                                    }}
+                                  >
+                                    <PictureInPicture2 size={9.5} />
+                                  </button>
+                                  <button
+                                    className={`oled-mini-btn ${isSidecarTarget ? "active" : ""}`}
+                                    title={
+                                      isSidecarTarget
+                                        ? "关闭跨系统随航副屏 (Sidecar)"
+                                        : "将此设备作为跨系统随航副屏 (Sidecar)"
+                                    }
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onToggleSidecar(dev.device_id);
+                                    }}
+                                  >
+                                    <MonitorUp size={9.5} />
+                                  </button>
+                                  <button
+                                    className="oled-mini-btn"
+                                    title="发送文件"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       onSendFilesToPeer(dev.device_id);
                                     }}
                                   >
-                                    <Send size={10} />
+                                    <Send size={9.5} />
                                   </button>
                                   <button
+                                    className="oled-mini-btn danger"
                                     title="断开"
-                                    style={{
-                                      border: "none",
-                                      background: "rgba(234,76,29,0.28)",
-                                      color: "#fca5a5",
-                                      borderRadius: 5,
-                                      width: 20,
-                                      height: 20,
-                                      display: "grid",
-                                      placeItems: "center",
-                                      cursor: "pointer",
-                                    }}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       onDisconnectPeer(dev.device_id);
                                     }}
                                   >
-                                    <Unplug size={10} />
+                                    <Unplug size={9.5} />
                                   </button>
                                 </div>
                               )}
                           </div>
+
+                          {peerInfo?.audio_streaming && (
+                            <div className="display-vu-track">
+                              <div
+                                className="display-vu-fill"
+                                style={{
+                                  width: `${Math.min(100, Math.round(peerInfo.audio_level * 100))}%`,
+                                }}
+                              />
+                            </div>
+                          )}
                         </div>
                         <div className="display-foot-stem" />
                         <div className="display-foot-base" />

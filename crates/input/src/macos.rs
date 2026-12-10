@@ -1,8 +1,10 @@
 use crate::{
-    edge_entry_coords, maybe_swap_key, CapturedEvent, InputCaptureHandle, InputError,
-    InputInjector, PlatformDiagnostics,
+    edge_entry_coords, maybe_swap_key, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
+    InputInjector, ModifierState, PlatformDiagnostics,
 };
-use crosslink_protocol::{Edge, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind, ScreenInfo};
+use crosslink_protocol::{
+    Edge, HandoffKind, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind, ScreenInfo,
+};
 use libc::c_void;
 use parking_lot::Mutex;
 use std::collections::HashSet;
@@ -456,12 +458,135 @@ pub fn focus_window_under_cursor() {
     // or Finder window receives Cmd+V directly while Desktop drops copy directly to ~/Desktop.
 }
 
+pub fn get_cursor_position() -> (i32, i32) {
+    let p = MacInjector::current_cursor_pos();
+    (p.x.round() as i32, p.y.round() as i32)
+}
+
+/// Detect whether any normal layer-0 window covers the entire main display (fullscreen video/game).
+pub fn is_foreground_fullscreen() -> bool {
+    unsafe {
+        let main_rect = CGDisplayBounds(CGMainDisplayID());
+        let list = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        if list.is_null() {
+            return false;
+        }
+        let count = CFArrayGetCount(list);
+        let mut fullscreen = false;
+        for i in 0..count {
+            let dict = CFArrayGetValueAtIndex(list, i) as CFDictionaryRef;
+            if dict.is_null() {
+                continue;
+            }
+            let layer_val = CFDictionaryGetValue(dict, kCGWindowLayer);
+            if layer_val.is_null() {
+                continue;
+            }
+            let mut layer: i32 = -1;
+            if !CFNumberGetValue(
+                layer_val,
+                K_CF_NUMBER_SINT32_TYPE,
+                (&mut layer as *mut i32) as *mut c_void,
+            ) || layer != 0
+            {
+                continue;
+            }
+            let bounds_dict = CFDictionaryGetValue(dict, kCGWindowBounds) as CFDictionaryRef;
+            if bounds_dict.is_null() {
+                continue;
+            }
+            let mut rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            };
+            if CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect)
+                && rect.size.width >= main_rect.size.width - 2.0
+                && rect.size.height >= main_rect.size.height - 2.0
+                && rect.origin.x <= main_rect.origin.x + 2.0
+                && rect.origin.y <= main_rect.origin.y + 2.0
+            {
+                fullscreen = true;
+                break;
+            }
+        }
+        CFRelease(list);
+        fullscreen
+    }
+}
+
+/// Lock macOS immediately via the universal `Control + Command + Q` shortcut (fallback `pmset displaysleepnow`).
+pub fn lock_workstation() -> Result<(), InputError> {
+    const MAC_KEYCODE_Q: u16 = 12;
+    let flags = K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_COMMAND;
+    unsafe {
+        MacInjector::post_tagged_with_flags(
+            CGEventCreateKeyboardEvent(null_mut(), MAC_KEYCODE_Q, true),
+            flags,
+        );
+        MacInjector::post_tagged_with_flags(
+            CGEventCreateKeyboardEvent(null_mut(), MAC_KEYCODE_Q, false),
+            flags,
+        );
+    }
+    let _ = std::process::Command::new("pmset")
+        .arg("displaysleepnow")
+        .spawn();
+    Ok(())
+}
+
+/// Query active browser tab URL on macOS via AppleScript (Safari, Chrome, Arc, Edge, Brave).
+pub fn capture_active_browser_url() -> Option<(HandoffKind, String)> {
+    const SCRIPT: &str = r#"
+tell application "System Events"
+    set frontApp to name of first application process whose frontmost is true
+end tell
+if frontApp is "Safari" then
+    tell application "Safari" to return URL of front document
+else if frontApp is "Google Chrome" then
+    tell application "Google Chrome" to return URL of active tab of front window
+else if frontApp is "Arc" then
+    tell application "Arc" to return URL of active tab of front window
+else if frontApp is "Microsoft Edge" then
+    tell application "Microsoft Edge" to return URL of active tab of front window
+else if frontApp is "Brave Browser" then
+    tell application "Brave Browser" to return URL of active tab of front window
+end if
+return ""
+"#;
+    let out = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(SCRIPT)
+        .output()
+        .ok()?;
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Some((HandoffKind::Url, url))
+    } else {
+        None
+    }
+}
+
+pub fn open_url_in_default_browser(url: &str) -> Result<(), InputError> {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map_err(|e| InputError::InjectFailed(format!("open URL failed: {e}")))?;
+    Ok(())
+}
+
 struct MacCaptureState {
     captured: AtomicBool,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
     ctrl_down: AtomicBool,
     alt_down: AtomicBool,
+    shift_down: AtomicBool,
     connected_edges_mask: AtomicU8,
     remote_file_dragging: AtomicBool,
     last_drag_trigger_ms: AtomicU64,
@@ -593,6 +718,55 @@ unsafe extern "C" fn event_tap_callback(
                     y: loc.y.round() as i32,
                 });
             }
+            K_CG_EVENT_KEY_DOWN => {
+                let vk = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
+                let code = KeyCode::from_macos_keycode(vk);
+                let flags = CGEventGetFlags(event);
+                let ctrl = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
+                let alt = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
+                if ctrl && alt {
+                    match code {
+                        KeyCode::KeyV => {
+                            let _ = state.tx.try_send(CapturedEvent::HotkeyTriggered(
+                                GlobalHotkey::OpenClipboardVault,
+                            ));
+                            return null_mut();
+                        }
+                        KeyCode::KeyB => {
+                            let _ = state
+                                .tx
+                                .try_send(CapturedEvent::HotkeyTriggered(GlobalHotkey::HandoffBeam));
+                            return null_mut();
+                        }
+                        KeyCode::KeyF => {
+                            let _ = state.tx.try_send(CapturedEvent::HotkeyTriggered(
+                                GlobalHotkey::FindCursorSonar,
+                            ));
+                            return null_mut();
+                        }
+                        KeyCode::KeyL => {
+                            let _ = state
+                                .tx
+                                .try_send(CapturedEvent::HotkeyTriggered(GlobalHotkey::SyncLockAll));
+                            return null_mut();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            K_CG_EVENT_FLAGS_CHANGED => {
+                let flags = CGEventGetFlags(event);
+                state
+                    .ctrl_down
+                    .store((flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0, Ordering::Relaxed);
+                state.alt_down.store(
+                    (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0,
+                    Ordering::Relaxed,
+                );
+                state
+                    .shift_down
+                    .store((flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0, Ordering::Relaxed);
+            }
             _ => {}
         }
         return event;
@@ -685,16 +859,44 @@ unsafe extern "C" fn event_tap_callback(
             }
 
             if pressed
-                && code == KeyCode::Escape
                 && state.ctrl_down.load(Ordering::Relaxed)
                 && state.alt_down.load(Ordering::Relaxed)
             {
-                state.captured.store(false, Ordering::Release);
-                state.remote_file_dragging.store(false, Ordering::Release);
-                CGAssociateMouseAndMouseCursorPosition(true);
-                CGDisplayShowCursor(CGMainDisplayID());
-                let _ = state.tx.try_send(CapturedEvent::EmergencyRelease);
-                return null_mut();
+                match code {
+                    KeyCode::Escape => {
+                        state.captured.store(false, Ordering::Release);
+                        state.remote_file_dragging.store(false, Ordering::Release);
+                        CGAssociateMouseAndMouseCursorPosition(true);
+                        CGDisplayShowCursor(CGMainDisplayID());
+                        let _ = state.tx.try_send(CapturedEvent::EmergencyRelease);
+                        return null_mut();
+                    }
+                    KeyCode::KeyV => {
+                        let _ = state.tx.try_send(CapturedEvent::HotkeyTriggered(
+                            GlobalHotkey::OpenClipboardVault,
+                        ));
+                        return null_mut();
+                    }
+                    KeyCode::KeyB => {
+                        let _ = state
+                            .tx
+                            .try_send(CapturedEvent::HotkeyTriggered(GlobalHotkey::HandoffBeam));
+                        return null_mut();
+                    }
+                    KeyCode::KeyF => {
+                        let _ = state.tx.try_send(CapturedEvent::HotkeyTriggered(
+                            GlobalHotkey::FindCursorSonar,
+                        ));
+                        return null_mut();
+                    }
+                    KeyCode::KeyL => {
+                        let _ = state
+                            .tx
+                            .try_send(CapturedEvent::HotkeyTriggered(GlobalHotkey::SyncLockAll));
+                        return null_mut();
+                    }
+                    _ => {}
+                }
             }
 
             let _ = state
@@ -709,7 +911,9 @@ unsafe extern "C" fn event_tap_callback(
 
             let pressed = match code {
                 KeyCode::ShiftLeft | KeyCode::ShiftRight => {
-                    (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0
+                    let down = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
+                    state.shift_down.store(down, Ordering::Relaxed);
+                    down
                 }
                 KeyCode::ControlLeft | KeyCode::ControlRight => {
                     let down = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
@@ -801,6 +1005,14 @@ impl InputCaptureHandle for MacCaptureHandle {
             .store(active, Ordering::Release);
     }
 
+    fn active_modifiers(&self) -> ModifierState {
+        ModifierState {
+            ctrl: self.state.ctrl_down.load(Ordering::Relaxed),
+            alt: self.state.alt_down.load(Ordering::Relaxed),
+            shift: self.state.shift_down.load(Ordering::Relaxed),
+        }
+    }
+
     fn stop(&self) {
         self.state.captured.store(false, Ordering::Release);
         self.state
@@ -838,6 +1050,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         anchor_y: AtomicI32::new(500),
         ctrl_down: AtomicBool::new(false),
         alt_down: AtomicBool::new(false),
+        shift_down: AtomicBool::new(false),
         connected_edges_mask: AtomicU8::new(0),
         remote_file_dragging: AtomicBool::new(false),
         last_drag_trigger_ms: AtomicU64::new(0),

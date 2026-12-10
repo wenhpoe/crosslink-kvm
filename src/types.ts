@@ -1,5 +1,8 @@
 export type OsKind = "windows" | "macos" | "linux" | "unknown";
 export type DeviceRole = "stopped" | "host" | "client";
+export type Edge = "left" | "right" | "top" | "bottom";
+export type EdgeModifierGate = "none" | "ctrl" | "alt" | "shift";
+export type StreamQuality = "oledthumb" | "piplive" | "sidecarhd";
 
 export interface GridPos {
   x: number;
@@ -23,17 +26,42 @@ export interface ScreenInfo {
   monitors: MonitorRect[];
 }
 
+export interface PeerProfile {
+  sensitivity: number;
+  invert_scroll_y: boolean;
+  invert_scroll_x: boolean;
+  side_buttons_as_spaces: boolean;
+  audio_volume: number;
+  audio_muted: boolean;
+}
+
+export interface RememberedPeer {
+  device_id: string;
+  device_name: string;
+  os: OsKind;
+  last_ip: string;
+  mac_address: string;
+  last_seen: string;
+}
+
 export interface ConnectedPeerInfo {
   device_id: string;
   device_name: string;
   os: OsKind;
   ip: string;
   fingerprint: string;
+  mac_address: string | null;
   screen: ScreenInfo;
   grid_pos: GridPos;
   rtt_ms: number | null;
   has_bulk_channel: boolean;
   udp_fast_lane_active: boolean;
+  audio_supported: boolean;
+  audio_streaming: boolean;
+  audio_level: number;
+  virtual_display_supported: boolean;
+  screen_streaming: boolean;
+  profile: PeerProfile;
   is_focused: boolean;
 }
 
@@ -96,6 +124,20 @@ export interface ClipboardHistoryEntry {
   transfer_id: string | null;
 }
 
+export interface VaultItem {
+  id: string;
+  timestamp: string;
+  source_device: string;
+  kind: "text" | "image" | "files";
+  summary: string;
+  full_text: string | null;
+  image_thumb_url: string | null;
+  file_paths: string[];
+  size_bytes: number;
+  pinned: boolean;
+  content_hash_hex: string;
+}
+
 export interface LogEntry {
   timestamp: string;
   level: string;
@@ -110,6 +152,42 @@ export interface PlatformDiagnostics {
   warnings: string[];
 }
 
+export type OverlayEffectEvent =
+  | {
+      effect: "edge_portal";
+      edge: Edge;
+      normalized_pos: number;
+      target_name: string;
+      incoming: boolean;
+    }
+  | {
+      effect: "cursor_sonar";
+      norm_x: number;
+      norm_y: number;
+      label: string;
+    }
+  | {
+      effect: "drag_badge";
+      visible: boolean;
+      summary: string;
+      progress_pct: number;
+    }
+  | {
+      effect: "handoff_toast";
+      from_device: string;
+      kind: string;
+      preview: string;
+    };
+
+export interface ScreenFrameEvent {
+  device_id: string;
+  monitor_index: number;
+  width: number;
+  height: number;
+  quality: StreamQuality;
+  data_url: string;
+}
+
 export interface AppConfig {
   device_id: string;
   device_name: string;
@@ -120,6 +198,12 @@ export interface AppConfig {
   edge_switch_delay_ms: number;
   corner_dead_zone_px: number;
   swap_ctrl_meta_for_macos: boolean;
+  fullscreen_guard_enabled: boolean;
+  edge_barrier_threshold_px: number;
+  edge_modifier_gate: EdgeModifierGate;
+  overlay_effects_enabled: boolean;
+  audio_bridge_enabled: boolean;
+  live_oled_peek_enabled: boolean;
   clipboard_sync_text: boolean;
   clipboard_sync_image: boolean;
   clipboard_sync_files: boolean;
@@ -130,6 +214,8 @@ export interface AppConfig {
   theme: string;
   auto_check_updates: boolean;
   peer_positions: Record<string, GridPos>;
+  peer_profiles: Record<string, PeerProfile>;
+  remembered_peers: RememberedPeer[];
 }
 
 export interface EngineSnapshot {
@@ -139,19 +225,26 @@ export interface EngineSnapshot {
   local_device_name: string;
   local_os: OsKind;
   local_ip: string;
+  local_mac_address: string | null;
   local_fingerprint: string;
   local_screen: ScreenInfo;
+  local_virtual_display_supported: boolean;
   active_focus_device_id: string;
   active_focus_device_name: string;
   client_connected_host: string | null;
   client_status_message: string;
   udp_fast_lane_active: boolean;
+  audio_bridge_active: boolean;
+  audio_device_name: string | null;
+  sidecar_active_peer_id: string | null;
+  sidecar_is_virtual: boolean;
   active_file_drag: ActiveFileDragInfo | null;
   peers: ConnectedPeerInfo[];
   topology_devices: TopologyDeviceSnapshot[];
   discovered: DiscoveredPeerInfo[];
   transfers: TransferProgress[];
   clipboard_history: ClipboardHistoryEntry[];
+  vault_items: VaultItem[];
   logs: LogEntry[];
   diagnostics: PlatformDiagnostics;
   config: AppConfig;

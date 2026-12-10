@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod discovery;
 pub mod transfer;
 pub mod udp_fast;
+pub mod wol;
 
 pub use udp_fast::{UdpFastClient, UdpFastHost, UdpPeerHandle, UdpSessionKeys};
 

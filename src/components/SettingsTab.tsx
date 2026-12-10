@@ -3,12 +3,13 @@ import {
   AlertTriangle,
   ArrowDownCircle,
   CheckCircle2,
+  Keyboard,
   Moon,
   RefreshCw,
   Save,
   Sun,
 } from "lucide-react";
-import { AppConfig, EngineSnapshot } from "../types";
+import { AppConfig, EdgeModifierGate, EngineSnapshot } from "../types";
 import { AutoUpdaterState } from "../hooks/useAutoUpdater";
 import { SpotlightCard } from "./SpotlightCard";
 import { ToggleSwitch } from "./ToggleSwitch";
@@ -106,6 +107,40 @@ export const SettingsTab: React.FC<Props> = ({
                 }
               />
             </div>
+            <div className="field">
+              <label>边缘推动阻力阈值（px）</label>
+              <input
+                className="recess-input mono"
+                type="number"
+                min={0}
+                max={200}
+                value={draft.edge_barrier_threshold_px}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    edge_barrier_threshold_px: Math.max(0, Number(e.target.value) || 0),
+                  })
+                }
+              />
+            </div>
+            <div className="field">
+              <label>跨屏修饰键门控</label>
+              <select
+                className="styled-select"
+                value={draft.edge_modifier_gate}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    edge_modifier_gate: e.target.value as EdgeModifierGate,
+                  })
+                }
+              >
+                <option value="none">自由穿越（无需按键）</option>
+                <option value="ctrl">按住 Ctrl 才穿越</option>
+                <option value="alt">按住 Alt / Option 才穿越</option>
+                <option value="shift">按住 Shift 才穿越</option>
+              </select>
+            </div>
             <div className="field" style={{ gridColumn: "1 / -1" }}>
               <label>默认文件接收目录</label>
               <input
@@ -145,6 +180,34 @@ export const SettingsTab: React.FC<Props> = ({
                   setDraft(updated);
                   onSaveConfig(updated);
                 }}
+              />
+            </div>
+
+            <div className="switch-row">
+              <div>
+                <div style={{ fontWeight: 650 }}>全屏应用防误触自动锁边（游戏 / 视频）</div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                  检测到全屏独占游戏或全屏视频时，自动屏蔽边缘穿越防止误切屏
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={draft.fullscreen_guard_enabled}
+                ariaLabel="全屏应用自动防护"
+                onChange={(next) => setDraft({ ...draft, fullscreen_guard_enabled: next })}
+              />
+            </div>
+
+            <div className="switch-row">
+              <div>
+                <div style={{ fontWeight: 650 }}>跨屏光学传送门、声呐定位与悬浮进度特效</div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                  边缘穿越亮起橙绿能量光带，支持 Ctrl+Alt+F 声呐寻标与跨屏文件拖放胶囊
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={draft.overlay_effects_enabled}
+                ariaLabel="跨屏光学与声呐特效"
+                onChange={(next) => setDraft({ ...draft, overlay_effects_enabled: next })}
               />
             </div>
 
@@ -281,6 +344,20 @@ export const SettingsTab: React.FC<Props> = ({
                   {snapshot.local_fingerprint}
                 </span>
               </div>
+              <div className="tactile-row">
+                <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>本机 MAC (WoL)</span>
+                <span className="mono" style={{ fontWeight: 650 }}>
+                  {snapshot.local_mac_address || "未检测到"}
+                </span>
+              </div>
+              <div className="tactile-row">
+                <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>随航副屏引擎</span>
+                <span className="mono" style={{ fontWeight: 650 }}>
+                  {snapshot.local_virtual_display_supported
+                    ? "原生 CGVirtualDisplay"
+                    : "扩展 / 屏幕流引擎"}
+                </span>
+              </div>
             </div>
 
             {snapshot.diagnostics.warnings.length > 0 ? (
@@ -308,7 +385,40 @@ export const SettingsTab: React.FC<Props> = ({
             )}
           </SpotlightCard>
 
-          <SpotlightCard delay={0.11}>
+          <SpotlightCard delay={0.1}>
+            <div className="panel-head" style={{ marginBottom: 10 }}>
+              <div>
+                <div className="panel-eyebrow">GLOBAL HOTKEYS // ANYTIME</div>
+                <h2 className="panel-title">
+                  <Keyboard size={14.5} color="var(--signal-orange)" /> 全局热键速查
+                </h2>
+              </div>
+            </div>
+            <div className="shortcut-grid">
+              <div className="shortcut-item">
+                <span>剪贴板时光机浮窗</span>
+                <kbd>Ctrl+Alt+V</kbd>
+              </div>
+              <div className="shortcut-item">
+                <span>Handoff 瞬移网页/文本</span>
+                <kbd>Ctrl+Alt+B</kbd>
+              </div>
+              <div className="shortcut-item">
+                <span>声呐光环寻找光标</span>
+                <kbd>Ctrl+Alt+F</kbd>
+              </div>
+              <div className="shortcut-item">
+                <span>全网联动一键锁屏</span>
+                <kbd>Ctrl+Alt+L</kbd>
+              </div>
+              <div className="shortcut-item" style={{ gridColumn: "1 / -1" }}>
+                <span>紧急把鼠标键盘焦点拉回本机</span>
+                <kbd>Ctrl+Alt+Esc</kbd>
+              </div>
+            </div>
+          </SpotlightCard>
+
+          <SpotlightCard delay={0.13}>
             <div className="panel-head" style={{ marginBottom: 10 }}>
               <div>
                 <div className="panel-eyebrow">ENGINE TELEMETRY</div>

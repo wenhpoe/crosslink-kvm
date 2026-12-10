@@ -1,14 +1,20 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
+  Check,
   CheckCircle2,
+  Copy,
+  ExternalLink,
   Files,
   FileText,
   FileUp,
   FolderOpen,
   Image as ImageIcon,
+  Pin,
+  Search,
+  Trash2,
 } from "lucide-react";
 import { AppConfig, EngineSnapshot } from "../types";
 import { SpotlightCard } from "./SpotlightCard";
@@ -19,6 +25,11 @@ interface Props {
   onUpdateConfig: (cfg: AppConfig) => void;
   onPickAndSendFiles: (targetDeviceId: string | null) => void;
   onOpenReceiveDir: () => void;
+  onOpenVaultPopup: () => void;
+  onCopyVaultItem: (itemId: string) => void;
+  onToggleVaultPin: (itemId: string) => void;
+  onDeleteVaultItem: (itemId: string) => void;
+  onClearVaultUnpinned: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -33,9 +44,37 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
   onUpdateConfig,
   onPickAndSendFiles,
   onOpenReceiveDir,
+  onOpenVaultPopup,
+  onCopyVaultItem,
+  onToggleVaultPin,
+  onDeleteVaultItem,
+  onClearVaultUnpinned,
 }) => {
   const [selectedPeer, setSelectedPeer] = useState<string>("");
+  const [vaultQuery, setVaultQuery] = useState("");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const cfg = snapshot.config;
+
+  const filteredVault = useMemo(() => {
+    const q = vaultQuery.trim().toLowerCase();
+    const list = snapshot.vault_items.filter((item) => {
+      if (!q) return true;
+      return (
+        item.summary.toLowerCase().includes(q) ||
+        (item.full_text && item.full_text.toLowerCase().includes(q)) ||
+        item.source_device.toLowerCase().includes(q)
+      );
+    });
+    return list.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  }, [snapshot.vault_items, vaultQuery]);
+
+  const handleCopyItem = (id: string) => {
+    onCopyVaultItem(id);
+    setCopiedId(id);
+    window.setTimeout(() => {
+      setCopiedId((prev) => (prev === id ? null : prev));
+    }, 1500);
+  };
 
   const canSend =
     (snapshot.role === "host" && snapshot.peers.length > 0) ||
@@ -174,14 +213,21 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
         )}
       </SpotlightCard>
 
-      {/* Right: Clipboard Matrix + Live History */}
+      {/* Right: Clipboard Matrix + Unified Clipboard Vault */}
       <SpotlightCard delay={0.07}>
         <div className="panel-head">
           <div>
-            <div className="panel-eyebrow">CLIPBOARD MIRROR // LOOP-FREE</div>
-            <h2 className="panel-title">跨机剪贴板同步</h2>
-            <p className="panel-desc">自动哈希防回环，支持文字、截图与文件 Ctrl+C / Ctrl+V</p>
+            <div className="panel-eyebrow">CLIPBOARD VAULT // LOOP-FREE TIMELINE</div>
+            <h2 className="panel-title">跨机剪贴板同步与时光机</h2>
+            <p className="panel-desc">自动哈希防回环，持久化多机历史，随时按 Ctrl+Alt+V 悬浮粘贴</p>
           </div>
+          <button
+            className="key-btn key-btn-orange key-btn-sm"
+            title="呼出全局 Spotlight 剪贴板悬浮窗 (Ctrl+Alt+V)"
+            onClick={onOpenVaultPopup}
+          >
+            <ExternalLink size={12.5} /> 悬浮窗
+          </button>
         </div>
 
         <div className="switch-row">
@@ -227,45 +273,146 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
         </div>
 
         <div style={{ marginTop: 18 }}>
-          <div className="panel-eyebrow" style={{ marginBottom: 8 }}>
-            RECENT SYNC LOG
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: 9,
+              gap: 8,
+            }}
+          >
+            <div className="panel-eyebrow" style={{ margin: 0 }}>
+              UNIFIED VAULT HISTORY ({filteredVault.length}/{snapshot.vault_items.length})
+            </div>
+            {snapshot.vault_items.length > 0 && (
+              <button
+                className="key-btn key-btn-sm"
+                style={{ padding: "3px 8px", fontSize: 11 }}
+                onClick={onClearVaultUnpinned}
+              >
+                <Trash2 size={11} /> 清空未置顶
+              </button>
+            )}
           </div>
-          {snapshot.clipboard_history.length === 0 ? (
-            <div style={{ color: "var(--ink-muted)", fontSize: 12, padding: "8px 0" }}>
-              暂无剪贴板同步记录，连接设备后复制任意内容即可实时呈现。
+
+          <div style={{ position: "relative", marginBottom: 10 }}>
+            <Search
+              size={13.5}
+              style={{
+                position: "absolute",
+                left: 11,
+                top: "50%",
+                transform: "translateY(-50%)",
+                color: "var(--ink-muted)",
+                pointerEvents: "none",
+              }}
+            />
+            <input
+              className="recess-input"
+              style={{ paddingLeft: 32, paddingTop: 7, paddingBottom: 7, fontSize: 12.5 }}
+              placeholder="搜索历史文字、截图来源或设备名称..."
+              value={vaultQuery}
+              onChange={(e) => setVaultQuery(e.target.value)}
+            />
+          </div>
+
+          {filteredVault.length === 0 ? (
+            <div style={{ color: "var(--ink-muted)", fontSize: 12, padding: "10px 0" }}>
+              {snapshot.vault_items.length === 0
+                ? "暂无剪贴板时光机记录，复制任意文字、截图或文件后将自动归档于此。"
+                : "没有匹配当前关键词的剪贴板记录。"}
             </div>
           ) : (
-            <div className="list-stack">
-              {snapshot.clipboard_history.map((item, idx) => (
+            <div className="list-stack" style={{ maxHeight: 330, overflowY: "auto", paddingRight: 2 }}>
+              {filteredVault.map((item, idx) => (
                 <motion.div
                   key={item.id}
                   initial={{ opacity: 0, x: -6 }}
                   animate={{ opacity: 1, x: 0 }}
-                  transition={{ delay: idx * 0.03 }}
+                  transition={{ delay: Math.min(idx * 0.02, 0.2) }}
                   className="tactile-row"
+                  style={{
+                    cursor: "pointer",
+                    borderColor: item.pinned ? "rgba(234, 76, 29, 0.35)" : undefined,
+                  }}
+                  onClick={() => handleCopyItem(item.id)}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                    {item.kind === "text" && <FileText size={15} color="#1d64d8" />}
-                    {item.kind === "image" && <ImageIcon size={15} color="#ea4c1d" />}
-                    {item.kind === "files" && <Files size={15} color="#149954" />}
-                    <div style={{ minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
+                    {item.kind === "image" && item.image_thumb_url ? (
+                      <img
+                        src={item.image_thumb_url}
+                        alt=""
+                        className="vault-thumb-sm"
+                      />
+                    ) : (
+                      <div className="vault-icon-box">
+                        {item.kind === "text" && <FileText size={14} color="#1d64d8" />}
+                        {item.kind === "image" && <ImageIcon size={14} color="#ea4c1d" />}
+                        {item.kind === "files" && <Files size={14} color="#149954" />}
+                      </div>
+                    )}
+                    <div style={{ minWidth: 0, flex: 1 }}>
                       <div
                         style={{
                           fontWeight: 600,
+                          fontSize: 12.5,
                           whiteSpace: "nowrap",
                           overflow: "hidden",
                           textOverflow: "ellipsis",
-                          maxWidth: 280,
                         }}
+                        title={item.full_text || item.summary}
                       >
                         {item.summary}
                       </div>
                       <div style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 2 }}>
-                        {item.source_device} · {item.timestamp}
+                        {item.source_device} · {item.timestamp} · {formatBytes(item.size_bytes)}
                       </div>
                     </div>
                   </div>
-                  <span className="tag-chip">{formatBytes(item.size_bytes)}</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    <button
+                      className="key-icon-btn"
+                      style={{ width: 26, height: 26 }}
+                      title="复制到本机剪贴板"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCopyItem(item.id);
+                      }}
+                    >
+                      {copiedId === item.id ? (
+                        <Check size={12} color="#149954" />
+                      ) : (
+                        <Copy size={12} />
+                      )}
+                    </button>
+                    <button
+                      className="key-icon-btn"
+                      style={{
+                        width: 26,
+                        height: 26,
+                        color: item.pinned ? "var(--signal-orange)" : undefined,
+                      }}
+                      title={item.pinned ? "取消置顶" : "置顶保留"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleVaultPin(item.id);
+                      }}
+                    >
+                      <Pin size={12} />
+                    </button>
+                    <button
+                      className="key-icon-btn"
+                      style={{ width: 26, height: 26 }}
+                      title="删除此条记录"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteVaultItem(item.id);
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
                 </motion.div>
               ))}
             </div>

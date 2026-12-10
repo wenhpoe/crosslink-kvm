@@ -17,7 +17,7 @@ tauri-build = { version = "2", features = [] }
 crosslink-engine.workspace = true
 crosslink-protocol.workspace = true
 crosslink-net.workspace = true
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"

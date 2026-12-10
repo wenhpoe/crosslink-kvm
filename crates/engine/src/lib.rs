@@ -1,31 +1,45 @@
 pub mod config;
 pub mod state;
 pub mod topology;
+pub mod vault;
 
-use crate::config::{generate_pin, AppConfig, GridPos};
+use crate::config::{
+    generate_pin, AppConfig, EdgeModifierGate, GridPos, PeerProfile, RememberedPeer,
+};
 use crate::state::{
     ActiveFileDragInfo, ClipboardEntryKind, ClipboardHistoryEntry, ConnectedPeerInfo,
-    DiscoveredPeerInfo, EngineEvent, EngineSnapshot, LogEntry,
+    DiscoveredPeerInfo, EngineEvent, EngineSnapshot, LogEntry, OverlayEffectEvent,
+    ScreenFrameEvent, UiActionEvent,
 };
 use crate::topology::{detect_edge_hit, reentry_coords, TopologyMap, HOST_NODE_ID};
+use crate::vault::ClipboardVault;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use chrono::Local;
+use crosslink_audio::{is_audio_capture_supported, AudioBridgeMixer, AudioLoopbackCapture};
+use crosslink_capture::{
+    is_virtual_display_supported, open_sidecar_display, ScreenStreamer, VirtualDisplayHandle,
+};
 use crosslink_clipboard::{ClipboardManager, ClipboardOptions, LocalClipboardItem};
 use crosslink_input::{
-    check_platform_diagnostics, create_injector, edge_entry_coords, focus_window_under_cursor,
-    get_screen_info, is_cursor_over_desktop, start_capture, CapturedEvent, InputCaptureHandle,
-    InputInjector,
+    capture_active_browser_url, check_platform_diagnostics, create_injector, edge_entry_coords,
+    focus_window_under_cursor, get_cursor_position, get_screen_info, is_cursor_over_desktop,
+    is_foreground_fullscreen, lock_workstation, open_url_in_default_browser, start_capture,
+    CapturedEvent, GlobalHotkey, InputCaptureHandle, InputInjector,
 };
 use crosslink_net::crypto::compute_fingerprint;
 use crosslink_net::discovery::{local_lan_ipv4, DiscoveryService};
 use crosslink_net::transfer::{
     build_file_offers, collect_transfer_entries, receive_bulk_item, send_clipboard_image_bulk,
-    send_files, BulkReceivedItem, TransferDirection, TransferProgress, TransferStatus,
+    send_files, send_screen_frame_bulk, BulkReceivedItem, TransferDirection, TransferProgress,
+    TransferStatus,
 };
+use crosslink_net::wol::{local_primary_mac_address, send_wol_magic_packet};
 use crosslink_net::{accept_handshake, connect_handshake, UdpFastClient, UdpFastHost, UdpPeerHandle};
 use crosslink_protocol::{
     ChannelKind, ClipboardPayload, ControlMessage, DeviceIdentity, DeviceRole, DiscoveryBeacon,
-    Edge, FileDropBehavior, InputEvent, KeyCode, OsKind, ScreenInfo, TopologyDeviceSnapshot,
-    PROTOCOL_VERSION,
+    Edge, FileDropBehavior, HandoffKind, InputEvent, KeyCode, MouseButton, OsKind, ScreenInfo,
+    StreamQuality, TopologyDeviceSnapshot, PROTOCOL_VERSION,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -65,11 +79,24 @@ enum BulkSendJob {
         height: u32,
         png_bytes: Vec<u8>,
     },
+    ScreenFrame {
+        device_id: String,
+        monitor_index: u32,
+        width: u32,
+        height: u32,
+        quality: StreamQuality,
+        jpeg_bytes: Vec<u8>,
+    },
 }
 
 struct PeerHandle {
     identity: DeviceIdentity,
     ip: String,
+    mac_address: Option<String>,
+    audio_supported: bool,
+    audio_streaming: bool,
+    virtual_display_supported: bool,
+    screen_streaming: bool,
     screen: ScreenInfo,
     rtt_ms: Option<u64>,
     control_tx: mpsc::Sender<ControlMessage>,
@@ -103,14 +130,19 @@ struct IncomingFileDrag {
 }
 
 /// Thread-local cache inside `crosslink-host-router` so high-frequency `MouseMoveRel`
-/// events bypass `RwLock` and `ScreenInfo` clones completely.
+/// events bypass `RwLock` and `ScreenInfo` clones completely while applying per-device ergonomics.
 struct HotRemoteState {
     version: u64,
     device_id: String,
+    #[allow(dead_code)]
+    device_name: String,
     os: OsKind,
     screen: ScreenInfo,
     cursor_x: i32,
     cursor_y: i32,
+    rem_x: f32,
+    rem_y: f32,
+    profile: PeerProfile,
     control_tx: mpsc::Sender<ControlMessage>,
     udp_peer: Option<Arc<UdpPeerHandle>>,
     swap_macos: bool,
@@ -135,6 +167,7 @@ struct RuntimeInner {
     config: AppConfig,
     local_screen: ScreenInfo,
     local_fingerprint: String,
+    local_mac_address: Option<String>,
     active_target: ActiveTarget,
     client_connected_host: Option<String>,
     client_host_device_id: Option<String>,
@@ -145,6 +178,8 @@ struct RuntimeInner {
     client_control_tx: Option<mpsc::Sender<ControlMessage>>,
     client_bulk_tx: Option<mpsc::Sender<BulkSendJob>>,
     client_udp_active: bool,
+    sidecar_active_peer_id: Option<String>,
+    sidecar_is_virtual: bool,
     peers: HashMap<String, PeerHandle>,
     topology: TopologyMap,
     pending_offers: HashMap<String, Vec<(String, PathBuf, u64)>>,
@@ -152,6 +187,7 @@ struct RuntimeInner {
     incoming_file_drag: Option<IncomingFileDrag>,
     transfers: HashMap<String, TransferProgress>,
     clipboard_history: VecDeque<ClipboardHistoryEntry>,
+    vault: ClipboardVault,
     logs: VecDeque<LogEntry>,
     capture_handle: Option<Arc<Box<dyn InputCaptureHandle>>>,
     udp_host: Option<Arc<UdpFastHost>>,
@@ -163,6 +199,13 @@ pub struct KvmEngine {
     clipboard: Arc<ClipboardManager>,
     discovery: RwLock<Option<DiscoveryService>>,
     client_injector: RwLock<Option<Arc<Box<dyn InputInjector>>>>,
+    host_injector: RwLock<Option<Arc<Box<dyn InputInjector>>>>,
+    audio_mixer: Arc<RwLock<Option<Arc<AudioBridgeMixer>>>>,
+    audio_capture: RwLock<Option<AudioLoopbackCapture>>,
+    client_udp_handle: RwLock<Option<Arc<UdpFastClient>>>,
+    screen_streamer: RwLock<Option<ScreenStreamer>>,
+    sidecar_streamer: RwLock<Option<ScreenStreamer>>,
+    virtual_display: RwLock<Option<VirtualDisplayHandle>>,
     events_tx: broadcast::Sender<EngineEvent>,
     clipboard_seq: Arc<AtomicU64>,
     paused_atomic: Arc<AtomicBool>,
@@ -175,6 +218,7 @@ impl KvmEngine {
         let config = AppConfig::load_or_create();
         let local_screen = get_screen_info();
         let local_fingerprint = compute_fingerprint(&config.device_id);
+        let local_mac_address = local_primary_mac_address();
         let saved_host_pos = config
             .peer_positions
             .get(HOST_NODE_ID)
@@ -189,7 +233,7 @@ impl KvmEngine {
             ..Default::default()
         };
         let clipboard = Arc::new(ClipboardManager::new(cb_opts));
-        let (events_tx, _) = broadcast::channel(128);
+        let (events_tx, _) = broadcast::channel(256);
 
         let inner = Arc::new(RwLock::new(RuntimeInner {
             role: DeviceRole::Stopped,
@@ -197,6 +241,7 @@ impl KvmEngine {
             config,
             local_screen,
             local_fingerprint,
+            local_mac_address,
             active_target: ActiveTarget::Local,
             client_connected_host: None,
             client_host_device_id: None,
@@ -207,6 +252,8 @@ impl KvmEngine {
             client_control_tx: None,
             client_bulk_tx: None,
             client_udp_active: false,
+            sidecar_active_peer_id: None,
+            sidecar_is_virtual: false,
             peers: HashMap::new(),
             topology,
             pending_offers: HashMap::new(),
@@ -214,6 +261,7 @@ impl KvmEngine {
             incoming_file_drag: None,
             transfers: HashMap::new(),
             clipboard_history: VecDeque::with_capacity(32),
+            vault: ClipboardVault::load_or_new(),
             logs: VecDeque::with_capacity(120),
             capture_handle: None,
             udp_host: None,
@@ -225,6 +273,13 @@ impl KvmEngine {
             clipboard,
             discovery: RwLock::new(None),
             client_injector: RwLock::new(None),
+            host_injector: RwLock::new(None),
+            audio_mixer: Arc::new(RwLock::new(None)),
+            audio_capture: RwLock::new(None),
+            client_udp_handle: RwLock::new(None),
+            screen_streamer: RwLock::new(None),
+            sidecar_streamer: RwLock::new(None),
+            virtual_display: RwLock::new(None),
             events_tx,
             clipboard_seq: Arc::new(AtomicU64::new(1)),
             paused_atomic: Arc::new(AtomicBool::new(false)),
@@ -341,6 +396,17 @@ impl KvmEngine {
             DeviceRole::Stopped => (g.config.device_id.clone(), g.config.device_name.clone()),
         };
 
+        let audio_levels = self
+            .audio_mixer
+            .read()
+            .as_ref()
+            .map(|m| m.peer_levels())
+            .unwrap_or_default();
+        let (audio_bridge_active, audio_device_name) = match self.audio_mixer.read().as_ref() {
+            Some(m) => (true, Some(m.device_name().to_string())),
+            None => (false, None),
+        };
+
         let mut peers: Vec<ConnectedPeerInfo> = g
             .peers
             .values()
@@ -354,12 +420,18 @@ impl KvmEngine {
                     &g.active_target,
                     ActiveTarget::Remote { device_id, .. } if device_id == &p.identity.device_id
                 );
+                let profile = g.config.profile_for(&p.identity.device_id, p.identity.os);
+                let audio_level = audio_levels
+                    .get(&p.identity.device_id)
+                    .copied()
+                    .unwrap_or(0.0);
                 ConnectedPeerInfo {
                     device_id: p.identity.device_id.clone(),
                     device_name: p.identity.device_name.clone(),
                     os: p.identity.os,
                     ip: p.ip.clone(),
                     fingerprint: p.identity.fingerprint.clone(),
+                    mac_address: p.mac_address.clone(),
                     screen: p.screen.clone(),
                     grid_pos,
                     rtt_ms: p.rtt_ms,
@@ -369,6 +441,12 @@ impl KvmEngine {
                         .as_ref()
                         .map(|u| u.is_active())
                         .unwrap_or(false),
+                    audio_supported: p.audio_supported,
+                    audio_streaming: p.audio_streaming,
+                    audio_level,
+                    virtual_display_supported: p.virtual_display_supported,
+                    screen_streaming: p.screen_streaming,
+                    profile,
                     is_focused,
                 }
             })
@@ -441,19 +519,26 @@ impl KvmEngine {
             local_device_name: g.config.device_name.clone(),
             local_os: OsKind::current(),
             local_ip,
+            local_mac_address: g.local_mac_address.clone(),
             local_fingerprint: g.local_fingerprint.clone(),
             local_screen: g.local_screen.clone(),
+            local_virtual_display_supported: is_virtual_display_supported(),
             active_focus_device_id: active_id,
             active_focus_device_name: active_name,
             client_connected_host: g.client_connected_host.clone(),
             client_status_message: g.client_status_message.clone(),
             udp_fast_lane_active,
+            audio_bridge_active,
+            audio_device_name,
+            sidecar_active_peer_id: g.sidecar_active_peer_id.clone(),
+            sidecar_is_virtual: g.sidecar_is_virtual,
             active_file_drag,
             peers,
             topology_devices,
             discovered,
             transfers,
             clipboard_history: g.clipboard_history.iter().cloned().collect(),
+            vault_items: g.vault.list_sorted(),
             logs: g.logs.iter().cloned().collect(),
             diagnostics: check_platform_diagnostics(),
             config: g.config.clone(),
@@ -609,11 +694,39 @@ impl KvmEngine {
         }
     }
 
+    fn emit_overlay(&self, effect: OverlayEffectEvent) {
+        if self.inner.read().config.overlay_effects_enabled {
+            let _ = self.events_tx.send(EngineEvent::OverlayEffect(effect));
+        }
+    }
+
+    fn emit_ui_action(&self, action: UiActionEvent) {
+        let _ = self.events_tx.send(EngineEvent::UiAction(action));
+    }
+
     /// Stop active Host or Client session cleanly.
     pub async fn stop(self: &Arc<Self>) {
         self.paused_atomic.store(false, Ordering::Release);
         self.bump_hot_version();
         *self.client_injector.write() = None;
+        *self.host_injector.write() = None;
+        if let Some(m) = self.audio_mixer.write().take() {
+            m.stop();
+        }
+        if let Some(c) = self.audio_capture.write().take() {
+            c.stop();
+        }
+        if let Some(u) = self.client_udp_handle.write().take() {
+            u.stop();
+        }
+        if let Some(s) = self.screen_streamer.write().take() {
+            s.stop();
+        }
+        if let Some(s) = self.sidecar_streamer.write().take() {
+            s.stop();
+        }
+        *self.virtual_display.write() = None;
+        self.emit_ui_action(UiActionEvent::CloseSidecar);
         {
             let mut g = self.inner.write();
             if let Some(tx) = g.session_shutdown.take() {
@@ -639,6 +752,8 @@ impl KvmEngine {
             g.active_target = ActiveTarget::Local;
             g.outgoing_file_drag = None;
             g.incoming_file_drag = None;
+            g.sidecar_active_peer_id = None;
+            g.sidecar_is_virtual = false;
             g.client_connected_host = None;
             g.client_host_device_id = None;
             g.client_is_focused = false;
@@ -660,7 +775,10 @@ impl KvmEngine {
     pub async fn start_host(self: &Arc<Self>) -> Result<(), String> {
         self.stop().await;
 
-        let port = self.inner.read().config.port;
+        let (port, want_audio) = {
+            let g = self.inner.read();
+            (g.config.port, g.config.audio_bridge_enabled)
+        };
         let listener = TcpListener::bind(("0.0.0.0", port))
             .await
             .map_err(|e| format!("无法监听端口 {port}: {e}"))?;
@@ -669,26 +787,52 @@ impl KvmEngine {
             start_capture().map_err(|e| format!("无法启动本机输入捕获: {e}"))?;
         let capture_arc = Arc::new(capture_handle);
 
-        // Bind encrypted UDP Fast-Lane on the same port number (UDP/TCP namespaces are independent).
+        // Optional local injector on Host so Sidecar remote inputs & Vault auto-paste work seamlessly.
+        if let Ok(inj) = create_injector() {
+            *self.host_injector.write() = Some(Arc::new(inj));
+        }
+
+        // Start Host LAN Audio Bridge mixer immediately if enabled in config.
+        if want_audio {
+            match AudioBridgeMixer::start() {
+                Ok(mixer) => {
+                    *self.audio_mixer.write() = Some(Arc::new(mixer));
+                }
+                Err(err) => {
+                    self.push_log("warn", format!("启动音频桥接混音器失败: {err}"));
+                }
+            }
+        }
+
+        // Bind encrypted UDP Fast-Lane (mouse + lossless 48kHz stereo audio bridge receiver).
         let rt_for_udp = tokio::runtime::Handle::current();
         let eng_for_udp = self.clone();
-        let udp_host = match UdpFastHost::bind(port, move |peer_id| {
-            let eng = eng_for_udp.clone();
-            rt_for_udp.spawn(async move {
-                let peer_name = eng
-                    .inner
-                    .read()
-                    .peers
-                    .get(&peer_id)
-                    .map(|p| p.identity.device_name.clone())
-                    .unwrap_or(peer_id);
-                eng.push_log(
-                    "info",
-                    format!("已激活与 {peer_name} 的加密 UDP 超低延迟鼠标快车道"),
-                );
-                eng.emit_snapshot().await;
-            });
-        }) {
+        let mixer_for_udp = self.audio_mixer.clone();
+        let udp_host = match UdpFastHost::bind_with_audio(
+            port,
+            move |peer_id| {
+                let eng = eng_for_udp.clone();
+                rt_for_udp.spawn(async move {
+                    let peer_name = eng
+                        .inner
+                        .read()
+                        .peers
+                        .get(&peer_id)
+                        .map(|p| p.identity.device_name.clone())
+                        .unwrap_or(peer_id);
+                    eng.push_log(
+                        "info",
+                        format!("已激活与 {peer_name} 的加密 UDP 超低延迟快车道"),
+                    );
+                    eng.emit_snapshot().await;
+                });
+            },
+            move |peer_id, sr, ch, samples| {
+                if let Some(mixer) = mixer_for_udp.read().as_ref() {
+                    mixer.push_remote_pcm(peer_id, sr, ch, samples);
+                }
+            },
+        ) {
             Ok(h) => Some(Arc::new(h)),
             Err(err) => {
                 self.push_log(
@@ -768,6 +912,9 @@ impl KvmEngine {
             .name("crosslink-host-router".to_string())
             .spawn(move || {
                 let mut edge_dwell: Option<(Edge, Instant)> = None;
+                let mut edge_push_px: i32 = 0;
+                let mut last_local_pos: (i32, i32) = (0, 0);
+                let mut last_fs_check: (Instant, bool) = (Instant::now() - Duration::from_secs(10), false);
                 let mut last_switch_time = Instant::now() - Duration::from_secs(5);
                 let mut hot_remote: Option<HotRemoteState> = None;
                 let mut pending_evt: Option<CapturedEvent> = None;
@@ -813,6 +960,9 @@ impl KvmEngine {
                         evt,
                         &capture_arc,
                         &mut edge_dwell,
+                        &mut edge_push_px,
+                        &mut last_local_pos,
+                        &mut last_fs_check,
                         &mut last_switch_time,
                         &mut hot_remote,
                         &rt_handle,
@@ -847,7 +997,7 @@ impl KvmEngine {
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(1024);
                 let (peer_shutdown_tx, mut peer_shutdown_rx) = watch::channel(false);
 
-                {
+                let (want_audio, want_peek, local_mac, peer_profile) = {
                     let mut g = self.inner.write();
                     if g.role != DeviceRole::Host {
                         return;
@@ -870,11 +1020,20 @@ impl KvmEngine {
                         }
                         let _ = old.shutdown_tx.send(true);
                     }
+                    let want_audio = g.config.audio_bridge_enabled;
+                    let want_peek = g.config.live_oled_peek_enabled;
+                    let prof = g.config.profile_for(&peer_id, conn.peer_identity.os);
+                    let local_mac = g.local_mac_address.clone();
                     g.peers.insert(
                         peer_id.clone(),
                         PeerHandle {
                             identity: conn.peer_identity.clone(),
                             ip: peer_addr.ip().to_string(),
+                            mac_address: None,
+                            audio_supported: false,
+                            audio_streaming: want_audio,
+                            virtual_display_supported: false,
+                            screen_streaming: want_peek,
                             screen: conn.peer_screen.clone(),
                             rtt_ms: None,
                             control_tx: ctrl_tx.clone(),
@@ -883,6 +1042,25 @@ impl KvmEngine {
                             shutdown_tx: peer_shutdown_tx,
                         },
                     );
+                    (want_audio, want_peek, local_mac, prof)
+                };
+                if let Some(mixer) = self.audio_mixer.read().as_ref() {
+                    mixer.set_peer_gain(&peer_id, peer_profile.audio_volume, peer_profile.audio_muted);
+                }
+                let _ = ctrl_tx.try_send(ControlMessage::PeerInfo {
+                    mac_address: local_mac,
+                    audio_supported: is_audio_capture_supported(),
+                    virtual_display_supported: is_virtual_display_supported(),
+                });
+                if want_audio {
+                    let _ = ctrl_tx.try_send(ControlMessage::AudioControl { enabled: true });
+                }
+                if want_peek {
+                    let _ = ctrl_tx.try_send(ControlMessage::ScreenStreamControl {
+                        enabled: true,
+                        quality: StreamQuality::OledThumb,
+                        monitor_index: Some(0),
+                    });
                 }
                 self.bump_hot_version();
                 self.sync_connected_edges();
@@ -1045,6 +1223,25 @@ impl KvmEngine {
                                 )
                                 .await
                             }
+                            BulkSendJob::ScreenFrame {
+                                device_id,
+                                monitor_index,
+                                width,
+                                height,
+                                quality,
+                                jpeg_bytes,
+                            } => {
+                                send_screen_frame_bulk(
+                                    &mut bulk_writer,
+                                    device_id,
+                                    monitor_index,
+                                    width,
+                                    height,
+                                    quality,
+                                    jpeg_bytes,
+                                )
+                                .await
+                            }
                         };
                         if let Err(err) = res {
                             eng_send.push_log("error", format!("向 {peer_name_send} 传输 Bulk 数据失败: {err}"));
@@ -1145,6 +1342,25 @@ impl KvmEngine {
                                 }
                             }
                         }
+                        Ok(BulkReceivedItem::ScreenFrame {
+                            device_id,
+                            monitor_index,
+                            width,
+                            height,
+                            quality,
+                            jpeg_bytes,
+                        }) => {
+                            let data_url =
+                                format!("data:image/jpeg;base64,{}", BASE64.encode(&jpeg_bytes));
+                            let _ = self.events_tx.send(EngineEvent::ScreenFrame(ScreenFrameEvent {
+                                device_id,
+                                monitor_index,
+                                width,
+                                height,
+                                quality,
+                                data_url,
+                            }));
+                        }
                         Err(_) => break,
                     }
                 }
@@ -1243,6 +1459,64 @@ impl KvmEngine {
                     .set_peer_position(device_id, GridPos { x: grid_x, y: grid_y })
                     .await;
             }
+            ControlMessage::PeerInfo {
+                mac_address,
+                audio_supported,
+                virtual_display_supported,
+            } => {
+                {
+                    let mut g = self.inner.write();
+                    let mut remembered = None;
+                    if let Some(p) = g.peers.get_mut(peer_id) {
+                        p.mac_address = mac_address.clone();
+                        p.audio_supported = audio_supported;
+                        p.virtual_display_supported = virtual_display_supported;
+                        if let Some(mac) = mac_address {
+                            remembered = Some(RememberedPeer {
+                                device_id: p.identity.device_id.clone(),
+                                device_name: p.identity.device_name.clone(),
+                                os: p.identity.os,
+                                last_ip: p.ip.clone(),
+                                mac_address: mac,
+                                last_seen: now_hms(),
+                            });
+                        }
+                    }
+                    if let Some(rem) = remembered {
+                        g.config.upsert_remembered_peer(rem);
+                        let _ = g.config.save();
+                    }
+                }
+                self.emit_snapshot().await;
+            }
+            ControlMessage::LockScreen => {
+                self.push_log("warn", format!("收到来自 {peer_name} 的联动锁屏指令，立即锁定本机"));
+                let _ = lock_workstation();
+            }
+            ControlMessage::HandoffOpen {
+                kind,
+                content,
+                from_device,
+            } => {
+                self.handle_incoming_handoff(kind, content, from_device).await;
+            }
+            ControlMessage::SonarPing { norm_x, norm_y } => {
+                let label = self.inner.read().config.device_name.clone();
+                self.emit_overlay(OverlayEffectEvent::CursorSonar {
+                    norm_x,
+                    norm_y,
+                    label,
+                });
+            }
+            ControlMessage::SidecarInput {
+                monitor_index,
+                event,
+            } => {
+                if let Some(inj) = self.host_injector.read().clone() {
+                    let mapped = self.map_sidecar_input_to_monitor(monitor_index, event);
+                    let _ = inj.inject(mapped, false);
+                }
+            }
             ControlMessage::Disconnect { reason } => {
                 self.push_log("info", format!("{peer_name} 主动断开: {reason}"));
             }
@@ -1275,6 +1549,18 @@ impl KvmEngine {
             }
             (g.capture_handle.clone(), g.local_screen.clone())
         };
+        if let Some(mixer) = self.audio_mixer.read().as_ref() {
+            mixer.remove_peer(peer_id);
+        }
+        let was_sidecar = self
+            .inner
+            .read()
+            .sidecar_active_peer_id
+            .as_deref()
+            == Some(peer_id);
+        if was_sidecar {
+            self.stop_sidecar().await;
+        }
         self.bump_hot_version();
         self.sync_connected_edges();
 
@@ -1297,14 +1583,45 @@ impl KvmEngine {
         evt: CapturedEvent,
         capture: &Arc<Box<dyn InputCaptureHandle>>,
         edge_dwell: &mut Option<(Edge, Instant)>,
+        edge_push_px: &mut i32,
+        last_local_pos: &mut (i32, i32),
+        last_fs_check: &mut (Instant, bool),
         last_switch_time: &mut Instant,
         hot_remote: &mut Option<HotRemoteState>,
         rt: &tokio::runtime::Handle,
     ) {
         match evt {
+            CapturedEvent::HotkeyTriggered(hk) => {
+                let eng = self.clone();
+                match hk {
+                    GlobalHotkey::OpenClipboardVault => {
+                        eng.emit_ui_action(UiActionEvent::ToggleClipboardVault);
+                    }
+                    GlobalHotkey::HandoffBeam => {
+                        rt.spawn(async move {
+                            let _ = eng.trigger_handoff(None).await;
+                        });
+                    }
+                    GlobalHotkey::FindCursorSonar => {
+                        rt.spawn(async move {
+                            eng.trigger_cursor_sonar().await;
+                        });
+                    }
+                    GlobalHotkey::SyncLockAll => {
+                        rt.spawn(async move {
+                            let _ = eng.sync_lock_all().await;
+                        });
+                    }
+                }
+            }
             CapturedEvent::EmergencyRelease => {
                 *hot_remote = None;
                 self.bump_hot_version();
+                self.emit_overlay(OverlayEffectEvent::DragBadge {
+                    visible: false,
+                    summary: String::new(),
+                    progress_pct: 0,
+                });
                 let (prev_tx, cancelled_drag_id) = {
                     let mut g = self.inner.write();
                     let tx = match &g.active_target {
@@ -1385,8 +1702,8 @@ impl KvmEngine {
                             let udp_peer = peer.udp_peer.clone();
                             let (cx, cy) =
                                 edge_entry_coords(&peer_screen, edge.opposite(), normalized_pos);
-                            let dead_zone = g.config.corner_dead_zone_px;
                             let swap_macos = g.config.swap_ctrl_meta_for_macos;
+                            let profile = g.config.profile_for(&target_id, peer_os);
 
                             g.active_target = ActiveTarget::Remote {
                                 device_id: target_id.clone(),
@@ -1416,8 +1733,8 @@ impl KvmEngine {
                                 bulk_tx,
                                 udp_peer,
                                 host_screen,
-                                dead_zone,
                                 swap_macos,
+                                profile,
                             ))
                         } else {
                             None
@@ -1438,8 +1755,8 @@ impl KvmEngine {
                     bulk_tx,
                     udp_peer,
                     host_screen,
-                    _dead_zone,
                     swap_macos,
+                    profile,
                 )) = setup
                 else {
                     capture.set_remote_file_dragging(false);
@@ -1461,21 +1778,36 @@ impl KvmEngine {
                 *hot_remote = Some(HotRemoteState {
                     version: ver,
                     device_id: target_id,
+                    device_name: peer_name.clone(),
                     os: peer_os,
                     screen: peer_screen,
                     cursor_x: cx,
                     cursor_y: cy,
+                    rem_x: 0.0,
+                    rem_y: 0.0,
+                    profile,
                     control_tx: ctrl_tx.clone(),
                     udp_peer,
                     swap_macos,
                 });
                 *edge_dwell = None;
+                *edge_push_px = 0;
                 *last_switch_time = Instant::now();
 
-                // Enter remote mode so the user smoothly glides across the remote screen while holding LButton.
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
                 let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
                 capture.enter_remote_mode(anchor_x, anchor_y);
+                self.emit_overlay(OverlayEffectEvent::EdgePortal {
+                    edge,
+                    normalized_pos,
+                    target_name: peer_name.clone(),
+                    incoming: false,
+                });
+                self.emit_overlay(OverlayEffectEvent::DragBadge {
+                    visible: true,
+                    summary: format!("向 {peer_name} 拖入 {file_count} 个文件 · {summary}"),
+                    progress_pct: 5,
+                });
 
                 let _ = ctrl_tx.try_send(ControlMessage::FileDragStart {
                     transfer_id: transfer_id.clone(),
@@ -1499,7 +1831,6 @@ impl KvmEngine {
                     error: None,
                 });
 
-                // Immediately pre-stream files over BulkTransfer while the user moves to their drop target!
                 let tid_send = transfer_id.clone();
                 rt.spawn(async move {
                     let _ = bulk_tx
@@ -1524,6 +1855,11 @@ impl KvmEngine {
                 });
             }
             CapturedEvent::EdgeFileDragDrop => {
+                self.emit_overlay(OverlayEffectEvent::DragBadge {
+                    visible: false,
+                    summary: String::new(),
+                    progress_pct: 100,
+                });
                 let drop_info = {
                     let mut g = self.inner.write();
                     g.outgoing_file_drag.take().map(|d| {
@@ -1549,30 +1885,75 @@ impl KvmEngine {
                 }
             }
             CapturedEvent::LocalMouseMove { x, y } => {
+                let prev_pos = *last_local_pos;
+                *last_local_pos = (x, y);
                 if self.paused_atomic.load(Ordering::Relaxed)
                     || last_switch_time.elapsed() < Duration::from_millis(120)
                 {
                     return;
                 }
-                let (host_screen, delay_ms, dead_zone) = {
+                let (host_screen, delay_ms, dead_zone, fs_guard, barrier_px, mod_gate) = {
                     let g = self.inner.read();
                     if g.paused || !matches!(g.active_target, ActiveTarget::Local) {
                         *edge_dwell = None;
+                        *edge_push_px = 0;
                         return;
                     }
                     (
                         g.local_screen.clone(),
                         g.config.edge_switch_delay_ms,
                         g.config.corner_dead_zone_px,
+                        g.config.fullscreen_guard_enabled,
+                        g.config.edge_barrier_threshold_px,
+                        g.config.edge_modifier_gate,
                     )
                 };
 
                 let Some((edge, norm_pos)) = detect_edge_hit(&host_screen, x, y, dead_zone) else {
                     *edge_dwell = None;
+                    *edge_push_px = 0;
                     return;
                 };
 
-                // Check dwell timer
+                // 1. Modifier Gate (e.g., require holding Ctrl / Alt / Shift to cross screen edges)
+                if mod_gate != EdgeModifierGate::None {
+                    let mods = capture.active_modifiers();
+                    let passed = match mod_gate {
+                        EdgeModifierGate::None => true,
+                        EdgeModifierGate::Ctrl => mods.ctrl,
+                        EdgeModifierGate::Alt => mods.alt,
+                        EdgeModifierGate::Shift => mods.shift,
+                    };
+                    if !passed {
+                        *edge_dwell = None;
+                        *edge_push_px = 0;
+                        return;
+                    }
+                }
+
+                // 2. Fullscreen Game / Video Auto-Guard (cached 250ms to stay zero-overhead)
+                if fs_guard {
+                    if last_fs_check.0.elapsed() >= Duration::from_millis(250) {
+                        last_fs_check.1 = is_foreground_fullscreen();
+                        last_fs_check.0 = Instant::now();
+                    }
+                    if last_fs_check.1 {
+                        *edge_dwell = None;
+                        *edge_push_px = 0;
+                        return;
+                    }
+                }
+
+                // 3. Edge Barrier Resistance (require firm push distance against the border)
+                if barrier_px > 0 {
+                    let step = (x - prev_pos.0).abs().max((y - prev_pos.1).abs()).max(1);
+                    *edge_push_px = edge_push_px.saturating_add(step);
+                    if *edge_push_px < barrier_px {
+                        return;
+                    }
+                }
+
+                // 4. Dwell timer
                 match *edge_dwell {
                     Some((e, since)) if e == edge => {
                         if since.elapsed() < Duration::from_millis(delay_ms) {
@@ -1603,6 +1984,7 @@ impl KvmEngine {
                     let tx = peer.control_tx.clone();
                     let udp_peer = peer.udp_peer.clone();
                     let swap_macos = g.config.swap_ctrl_meta_for_macos;
+                    let profile = g.config.profile_for(&target_id, peer_os);
                     let (cx, cy) = edge_entry_coords(&peer_screen, edge.opposite(), norm_pos);
 
                     g.active_target = ActiveTarget::Remote {
@@ -1623,6 +2005,7 @@ impl KvmEngine {
                         tx,
                         udp_peer,
                         swap_macos,
+                        profile,
                     )
                 };
 
@@ -1630,16 +2013,21 @@ impl KvmEngine {
                 *hot_remote = Some(HotRemoteState {
                     version: ver,
                     device_id: target.0,
+                    device_name: target.1.clone(),
                     os: target.2,
                     screen: target.3,
                     cursor_x: target.4,
                     cursor_y: target.5,
+                    rem_x: 0.0,
+                    rem_y: 0.0,
+                    profile: target.9,
                     control_tx: target.6.clone(),
                     udp_peer: target.7,
                     swap_macos: target.8,
                 });
 
                 *edge_dwell = None;
+                *edge_push_px = 0;
                 *last_switch_time = Instant::now();
 
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
@@ -1649,6 +2037,12 @@ impl KvmEngine {
                     normalized_pos: norm_pos,
                 });
                 capture.enter_remote_mode(anchor_x, anchor_y);
+                self.emit_overlay(OverlayEffectEvent::EdgePortal {
+                    edge,
+                    normalized_pos: norm_pos,
+                    target_name: target.1.clone(),
+                    incoming: false,
+                });
                 debug!("Switched cursor focus to remote peer {}", target.1);
                 self.broadcast_topology_sync();
 
@@ -1664,14 +2058,25 @@ impl KvmEngine {
                     return;
                 }
 
-                // === ULTRA-LOW-LATENCY LOCK-FREE HOT PATH ===
+                // === ULTRA-LOW-LATENCY LOCK-FREE HOT PATH WITH PER-DEVICE ERGONOMICS ===
                 let cur_ver = self.hot_state_version.load(Ordering::Acquire);
                 if let Some(hr) = hot_remote.as_mut() {
                     if hr.version == cur_ver {
                         match input_ev {
                             InputEvent::MouseMoveRel { dx, dy } => {
-                                let nx = hr.cursor_x + dx;
-                                let ny = hr.cursor_y + dy;
+                                let sens = hr.profile.sensitivity.clamp(0.25, 3.5);
+                                let fx = dx as f32 * sens + hr.rem_x;
+                                let fy = dy as f32 * sens + hr.rem_y;
+                                let sdx = fx.trunc() as i32;
+                                let sdy = fy.trunc() as i32;
+                                hr.rem_x = fx - sdx as f32;
+                                hr.rem_y = fy - sdy as f32;
+                                if sdx == 0 && sdy == 0 {
+                                    return;
+                                }
+
+                                let nx = hr.cursor_x + sdx;
+                                let ny = hr.cursor_y + sdy;
                                 let min_x = hr.screen.virtual_x;
                                 let min_y = hr.screen.virtual_y;
                                 let max_x =
@@ -1683,20 +2088,67 @@ impl KvmEngine {
                                 if inside {
                                     hr.cursor_x = nx;
                                     hr.cursor_y = ny;
-                                    // Prefer encrypted 41-byte UDP Fast-Lane (zero locks, zero allocs, zero Tokio hop)!
                                     let sent_udp = hr
                                         .udp_peer
                                         .as_ref()
-                                        .map(|u| u.send_mouse_rel(dx, dy))
+                                        .map(|u| u.send_mouse_rel(sdx, sdy))
                                         .unwrap_or(false);
                                     if !sent_udp {
                                         let _ = hr.control_tx.try_send(ControlMessage::Input(
-                                            InputEvent::MouseMoveRel { dx, dy },
+                                            InputEvent::MouseMoveRel { dx: sdx, dy: sdy },
                                         ));
                                     }
                                     return;
                                 }
-                                // Otherwise cursor hit/crossed an edge -> fall through to edge-switch slow path!
+                            }
+                            InputEvent::MouseWheel { dx, dy } => {
+                                let out_dx = if hr.profile.invert_scroll_x { -dx } else { dx };
+                                let out_dy = if hr.profile.invert_scroll_y { -dy } else { dy };
+                                let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                    InputEvent::MouseWheel {
+                                        dx: out_dx,
+                                        dy: out_dy,
+                                    },
+                                ));
+                                return;
+                            }
+                            InputEvent::MouseButton {
+                                button: btn @ (MouseButton::Back | MouseButton::Forward),
+                                pressed,
+                            } if hr.os == OsKind::MacOS && hr.profile.side_buttons_as_spaces => {
+                                // Map Mouse Back/Forward side buttons to macOS Desktop Space switching!
+                                if pressed {
+                                    let arrow = if btn == MouseButton::Back {
+                                        KeyCode::ArrowLeft
+                                    } else {
+                                        KeyCode::ArrowRight
+                                    };
+                                    let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                        InputEvent::Key {
+                                            code: KeyCode::ControlLeft,
+                                            pressed: true,
+                                        },
+                                    ));
+                                    let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                        InputEvent::Key {
+                                            code: arrow,
+                                            pressed: true,
+                                        },
+                                    ));
+                                    let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                        InputEvent::Key {
+                                            code: arrow,
+                                            pressed: false,
+                                        },
+                                    ));
+                                    let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                        InputEvent::Key {
+                                            code: KeyCode::ControlLeft,
+                                            pressed: false,
+                                        },
+                                    ));
+                                }
+                                return;
                             }
                             InputEvent::Key { code, pressed } => {
                                 let should_swap = hr.swap_macos
@@ -1730,7 +2182,7 @@ impl KvmEngine {
                     Option<mpsc::Sender<ControlMessage>>,
                     Option<String>,
                     Option<(mpsc::Sender<ControlMessage>, Edge, f32)>,
-                    Option<(i32, i32)>,
+                    Option<(i32, i32, Edge, f32, String)>,
                 )> = None;
                 let mut forward_packet: Option<(
                     mpsc::Sender<ControlMessage>,
@@ -1746,10 +2198,8 @@ impl KvmEngine {
                     }
                     let dead_zone = g.config.corner_dead_zone_px;
                     let swap_macos = g.config.swap_ctrl_meta_for_macos;
-                    let _ = dead_zone;
                     let host_screen = g.local_screen.clone();
 
-                    // Sync hot_remote cursor coords back into g.active_target before edge checks.
                     if let (
                         Some(hr),
                         ActiveTarget::Remote {
@@ -1768,16 +2218,18 @@ impl KvmEngine {
 
                     let ActiveTarget::Remote {
                         device_id,
+                        device_name,
                         os,
                         screen,
                         cursor_x,
                         cursor_y,
-                        ..
                     } = g.active_target.clone()
                     else {
                         *hot_remote = None;
                         return;
                     };
+
+                    let profile = g.config.profile_for(&device_id, os);
 
                     let Some((cur_tx, cur_udp)) = g
                         .peers
@@ -1790,8 +2242,11 @@ impl KvmEngine {
 
                     match input_ev {
                         InputEvent::MouseMoveRel { dx, dy } => {
-                            let nx = cursor_x + dx;
-                            let ny = cursor_y + dy;
+                            let sens = profile.sensitivity.clamp(0.25, 3.5);
+                            let sdx = (dx as f32 * sens).round() as i32;
+                            let sdy = (dy as f32 * sens).round() as i32;
+                            let nx = cursor_x + sdx;
+                            let ny = cursor_y + sdy;
                             let min_x = screen.virtual_x;
                             let min_y = screen.virtual_y;
                             let max_x = screen.virtual_x + (screen.virtual_width - 1).max(1);
@@ -1836,17 +2291,18 @@ impl KvmEngine {
                                     let cancelled_drag =
                                         g.outgoing_file_drag.take().map(|d| d.transfer_id);
                                     if next_id == HOST_NODE_ID {
-                                        let ret = reentry_coords(
+                                        let (rx, ry) = reentry_coords(
                                             &host_screen,
                                             out_edge.opposite(),
                                             norm_pos,
                                         );
+                                        let local_name = g.config.device_name.clone();
                                         g.active_target = ActiveTarget::Local;
                                         switch_action = Some((
                                             Some(cur_tx.clone()),
                                             cancelled_drag,
                                             None,
-                                            Some(ret),
+                                            Some((rx, ry, out_edge.opposite(), norm_pos, local_name)),
                                         ));
                                     } else if let Some(next_peer) = g.peers.get(&next_id) {
                                         let next_screen = next_peer.screen.clone();
@@ -1854,6 +2310,7 @@ impl KvmEngine {
                                         let next_os = next_peer.identity.os;
                                         let next_tx = next_peer.control_tx.clone();
                                         let next_udp = next_peer.udp_peer.clone();
+                                        let next_profile = g.config.profile_for(&next_id, next_os);
                                         let (ecx, ecy) = edge_entry_coords(
                                             &next_screen,
                                             out_edge.opposite(),
@@ -1861,19 +2318,23 @@ impl KvmEngine {
                                         );
                                         g.active_target = ActiveTarget::Remote {
                                             device_id: next_id.clone(),
-                                            device_name: next_name,
+                                            device_name: next_name.clone(),
                                             os: next_os,
                                             screen: next_screen.clone(),
                                             cursor_x: ecx,
                                             cursor_y: ecy,
                                         };
                                         refreshed_hot = Some(HotRemoteState {
-                                            version: 0, // populated below
+                                            version: 0,
                                             device_id: next_id,
+                                            device_name: next_name,
                                             os: next_os,
                                             screen: next_screen,
                                             cursor_x: ecx,
                                             cursor_y: ecy,
+                                            rem_x: 0.0,
+                                            rem_y: 0.0,
+                                            profile: next_profile,
                                             control_tx: next_tx.clone(),
                                             udp_peer: next_udp,
                                             swap_macos,
@@ -1903,10 +2364,14 @@ impl KvmEngine {
                                 refreshed_hot = Some(HotRemoteState {
                                     version: self.hot_state_version.load(Ordering::Acquire),
                                     device_id,
+                                    device_name,
                                     os,
                                     screen,
                                     cursor_x: clamped_x,
                                     cursor_y: clamped_y,
+                                    rem_x: 0.0,
+                                    rem_y: 0.0,
+                                    profile,
                                     control_tx: cur_tx.clone(),
                                     udp_peer: cur_udp.clone(),
                                     swap_macos,
@@ -1914,9 +2379,36 @@ impl KvmEngine {
                                 forward_packet = Some((
                                     cur_tx,
                                     cur_udp,
-                                    InputEvent::MouseMoveRel { dx, dy },
+                                    InputEvent::MouseMoveRel { dx: sdx, dy: sdy },
                                 ));
                             }
+                        }
+                        InputEvent::MouseWheel { dx, dy } => {
+                            let out_dx = if profile.invert_scroll_x { -dx } else { dx };
+                            let out_dy = if profile.invert_scroll_y { -dy } else { dy };
+                            refreshed_hot = Some(HotRemoteState {
+                                version: self.hot_state_version.load(Ordering::Acquire),
+                                device_id,
+                                device_name,
+                                os,
+                                screen,
+                                cursor_x,
+                                cursor_y,
+                                rem_x: 0.0,
+                                rem_y: 0.0,
+                                profile,
+                                control_tx: cur_tx.clone(),
+                                udp_peer: cur_udp,
+                                swap_macos,
+                            });
+                            forward_packet = Some((
+                                cur_tx,
+                                None,
+                                InputEvent::MouseWheel {
+                                    dx: out_dx,
+                                    dy: out_dy,
+                                },
+                            ));
                         }
                         InputEvent::Key { code, pressed } => {
                             let should_swap = swap_macos
@@ -1929,10 +2421,14 @@ impl KvmEngine {
                             refreshed_hot = Some(HotRemoteState {
                                 version: self.hot_state_version.load(Ordering::Acquire),
                                 device_id,
+                                device_name,
                                 os,
                                 screen,
                                 cursor_x,
                                 cursor_y,
+                                rem_x: 0.0,
+                                rem_y: 0.0,
+                                profile,
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
                                 swap_macos,
@@ -1950,10 +2446,14 @@ impl KvmEngine {
                             refreshed_hot = Some(HotRemoteState {
                                 version: self.hot_state_version.load(Ordering::Acquire),
                                 device_id,
+                                device_name,
                                 os,
                                 screen,
                                 cursor_x,
                                 cursor_y,
+                                rem_x: 0.0,
+                                rem_y: 0.0,
+                                profile,
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
                                 swap_macos,
@@ -1975,12 +2475,23 @@ impl KvmEngine {
                     if let Some(tx) = leave_tx {
                         if let Some(transfer_id) = cancelled_drag {
                             capture.set_remote_file_dragging(false);
+                            self.emit_overlay(OverlayEffectEvent::DragBadge {
+                                visible: false,
+                                summary: String::new(),
+                                progress_pct: 0,
+                            });
                             let _ = tx.try_send(ControlMessage::FileDragCancel { transfer_id });
                         }
                         let _ = tx.try_send(ControlMessage::Leave);
                     }
-                    if let Some((rx, ry)) = return_local {
+                    if let Some((rx, ry, edge, norm_pos, local_name)) = return_local {
                         capture.exit_remote_mode(rx, ry);
+                        self.emit_overlay(OverlayEffectEvent::EdgePortal {
+                            edge,
+                            normalized_pos: norm_pos,
+                            target_name: local_name,
+                            incoming: true,
+                        });
                     }
                     if let Some((next_tx, edge, norm_pos)) = enter_next {
                         let _ = next_tx.try_send(ControlMessage::Enter {
@@ -2103,14 +2614,16 @@ impl KvmEngine {
                                 let e = udp_eng_ready.clone();
                                 udp_rt.spawn(async move {
                                     e.inner.write().client_udp_active = true;
-                                    e.push_log("info", "已激活加密 UDP 超低延迟鼠标快车道");
+                                    e.push_log("info", "已激活加密 UDP 超低延迟鼠标与音频快车道");
                                     e.emit_snapshot().await;
                                 });
                             },
                         )
-                        .ok();
+                        .ok()
+                        .map(Arc::new);
+                        *eng.client_udp_handle.write() = udp_client.clone();
 
-                        {
+                        let local_mac = {
                             let mut g = eng.inner.write();
                             g.client_connected_host = Some(host_name.clone());
                             g.client_host_device_id = Some(host_id.clone());
@@ -2121,7 +2634,13 @@ impl KvmEngine {
                                 .as_ref()
                                 .map(|u| u.is_active())
                                 .unwrap_or(false);
-                        }
+                            g.local_mac_address.clone()
+                        };
+                        let _ = ctrl_tx.try_send(ControlMessage::PeerInfo {
+                            mac_address: local_mac,
+                            audio_supported: is_audio_capture_supported(),
+                            virtual_display_supported: is_virtual_display_supported(),
+                        });
                         eng.push_log("info", format!("已加密连接主控端: {host_name} ({host_addr})"));
                         eng.emit_snapshot().await;
 
@@ -2187,6 +2706,24 @@ impl KvmEngine {
                                                                 width,
                                                                 height,
                                                                 png_bytes,
+                                                            ).await
+                                                        }
+                                                        BulkSendJob::ScreenFrame {
+                                                            device_id,
+                                                            monitor_index,
+                                                            width,
+                                                            height,
+                                                            quality,
+                                                            jpeg_bytes,
+                                                        } => {
+                                                            send_screen_frame_bulk(
+                                                                &mut b_writer,
+                                                                device_id,
+                                                                monitor_index,
+                                                                width,
+                                                                height,
+                                                                quality,
+                                                                jpeg_bytes,
                                                             ).await
                                                         }
                                                     };
@@ -2270,6 +2807,29 @@ impl KvmEngine {
                                                             )
                                                             .await;
                                                     }
+                                                    Ok(BulkReceivedItem::ScreenFrame {
+                                                        device_id,
+                                                        monitor_index,
+                                                        width,
+                                                        height,
+                                                        quality,
+                                                        jpeg_bytes,
+                                                    }) => {
+                                                        let data_url = format!(
+                                                            "data:image/jpeg;base64,{}",
+                                                            BASE64.encode(&jpeg_bytes)
+                                                        );
+                                                        let _ = eng_bulk.events_tx.send(
+                                                            EngineEvent::ScreenFrame(ScreenFrameEvent {
+                                                                device_id,
+                                                                monitor_index,
+                                                                width,
+                                                                height,
+                                                                quality,
+                                                                data_url,
+                                                            }),
+                                                        );
+                                                    }
                                                     Err(_) => break,
                                                 }
                                             }
@@ -2330,9 +2890,16 @@ impl KvmEngine {
                             }
                         }
 
-                        if let Some(u) = udp_client {
+                        if let Some(u) = eng.client_udp_handle.write().take() {
                             u.stop();
                         }
+                        if let Some(c) = eng.audio_capture.write().take() {
+                            c.stop();
+                        }
+                        if let Some(s) = eng.screen_streamer.write().take() {
+                            s.stop();
+                        }
+                        eng.emit_ui_action(UiActionEvent::CloseSidecar);
                         let _ = conn_stop_tx.send(true);
                         let _ = injector_arc.release_all();
                         {
@@ -2406,7 +2973,28 @@ impl KvmEngine {
                     return;
                 }
                 let _ = injector.warp_to_edge(edge, normalized_pos);
-                self.inner.write().client_is_focused = true;
+                let local_name = {
+                    let mut g = self.inner.write();
+                    g.client_is_focused = true;
+                    g.config.device_name.clone()
+                };
+                self.emit_overlay(OverlayEffectEvent::EdgePortal {
+                    edge,
+                    normalized_pos,
+                    target_name: local_name.clone(),
+                    incoming: true,
+                });
+                let (nx, ny) = match edge {
+                    Edge::Left => (0.04, normalized_pos),
+                    Edge::Right => (0.96, normalized_pos),
+                    Edge::Top => (normalized_pos, 0.04),
+                    Edge::Bottom => (normalized_pos, 0.96),
+                };
+                self.emit_overlay(OverlayEffectEvent::CursorSonar {
+                    norm_x: nx,
+                    norm_y: ny,
+                    label: local_name,
+                });
                 self.emit_snapshot().await;
             }
             ControlMessage::Leave => {
@@ -2534,6 +3122,125 @@ impl KvmEngine {
                         })
                         .await;
                 }
+            }
+            ControlMessage::PeerInfo { mac_address, .. } => {
+                if let Some(mac) = mac_address {
+                    let mut g = self.inner.write();
+                    let ip = g
+                        .config
+                        .last_host_addr
+                        .split(':')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    g.config.upsert_remembered_peer(RememberedPeer {
+                        device_id: host_id.to_string(),
+                        device_name: host_name.to_string(),
+                        os: OsKind::Unknown,
+                        last_ip: ip,
+                        mac_address: mac,
+                        last_seen: now_hms(),
+                    });
+                    let _ = g.config.save();
+                }
+            }
+            ControlMessage::LockScreen => {
+                self.push_log("warn", format!("收到主控端 {host_name} 的联动锁屏指令，立即锁屏"));
+                let _ = lock_workstation();
+            }
+            ControlMessage::HandoffOpen {
+                kind,
+                content,
+                from_device,
+            } => {
+                self.handle_incoming_handoff(kind, content, from_device).await;
+            }
+            ControlMessage::AudioControl { enabled } => {
+                if enabled {
+                    if let Some(udp_arc) = self.client_udp_handle.read().clone() {
+                        match AudioLoopbackCapture::start(move |sr, ch, pcm| {
+                            let _ = udp_arc.send_audio_pcm(sr, ch, pcm);
+                        }) {
+                            Ok(cap) => {
+                                let src = cap.source_name().to_string();
+                                *self.audio_capture.write() = Some(cap);
+                                self.push_log(
+                                    "info",
+                                    format!("已开启局域网音频回传至 {host_name}（采集源: {src}）"),
+                                );
+                            }
+                            Err(err) => {
+                                self.push_log("warn", format!("开启本机音频回传失败: {err}"));
+                            }
+                        }
+                    }
+                } else if let Some(cap) = self.audio_capture.write().take() {
+                    cap.stop();
+                    self.push_log("info", "已关闭局域网音频回传");
+                }
+                self.emit_snapshot().await;
+            }
+            ControlMessage::ScreenStreamControl {
+                enabled,
+                quality,
+                monitor_index,
+            } => {
+                if let Some(old) = self.screen_streamer.write().take() {
+                    old.stop();
+                }
+                if enabled {
+                    let local_id = self.inner.read().config.device_id.clone();
+                    let bulk_tx_opt = self.inner.read().client_bulk_tx.clone();
+                    if let Some(btx) = bulk_tx_opt {
+                        let mon = monitor_index.unwrap_or(0);
+                        let streamer = ScreenStreamer::start(mon, quality, move |frame| {
+                            let _ = btx.try_send(BulkSendJob::ScreenFrame {
+                                device_id: local_id.clone(),
+                                monitor_index: frame.monitor_index,
+                                width: frame.width,
+                                height: frame.height,
+                                quality,
+                                jpeg_bytes: frame.jpeg_bytes,
+                            });
+                        });
+                        *self.screen_streamer.write() = Some(streamer);
+                        self.push_log(
+                            "info",
+                            format!("已开始向 {host_name} 推送实时屏幕缩略画面 ({quality:?})"),
+                        );
+                    }
+                } else {
+                    self.push_log("info", "已停止实时屏幕画面推送");
+                }
+            }
+            ControlMessage::SidecarControl {
+                enabled,
+                width,
+                height,
+                ..
+            } => {
+                if enabled {
+                    self.emit_ui_action(UiActionEvent::OpenSidecar {
+                        host_name: host_name.to_string(),
+                        width,
+                        height,
+                    });
+                    self.push_log(
+                        "info",
+                        format!("主控端 {host_name} 已开启 Sidecar 借屏扩展模式（{width}×{height}）"),
+                    );
+                } else {
+                    self.emit_ui_action(UiActionEvent::CloseSidecar);
+                    self.push_log("info", "已关闭 Sidecar 借屏扩展显示");
+                }
+            }
+            ControlMessage::SonarPing { norm_x, norm_y } => {
+                let label = self.inner.read().config.device_name.clone();
+                self.emit_overlay(OverlayEffectEvent::CursorSonar {
+                    norm_x,
+                    norm_y,
+                    label,
+                });
             }
             _ => {}
         }
@@ -2696,9 +3403,16 @@ impl KvmEngine {
                 if let Err(err) = self.clipboard.write_remote_text(&text, content_hash) {
                     self.push_log("warn", format!("写入剪贴板文本失败: {err}"));
                 } else {
+                    let ts = now_hms();
+                    self.inner.write().vault.record_text(
+                        ts.clone(),
+                        sender_name.to_string(),
+                        text,
+                        content_hash,
+                    );
                     self.push_clipboard_history(ClipboardHistoryEntry {
                         id: Uuid::new_v4().to_string(),
-                        timestamp: now_hms(),
+                        timestamp: ts,
                         source_device: sender_name.to_string(),
                         kind: ClipboardEntryKind::Text,
                         summary: preview,
@@ -2720,9 +3434,18 @@ impl KvmEngine {
                 if let Err(err) = self.clipboard.write_remote_image_png(&data, content_hash) {
                     self.push_log("warn", format!("写入剪贴板图片失败: {err}"));
                 } else {
+                    let ts = now_hms();
+                    self.inner.write().vault.record_image(
+                        ts.clone(),
+                        sender_name.to_string(),
+                        width,
+                        height,
+                        data,
+                        content_hash,
+                    );
                     self.push_clipboard_history(ClipboardHistoryEntry {
                         id: Uuid::new_v4().to_string(),
-                        timestamp: now_hms(),
+                        timestamp: ts,
                         source_device: sender_name.to_string(),
                         kind: ClipboardEntryKind::Image,
                         summary: format!("图片 {width}×{height}"),
@@ -2751,9 +3474,18 @@ impl KvmEngine {
                 } else {
                     names
                 };
+                let ts = now_hms();
+                self.inner.write().vault.record_files(
+                    ts.clone(),
+                    sender_name.to_string(),
+                    summary.clone(),
+                    Vec::new(),
+                    total_bytes,
+                    content_hash,
+                );
                 self.push_clipboard_history(ClipboardHistoryEntry {
                     id: Uuid::new_v4().to_string(),
-                    timestamp: now_hms(),
+                    timestamp: ts,
                     source_device: sender_name.to_string(),
                     kind: ClipboardEntryKind::Files,
                     summary,
@@ -2817,7 +3549,54 @@ impl KvmEngine {
                 )
             };
 
+            // Record local clipboard item into Unified Clipboard Vault even before peers connect.
+            let local_label = format!("{local_name} (本机)");
+            let ts = now_hms();
+            match &item {
+                LocalClipboardItem::Text { text, hash } => {
+                    engine.inner.write().vault.record_text(
+                        ts.clone(),
+                        local_label.clone(),
+                        text.clone(),
+                        *hash,
+                    );
+                }
+                LocalClipboardItem::ImagePng {
+                    width,
+                    height,
+                    png_bytes,
+                    hash,
+                } => {
+                    engine.inner.write().vault.record_image(
+                        ts.clone(),
+                        local_label.clone(),
+                        *width,
+                        *height,
+                        png_bytes.clone(),
+                        *hash,
+                    );
+                }
+                LocalClipboardItem::Files { paths, hash } => {
+                    let path_strs: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    engine.inner.write().vault.record_files(
+                        ts.clone(),
+                        local_label.clone(),
+                        format!("{} 个文件", paths.len()),
+                        path_strs,
+                        0,
+                        *hash,
+                    );
+                }
+            }
+
             if paused || role == DeviceRole::Stopped || !bulk_targets {
+                let eng_emit = engine.clone();
+                rt.spawn(async move {
+                    eng_emit.emit_snapshot().await;
+                });
                 return;
             }
 
@@ -2952,11 +3731,21 @@ impl KvmEngine {
     }
 
     fn record_transfer_progress(&self, progress: TransferProgress) {
+        let mut drag_badge: Option<(String, u8)> = None;
         {
             let mut g = self.inner.write();
             if let Some(ref mut d) = g.outgoing_file_drag {
                 if d.transfer_id == progress.transfer_id {
                     d.transferred_bytes = progress.transferred_bytes;
+                    let pct = if d.total_bytes > 0 {
+                        ((d.transferred_bytes * 100) / d.total_bytes).min(100) as u8
+                    } else {
+                        50
+                    };
+                    drag_badge = Some((
+                        format!("向 {} 拖入 {} 个文件 · {}", d.target_device_name, d.file_count, d.summary),
+                        pct,
+                    ));
                 }
             }
             if let Some(ref mut d) = g.incoming_file_drag {
@@ -2966,6 +3755,13 @@ impl KvmEngine {
             }
             g.transfers
                 .insert(progress.transfer_id.clone(), progress.clone());
+        }
+        if let Some((summary, progress_pct)) = drag_badge {
+            self.emit_overlay(OverlayEffectEvent::DragBadge {
+                visible: true,
+                summary,
+                progress_pct,
+            });
         }
         let _ = self
             .events_tx
@@ -3222,6 +4018,677 @@ impl KvmEngine {
         self.push_log("info", "已重新生成 6 位配对 PIN 码");
         self.emit_snapshot().await;
         pin
+    }
+
+    // =========================================================================
+    // v0.2.0 Breakthrough Features API
+    // =========================================================================
+
+    /// Update per-device ergonomics & LAN audio mixer profile (DPI sensitivity, wheel inversion,
+    /// macOS side-button Spaces gestures, volume, mute).
+    pub async fn update_peer_profile(
+        self: &Arc<Self>,
+        device_id: String,
+        mut profile: PeerProfile,
+    ) -> Result<(), String> {
+        profile.sensitivity = profile.sensitivity.clamp(0.25, 3.5);
+        profile.audio_volume = profile.audio_volume.clamp(0.0, 1.5);
+        {
+            let mut g = self.inner.write();
+            g.config
+                .peer_profiles
+                .insert(device_id.clone(), profile.clone());
+            g.config
+                .save()
+                .map_err(|e| format!("保存设备配置失败: {e}"))?;
+        }
+        if let Some(mixer) = self.audio_mixer.read().as_ref() {
+            mixer.set_peer_gain(&device_id, profile.audio_volume, profile.audio_muted);
+        }
+        self.bump_hot_version();
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    /// Enable or disable the encrypted UDP LAN Audio Bridge (listen to all connected peers
+    /// through the Host's headphones/speakers simultaneously with per-peer mixer).
+    pub async fn set_audio_bridge_enabled(
+        self: &Arc<Self>,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let (role, peers_ctrl) = {
+            let mut g = self.inner.write();
+            g.config.audio_bridge_enabled = enabled;
+            let _ = g.config.save();
+            let list: Vec<(String, OsKind, mpsc::Sender<ControlMessage>, PeerProfile)> = g
+                .peers
+                .iter()
+                .map(|(id, p)| {
+                    let prof = g.config.profile_for(id, p.identity.os);
+                    (id.clone(), p.identity.os, p.control_tx.clone(), prof)
+                })
+                .collect();
+            for p in g.peers.values_mut() {
+                p.audio_streaming = enabled;
+            }
+            (g.role, list)
+        };
+
+        if enabled {
+            if self.audio_mixer.read().is_none() {
+                let mixer = AudioBridgeMixer::start()
+                    .map_err(|e| format!("无法启动音频混音输出: {e}"))?;
+                let dev_name = mixer.device_name().to_string();
+                let mixer_arc = Arc::new(mixer);
+                for (id, _, _, prof) in &peers_ctrl {
+                    mixer_arc.set_peer_gain(id, prof.audio_volume, prof.audio_muted);
+                }
+                *self.audio_mixer.write() = Some(mixer_arc);
+                self.push_log(
+                    "info",
+                    format!("已开启局域网音频聚合桥接（混音输出设备: {dev_name}）"),
+                );
+            }
+        } else if let Some(m) = self.audio_mixer.write().take() {
+            m.stop();
+            self.push_log("info", "已关闭局域网音频聚合桥接");
+        }
+
+        if role == DeviceRole::Host {
+            for (_, _, tx, _) in peers_ctrl {
+                let _ = tx.send(ControlMessage::AudioControl { enabled }).await;
+            }
+        }
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    /// Sync Lock: lock all connected LAN peers first, then immediately lock this computer.
+    pub async fn sync_lock_all(self: &Arc<Self>) -> Result<(), String> {
+        let senders: Vec<mpsc::Sender<ControlMessage>> = {
+            let g = self.inner.read();
+            match g.role {
+                DeviceRole::Host => g.peers.values().map(|p| p.control_tx.clone()).collect(),
+                DeviceRole::Client => g.client_control_tx.iter().cloned().collect(),
+                DeviceRole::Stopped => Vec::new(),
+            }
+        };
+        let count = senders.len();
+        for tx in senders {
+            let _ = tx.send(ControlMessage::LockScreen).await;
+        }
+        self.push_log(
+            "info",
+            format!("已向 {count} 台联机设备广播联动锁屏指令，即将锁定本机"),
+        );
+        self.emit_snapshot().await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        lock_workstation().map_err(|e| format!("锁定本机失败: {e}"))
+    }
+
+    /// Send a standard 102-byte Wake-on-LAN UDP magic packet to wake an offline LAN computer.
+    pub async fn wake_device(
+        self: &Arc<Self>,
+        mac_address: String,
+        ip: Option<String>,
+    ) -> Result<(), String> {
+        send_wol_magic_packet(&mac_address, ip.as_deref())
+            .map_err(|e| format!("唤醒失败: {e}"))?;
+        self.push_log(
+            "info",
+            format!("已发送 Wake-on-LAN 魔术包唤醒设备 ({mac_address})"),
+        );
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn forget_remembered_peer(self: &Arc<Self>, device_id: String) -> Result<(), String> {
+        {
+            let mut g = self.inner.write();
+            g.config
+                .remembered_peers
+                .retain(|p| p.device_id != device_id);
+            let _ = g.config.save();
+        }
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    /// Cross-OS Handoff: capture active browser URL (or fallback to latest text/URL in Vault)
+    /// and beam it directly to the remote peer to open instantaneously.
+    pub async fn trigger_handoff(
+        self: &Arc<Self>,
+        target_device_id: Option<String>,
+    ) -> Result<String, String> {
+        let (target_tx, target_name, local_name, fallback_text) = {
+            let g = self.inner.read();
+            let fallback = g.vault.latest_text();
+            match g.role {
+                DeviceRole::Host => {
+                    let peer = if let Some(ref id) = target_device_id {
+                        g.peers.get(id)
+                    } else if let ActiveTarget::Remote { ref device_id, .. } = g.active_target {
+                        g.peers.get(device_id)
+                    } else {
+                        g.peers.values().next()
+                    }
+                    .ok_or_else(|| "当前没有已连接的设备可接收 Handoff".to_string())?;
+                    (
+                        peer.control_tx.clone(),
+                        peer.identity.device_name.clone(),
+                        g.config.device_name.clone(),
+                        fallback,
+                    )
+                }
+                DeviceRole::Client => {
+                    let tx = g
+                        .client_control_tx
+                        .clone()
+                        .ok_or_else(|| "尚未连接到主控端".to_string())?;
+                    let name = g
+                        .client_connected_host
+                        .clone()
+                        .unwrap_or_else(|| "主控端".to_string());
+                    (tx, name, g.config.device_name.clone(), fallback)
+                }
+                DeviceRole::Stopped => return Err("请先启动主控或被控模式".to_string()),
+            }
+        };
+
+        let captured = tokio::task::spawn_blocking(capture_active_browser_url)
+            .await
+            .ok()
+            .flatten();
+
+        let (kind, content) = if let Some(c) = captured {
+            c
+        } else if let Some(txt) = fallback_text {
+            let trimmed = txt.trim().to_string();
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                (HandoffKind::Url, trimmed)
+            } else if !trimmed.is_empty() {
+                (HandoffKind::Text, trimmed)
+            } else {
+                return Err("未检测到前台浏览器网址，且剪贴板时光机中暂无可发送内容".to_string());
+            }
+        } else {
+            return Err("未检测到前台浏览器网址，请聚焦浏览器或先复制文本/链接后再试".to_string());
+        };
+
+        let preview: String = content.chars().take(72).collect();
+        target_tx
+            .send(ControlMessage::HandoffOpen {
+                kind,
+                content,
+                from_device: local_name,
+            })
+            .await
+            .map_err(|_| "发送 Handoff 失败".to_string())?;
+
+        let msg = format!("已将当前上下文瞬移至 {target_name}: {preview}");
+        self.push_log("info", &msg);
+        self.emit_snapshot().await;
+        Ok(msg)
+    }
+
+    async fn handle_incoming_handoff(
+        self: &Arc<Self>,
+        kind: HandoffKind,
+        content: String,
+        from_device: String,
+    ) {
+        let preview: String = content.chars().take(80).collect();
+        match kind {
+            HandoffKind::Url => {
+                let url_clone = content.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    open_url_in_default_browser(&url_clone)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        self.push_log(
+                            "info",
+                            format!("Handoff：已从 {from_device} 接力打开网页 {preview}"),
+                        );
+                        self.emit_overlay(OverlayEffectEvent::HandoffToast {
+                            from_device,
+                            kind: "url".into(),
+                            preview,
+                        });
+                    }
+                    _ => {
+                        self.push_log("warn", format!("Handoff 打开网页失败: {preview}"));
+                    }
+                }
+            }
+            HandoffKind::Text => {
+                let hash = crosslink_clipboard::sha256_bytes(content.as_bytes());
+                let _ = self.clipboard.write_remote_text(&content, hash);
+                self.inner.write().vault.record_text(
+                    now_hms(),
+                    format!("{from_device} (Handoff)"),
+                    content,
+                    hash,
+                );
+                self.push_log(
+                    "info",
+                    format!("Handoff：已接收来自 {from_device} 的文本并写入剪贴板"),
+                );
+                self.emit_overlay(OverlayEffectEvent::HandoffToast {
+                    from_device,
+                    kind: "text".into(),
+                    preview,
+                });
+            }
+        }
+        self.emit_snapshot().await;
+    }
+
+    /// Pulse a visual Cursor Sonar radar ring on whichever screen currently holds the cursor.
+    pub async fn trigger_cursor_sonar(self: &Arc<Self>) {
+        let remote_target = {
+            let g = self.inner.read();
+            match &g.active_target {
+                ActiveTarget::Remote {
+                    device_id,
+                    screen,
+                    cursor_x,
+                    cursor_y,
+                    ..
+                } => g.peers.get(device_id).map(|p| {
+                    let nx = ((*cursor_x - screen.virtual_x) as f32
+                        / screen.virtual_width.max(1) as f32)
+                        .clamp(0.02, 0.98);
+                    let ny = ((*cursor_y - screen.virtual_y) as f32
+                        / screen.virtual_height.max(1) as f32)
+                        .clamp(0.02, 0.98);
+                    (p.control_tx.clone(), nx, ny)
+                }),
+                ActiveTarget::Local => None,
+            }
+        };
+
+        if let Some((tx, nx, ny)) = remote_target {
+            let _ = tx
+                .send(ControlMessage::SonarPing {
+                    norm_x: nx,
+                    norm_y: ny,
+                })
+                .await;
+        } else {
+            let (cx, cy) = get_cursor_position();
+            let (screen, label) = {
+                let g = self.inner.read();
+                (g.local_screen.clone(), g.config.device_name.clone())
+            };
+            let nx = ((cx - screen.virtual_x) as f32 / screen.virtual_width.max(1) as f32)
+                .clamp(0.02, 0.98);
+            let ny = ((cy - screen.virtual_y) as f32 / screen.virtual_height.max(1) as f32)
+                .clamp(0.02, 0.98);
+            self.emit_overlay(OverlayEffectEvent::CursorSonar {
+                norm_x: nx,
+                norm_y: ny,
+                label,
+            });
+        }
+    }
+
+    /// Unified Clipboard Vault: write a historical item back to local clipboard (and optionally
+    /// trigger native Ctrl+V / Cmd+V after popup dismissal).
+    pub async fn paste_vault_item(
+        self: &Arc<Self>,
+        item_id: String,
+        auto_paste: bool,
+    ) -> Result<(), String> {
+        let item = self
+            .inner
+            .read()
+            .vault
+            .get(&item_id)
+            .cloned()
+            .ok_or_else(|| "剪贴板条目不存在".to_string())?;
+
+        match item.kind {
+            ClipboardEntryKind::Text => {
+                if let Some(ref text) = item.full_text {
+                    let hash = crosslink_clipboard::sha256_bytes(text.as_bytes());
+                    self.clipboard
+                        .write_remote_text(text, hash)
+                        .map_err(|e| format!("写入剪贴板失败: {e}"))?;
+                    // Broadcast to connected peers too so cross-machine clipboard stays in sync.
+                    self.broadcast_vault_text(text.clone(), hash).await;
+                }
+            }
+            ClipboardEntryKind::Image => {
+                if let Some(ref png) = item.image_png_bytes {
+                    let hash = crosslink_clipboard::sha256_bytes(png);
+                    self.clipboard
+                        .write_remote_image_png(png, hash)
+                        .map_err(|e| format!("写入图片剪贴板失败: {e}"))?;
+                } else {
+                    return Err("历史图片仅保留缩略图预览，原始像素已释放".to_string());
+                }
+            }
+            ClipboardEntryKind::Files => {
+                let existing: Vec<PathBuf> = item
+                    .file_paths
+                    .iter()
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists())
+                    .collect();
+                if existing.is_empty() {
+                    return Err("历史文件在本地已不存在".to_string());
+                }
+                self.clipboard
+                    .write_remote_files(&existing)
+                    .map_err(|e| format!("写入文件剪贴板失败: {e}"))?;
+            }
+        }
+
+        if auto_paste {
+            let inj = self
+                .host_injector
+                .read()
+                .clone()
+                .or_else(|| self.client_injector.read().clone())
+                .or_else(|| create_injector().ok().map(Arc::new));
+            if let Some(inj) = inj {
+                tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(Duration::from_millis(90));
+                    let mod_key = if OsKind::current() == OsKind::MacOS {
+                        KeyCode::MetaLeft
+                    } else {
+                        KeyCode::ControlLeft
+                    };
+                    let _ = inj.inject(
+                        InputEvent::Key {
+                            code: mod_key,
+                            pressed: true,
+                        },
+                        false,
+                    );
+                    let _ = inj.inject(
+                        InputEvent::Key {
+                            code: KeyCode::KeyV,
+                            pressed: true,
+                        },
+                        false,
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = inj.inject(
+                        InputEvent::Key {
+                            code: KeyCode::KeyV,
+                            pressed: false,
+                        },
+                        false,
+                    );
+                    let _ = inj.inject(
+                        InputEvent::Key {
+                            code: mod_key,
+                            pressed: false,
+                        },
+                        false,
+                    );
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn broadcast_vault_text(&self, text: String, hash: [u8; 32]) {
+        let (local_id, senders) = {
+            let g = self.inner.read();
+            let list: Vec<mpsc::Sender<ControlMessage>> = match g.role {
+                DeviceRole::Host => g.peers.values().map(|p| p.control_tx.clone()).collect(),
+                DeviceRole::Client => g.client_control_tx.iter().cloned().collect(),
+                DeviceRole::Stopped => Vec::new(),
+            };
+            (g.config.device_id.clone(), list)
+        };
+        let seq = self.clipboard_seq.fetch_add(1, Ordering::Relaxed);
+        let msg = ControlMessage::ClipboardSync {
+            seq,
+            origin_device_id: local_id,
+            content_hash: hash,
+            payload: ClipboardPayload::Text(text),
+        };
+        for tx in senders {
+            let _ = tx.send(msg.clone()).await;
+        }
+    }
+
+    pub async fn toggle_vault_pin(self: &Arc<Self>, item_id: String) {
+        self.inner.write().vault.toggle_pin(&item_id);
+        self.emit_snapshot().await;
+    }
+
+    pub async fn delete_vault_item(self: &Arc<Self>, item_id: String) {
+        self.inner.write().vault.delete(&item_id);
+        self.emit_snapshot().await;
+    }
+
+    pub async fn clear_vault_unpinned(self: &Arc<Self>) {
+        self.inner.write().vault.clear_unpinned();
+        self.emit_snapshot().await;
+    }
+
+    /// Start or stop Live OLED Peek / PiP screen streaming from a specific connected peer.
+    pub async fn set_peer_screen_stream(
+        self: &Arc<Self>,
+        device_id: String,
+        enabled: bool,
+        quality: StreamQuality,
+        monitor_index: Option<u32>,
+    ) -> Result<(), String> {
+        let tx = {
+            let mut g = self.inner.write();
+            let peer = g
+                .peers
+                .get_mut(&device_id)
+                .ok_or_else(|| "未找到目标设备".to_string())?;
+            peer.screen_streaming = enabled;
+            peer.control_tx.clone()
+        };
+        tx.send(ControlMessage::ScreenStreamControl {
+            enabled,
+            quality,
+            monitor_index,
+        })
+        .await
+        .map_err(|_| "发送画面预览控制指令失败".to_string())?;
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    /// Toggle Live OLED Peek (2 FPS thumbnail feeds inside the OLED Topology Bay cards) for all peers.
+    pub async fn set_live_oled_peek_enabled(
+        self: &Arc<Self>,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let senders: Vec<mpsc::Sender<ControlMessage>> = {
+            let mut g = self.inner.write();
+            g.config.live_oled_peek_enabled = enabled;
+            let _ = g.config.save();
+            for p in g.peers.values_mut() {
+                p.screen_streaming = enabled;
+            }
+            g.peers.values().map(|p| p.control_tx.clone()).collect()
+        };
+        for tx in senders {
+            let _ = tx
+                .send(ControlMessage::ScreenStreamControl {
+                    enabled,
+                    quality: StreamQuality::OledThumb,
+                    monitor_index: Some(0),
+                })
+                .await;
+        }
+        self.push_log(
+            "info",
+            if enabled {
+                "已开启拓扑仪实时副屏缩略预览 (Live OLED Peek)"
+            } else {
+                "已关闭拓扑仪实时缩略预览"
+            },
+        );
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    /// Start Cross-OS Sidecar extended display mode: streams a virtual (macOS native CGVirtualDisplay)
+    /// or secondary/selected Host monitor to the target Client at HD framerate.
+    pub async fn start_sidecar(
+        self: &Arc<Self>,
+        peer_id: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<String, String> {
+        self.stop_sidecar().await;
+
+        let (ctrl_tx, bulk_tx, peer_name, local_id) = {
+            let g = self.inner.read();
+            let peer = g
+                .peers
+                .get(&peer_id)
+                .ok_or_else(|| "未找到目标已连接设备".to_string())?;
+            let btx = peer
+                .bulk_tx
+                .clone()
+                .ok_or_else(|| "目标设备高速传输通道尚未就绪".to_string())?;
+            (
+                peer.control_tx.clone(),
+                btx,
+                peer.identity.device_name.clone(),
+                g.config.device_id.clone(),
+            )
+        };
+
+        let vd = tokio::task::spawn_blocking(move || open_sidecar_display(width, height, fps))
+            .await
+            .map_err(|e| format!("Sidecar 初始化任务异常: {e}"))?;
+
+        let (monitor_idx, actual_w, actual_h, is_virtual) = match vd {
+            Ok(handle) => {
+                let info = (
+                    handle.display_index,
+                    handle.width,
+                    handle.height,
+                    handle.is_virtual,
+                );
+                *self.virtual_display.write() = Some(handle);
+                info
+            }
+            Err(_) => {
+                let s = get_screen_info();
+                (
+                    0,
+                    s.virtual_width.max(1) as u32,
+                    s.virtual_height.max(1) as u32,
+                    false,
+                )
+            }
+        };
+
+        let streamer = ScreenStreamer::start(monitor_idx, StreamQuality::SidecarHd, move |frame| {
+            let _ = bulk_tx.try_send(BulkSendJob::ScreenFrame {
+                device_id: local_id.clone(),
+                monitor_index: frame.monitor_index,
+                width: frame.width,
+                height: frame.height,
+                quality: StreamQuality::SidecarHd,
+                jpeg_bytes: frame.jpeg_bytes,
+            });
+        });
+        *self.sidecar_streamer.write() = Some(streamer);
+
+        {
+            let mut g = self.inner.write();
+            g.sidecar_active_peer_id = Some(peer_id);
+            g.sidecar_is_virtual = is_virtual;
+            g.local_screen = get_screen_info();
+        }
+
+        let _ = ctrl_tx
+            .send(ControlMessage::SidecarControl {
+                enabled: true,
+                width: actual_w,
+                height: actual_h,
+                fps,
+            })
+            .await;
+
+        let msg = if is_virtual {
+            format!("已开启 Cross-OS Sidecar 虚拟扩展屏 → {peer_name}（显示器 #{monitor_idx}, {actual_w}×{actual_h}）")
+        } else {
+            format!("已开启 Cross-OS Sidecar 借屏串流 → {peer_name}（主屏镜像 {actual_w}×{actual_h}；如需独立扩展屏请在系统接入副屏或虚拟显示器）")
+        };
+        self.push_log("info", &msg);
+        self.emit_snapshot().await;
+        Ok(msg)
+    }
+
+    pub async fn stop_sidecar(self: &Arc<Self>) {
+        if let Some(s) = self.sidecar_streamer.write().take() {
+            s.stop();
+        }
+        *self.virtual_display.write() = None;
+
+        let prev_tx = {
+            let mut g = self.inner.write();
+            g.sidecar_is_virtual = false;
+            g.sidecar_active_peer_id
+                .take()
+                .and_then(|id| g.peers.get(&id).map(|p| p.control_tx.clone()))
+        };
+        if let Some(tx) = prev_tx {
+            let _ = tx
+                .send(ControlMessage::SidecarControl {
+                    enabled: false,
+                    width: 0,
+                    height: 0,
+                    fps: 0,
+                })
+                .await;
+            self.push_log("info", "已关闭 Cross-OS Sidecar 借屏扩展模式");
+        }
+        self.emit_snapshot().await;
+    }
+
+    /// Client-side helper: forward pointer/keyboard interactions inside the Sidecar window to Host.
+    pub async fn send_sidecar_input(&self, monitor_index: u32, event: InputEvent) {
+        if let Some(tx) = self.inner.read().client_control_tx.clone() {
+            let _ = tx
+                .try_send(ControlMessage::SidecarInput {
+                    monitor_index,
+                    event,
+                });
+        }
+    }
+
+    fn map_sidecar_input_to_monitor(&self, monitor_index: u32, event: InputEvent) -> InputEvent {
+        match event {
+            InputEvent::MouseMoveAbs { norm_x, norm_y } => {
+                let s = get_screen_info();
+                if let Some(mon) = s.monitors.get(monitor_index as usize) {
+                    let px = mon.x as f32 + norm_x.clamp(0.0, 1.0) * mon.width.max(1) as f32;
+                    let py = mon.y as f32 + norm_y.clamp(0.0, 1.0) * mon.height.max(1) as f32;
+                    let gx = ((px - s.virtual_x as f32) / s.virtual_width.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    let gy = ((py - s.virtual_y as f32) / s.virtual_height.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    InputEvent::MouseMoveAbs {
+                        norm_x: gx,
+                        norm_y: gy,
+                    }
+                } else {
+                    InputEvent::MouseMoveAbs { norm_x, norm_y }
+                }
+            }
+            other => other,
+        }
     }
 }
 

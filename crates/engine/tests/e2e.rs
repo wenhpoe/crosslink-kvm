@@ -1,14 +1,15 @@
 use crosslink_engine::config::GridPos;
 use crosslink_engine::topology::{detect_edge_hit, reentry_coords, TopologyMap, HOST_NODE_ID};
+use crosslink_engine::vault::ClipboardVault;
 use crosslink_net::crypto::compute_fingerprint;
 use crosslink_net::transfer::{
     collect_transfer_entries, receive_bulk_item, send_clipboard_image_bulk, send_files,
-    BulkReceivedItem,
+    send_screen_frame_bulk, BulkReceivedItem,
 };
 use crosslink_net::{accept_handshake, connect_handshake};
 use crosslink_protocol::{
-    ChannelKind, ControlMessage, DeviceIdentity, Edge, FileDropBehavior, InputEvent, KeyCode,
-    OsKind, ScreenInfo,
+    ChannelKind, ControlMessage, DeviceIdentity, Edge, FileDropBehavior, HandoffKind, InputEvent,
+    KeyCode, OsKind, ScreenInfo, StreamQuality,
 };
 use tokio::net::TcpListener;
 
@@ -307,4 +308,196 @@ async fn e2e_cross_screen_drag_and_bulk_clipboard_image_offload() {
 
     srv.await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[tokio::test]
+async fn e2e_v020_handoff_sidecar_screen_frame_and_vault() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pin = "202699";
+
+    let host_id = DeviceIdentity {
+        device_id: "host-v020".into(),
+        device_name: "WinStudio".into(),
+        os: OsKind::Windows,
+        fingerprint: compute_fingerprint("host-v020"),
+    };
+    let client_id = DeviceIdentity {
+        device_id: "client-v020".into(),
+        device_name: "MacStudio".into(),
+        os: OsKind::MacOS,
+        fingerprint: compute_fingerprint("client-v020"),
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("crosslink-v020-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let dst_dir = tmp_dir.clone();
+    let host_clone = host_id.clone();
+
+    let srv = tokio::spawn(async move {
+        let (s1, p1) = listener.accept().await.unwrap();
+        let mut ctrl = accept_handshake(s1, p1, host_clone.clone(), ScreenInfo::default(), pin)
+            .await
+            .unwrap();
+
+        ctrl.writer
+            .send(&ControlMessage::PeerInfo {
+                mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
+                audio_supported: true,
+                virtual_display_supported: true,
+            })
+            .await
+            .unwrap();
+        ctrl.writer
+            .send(&ControlMessage::HandoffOpen {
+                from_device: "WinStudio".into(),
+                kind: HandoffKind::Url,
+                content: "https://github.com/wenhpoe/crosslink-kvm".into(),
+            })
+            .await
+            .unwrap();
+        ctrl.writer
+            .send(&ControlMessage::SidecarControl {
+                enabled: true,
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            })
+            .await
+            .unwrap();
+
+        let reply: ControlMessage = ctrl.reader.recv().await.unwrap();
+        assert_eq!(
+            reply,
+            ControlMessage::SidecarInput {
+                monitor_index: 1,
+                event: InputEvent::MouseMoveAbs {
+                    norm_x: 0.5,
+                    norm_y: 0.25
+                },
+            }
+        );
+
+        let (s2, p2) = listener.accept().await.unwrap();
+        let mut bulk = accept_handshake(s2, p2, host_clone, ScreenInfo::default(), pin)
+            .await
+            .unwrap();
+        match receive_bulk_item(&mut bulk.reader, "MacStudio".into(), &dst_dir, |_| {})
+            .await
+            .unwrap()
+        {
+            BulkReceivedItem::ScreenFrame {
+                device_id,
+                monitor_index,
+                width,
+                height,
+                quality,
+                jpeg_bytes,
+            } => {
+                assert_eq!(device_id, "client-v020");
+                assert_eq!(monitor_index, 1);
+                assert_eq!((width, height), (960, 540));
+                assert_eq!(quality, StreamQuality::SidecarHd);
+                assert_eq!(jpeg_bytes, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+            }
+            other => panic!("expected ScreenFrame, got {other:?}"),
+        }
+    });
+
+    let mut cli_ctrl = connect_handshake(
+        &addr.to_string(),
+        ChannelKind::ControlInput,
+        client_id.clone(),
+        ScreenInfo::default(),
+        pin,
+    )
+    .await
+    .unwrap();
+
+    let m1: ControlMessage = cli_ctrl.reader.recv().await.unwrap();
+    assert!(matches!(
+        m1,
+        ControlMessage::PeerInfo {
+            audio_supported: true,
+            virtual_display_supported: true,
+            ..
+        }
+    ));
+    let m2: ControlMessage = cli_ctrl.reader.recv().await.unwrap();
+    assert!(matches!(
+        m2,
+        ControlMessage::HandoffOpen {
+            kind: HandoffKind::Url,
+            ..
+        }
+    ));
+    let m3: ControlMessage = cli_ctrl.reader.recv().await.unwrap();
+    assert!(matches!(
+        m3,
+        ControlMessage::SidecarControl {
+            enabled: true,
+            width: 1920,
+            height: 1080,
+            fps: 30
+        }
+    ));
+    cli_ctrl
+        .writer
+        .send(&ControlMessage::SidecarInput {
+            monitor_index: 1,
+            event: InputEvent::MouseMoveAbs {
+                norm_x: 0.5,
+                norm_y: 0.25,
+            },
+        })
+        .await
+        .unwrap();
+
+    let mut cli_bulk = connect_handshake(
+        &addr.to_string(),
+        ChannelKind::BulkTransfer,
+        client_id,
+        ScreenInfo::default(),
+        pin,
+    )
+    .await
+    .unwrap();
+    send_screen_frame_bulk(
+        &mut cli_bulk.writer,
+        "client-v020".into(),
+        1,
+        960,
+        540,
+        StreamQuality::SidecarHd,
+        vec![0xFF, 0xD8, 0xFF, 0xD9],
+    )
+    .await
+    .unwrap();
+
+    srv.await.unwrap();
+
+    // Verify Unified Clipboard Vault dedupe, pin, clear-unpinned & disk persistence
+    let vault_path = tmp_dir.join("vault.json");
+    let mut vault = ClipboardVault::load_from_path(vault_path.clone());
+    vault.record_text("12:00:00".into(), "WinStudio".into(), "hello crosslink".into(), [1u8; 32]);
+    vault.record_text("12:00:01".into(), "MacStudio".into(), "pinned secret".into(), [2u8; 32]);
+    vault.record_text("12:00:02".into(), "WinStudio".into(), "hello crosslink".into(), [1u8; 32]); // dedupe!
+    assert_eq!(vault.items().len(), 2);
+    let pin_id = vault
+        .items()
+        .iter()
+        .find(|i| i.summary.contains("pinned"))
+        .unwrap()
+        .id
+        .clone();
+    vault.toggle_pin(&pin_id);
+    vault.clear_unpinned();
+    assert_eq!(vault.items().len(), 1);
+    assert!(vault.items()[0].pinned);
+
+    let reloaded = ClipboardVault::load_from_path(vault_path);
+    assert_eq!(reloaded.items().len(), 1);
+    assert_eq!(reloaded.items()[0].full_text.as_deref(), Some("pinned secret"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

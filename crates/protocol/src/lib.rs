@@ -225,6 +225,21 @@ pub struct TopologyDeviceSnapshot {
     pub rtt_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HandoffKind {
+    Url,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamQuality {
+    OledThumb,
+    PipLive,
+    SidecarHd,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     ScreenUpdate(ScreenInfo),
@@ -274,6 +289,47 @@ pub enum ControlMessage {
     Disconnect {
         reason: String,
     },
+    /// Advertise peer hardware capabilities and primary MAC address for Wake-on-LAN.
+    PeerInfo {
+        mac_address: Option<String>,
+        audio_supported: bool,
+        virtual_display_supported: bool,
+    },
+    /// Lock the remote OS desktop/screen immediately (Sync Lock).
+    LockScreen,
+    /// Cross-OS Handoff: open a URL in the remote default browser or transfer text context.
+    HandoffOpen {
+        kind: HandoffKind,
+        content: String,
+        from_device: String,
+    },
+    /// Toggle encrypted UDP loopback audio streaming from Client -> Host.
+    AudioControl {
+        enabled: bool,
+    },
+    /// Toggle Live OLED Peek / PiP / Sidecar screen frame streaming.
+    ScreenStreamControl {
+        enabled: bool,
+        quality: StreamQuality,
+        monitor_index: Option<u32>,
+    },
+    /// Request or dismiss a Cross-OS Sidecar extended display viewer on Client.
+    SidecarControl {
+        enabled: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    /// Trigger a visual Cursor Sonar pulse on the remote screen.
+    SonarPing {
+        norm_x: f32,
+        norm_y: f32,
+    },
+    /// Input event routed from a Client's Sidecar window back onto the Host's streamed display.
+    SidecarInput {
+        monitor_index: u32,
+        event: InputEvent,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +373,14 @@ pub enum BulkMessage {
         width: u32,
         height: u32,
         png_bytes: Vec<u8>,
+    },
+    ScreenFrame {
+        device_id: String,
+        monitor_index: u32,
+        width: u32,
+        height: u32,
+        quality: StreamQuality,
+        jpeg_bytes: Vec<u8>,
     },
 }
 
