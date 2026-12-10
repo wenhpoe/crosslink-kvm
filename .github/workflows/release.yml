@@ -18,7 +18,7 @@ jobs:
           - platform: windows-latest
             args: ""
             rust_target: ""
-          - platform: macos-latest
+          - platform: macos-14
             args: "--target universal-apple-darwin"
             rust_target: "aarch64-apple-darwin,x86_64-apple-darwin"
           - platform: ubuntu-22.04
