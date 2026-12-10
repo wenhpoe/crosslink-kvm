@@ -1,16 +1,17 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  GripHorizontal,
   Send,
   Sparkles,
   Unplug,
   Wifi,
 } from "lucide-react";
-import { ConnectedPeerInfo, EngineSnapshot } from "../types";
+import { EngineSnapshot, TopologyDeviceSnapshot } from "../types";
 
 interface Props {
   snapshot: EngineSnapshot;
@@ -22,44 +23,14 @@ interface Props {
 const COLS = [-2, -1, 0, 1, 2];
 const ROWS = [-1, 0, 1];
 
-const DEMO_PEERS_INITIAL: ConnectedPeerInfo[] = [
-  {
-    device_id: "__demo_mac__",
-    device_name: "MacBook Pro 16",
-    os: "macos",
-    ip: "192.168.1.42",
-    fingerprint: "DEMO-MAC1-9A2F",
-    screen: {
-      virtual_x: 0,
-      virtual_y: 0,
-      virtual_width: 3456,
-      virtual_height: 2234,
-      monitors: [],
-    },
-    grid_pos: { x: 1, y: 0 },
-    rtt_ms: 1,
-    has_bulk_channel: true,
-    is_focused: false,
-  },
-  {
-    device_id: "__demo_linux__",
-    device_name: "Ubuntu Studio",
-    os: "linux",
-    ip: "192.168.1.88",
-    fingerprint: "DEMO-LNX2-7C4E",
-    screen: {
-      virtual_x: 0,
-      virtual_y: 0,
-      virtual_width: 2560,
-      virtual_height: 1440,
-      monitors: [],
-    },
-    grid_pos: { x: -1, y: 0 },
-    rtt_ms: 2,
-    has_bulk_channel: true,
-    is_focused: false,
-  },
-];
+interface DragState {
+  device: TopologyDeviceSnapshot;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  moved: boolean;
+}
 
 function osLabel(os: string): string {
   switch (os) {
@@ -89,57 +60,192 @@ export const TopologyCanvas: React.FC<Props> = ({
   onDisconnectPeer,
   onSendFilesToPeer,
 }) => {
-  const [draggingId, setDraggingId] = useState<string | null>(null);
-  const [hoverCell, setHoverCell] = useState<string | null>(null);
+  const [drag, setDrag] = useState<DragState | null>(null);
+  const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
   const [demoMode, setDemoMode] = useState(false);
-  const [demoPeers, setDemoPeers] = useState<ConnectedPeerInfo[]>(DEMO_PEERS_INITIAL);
-  const [demoFocusId, setDemoFocusId] = useState<string>("__host__");
+  const [demoDevices, setDemoDevices] = useState<TopologyDeviceSnapshot[]>([]);
+  const [demoFocusId, setDemoFocusId] = useState<string>("");
 
-  const activePeers =
-    snapshot.peers.length > 0 ? snapshot.peers : demoMode ? demoPeers : [];
-  const isShowingDemo = snapshot.peers.length === 0 && demoMode;
+  const hasRealPeers = snapshot.topology_devices.length > 1;
+  const isShowingDemo = !hasRealPeers && demoMode;
 
-  const peerAt = (x: number, y: number): ConnectedPeerInfo | undefined =>
-    activePeers.find((p) => p.grid_pos.x === x && p.grid_pos.y === y);
+  const toggleDemo = () => {
+    if (!demoMode) {
+      const localDev: TopologyDeviceSnapshot = snapshot.topology_devices[0] ?? {
+        device_id: snapshot.local_device_id,
+        device_name: snapshot.local_device_name,
+        os: snapshot.local_os,
+        ip: snapshot.local_ip,
+        fingerprint: snapshot.local_fingerprint,
+        screen: snapshot.local_screen,
+        grid_x: 0,
+        grid_y: 0,
+        is_host: true,
+        rtt_ms: null,
+      };
+      setDemoDevices([
+        { ...localDev, grid_x: 0, grid_y: 0, is_host: true },
+        {
+          device_id: "__demo_mac__",
+          device_name: "MacBook Pro 16",
+          os: "macos",
+          ip: "192.168.1.42",
+          fingerprint: "DEMO-MAC1-9A2F",
+          screen: {
+            virtual_x: 0,
+            virtual_y: 0,
+            virtual_width: 3456,
+            virtual_height: 2234,
+            monitors: [],
+          },
+          grid_x: 1,
+          grid_y: 0,
+          is_host: false,
+          rtt_ms: 1,
+        },
+        {
+          device_id: "__demo_linux__",
+          device_name: "Ubuntu Studio",
+          os: "linux",
+          ip: "192.168.1.88",
+          fingerprint: "DEMO-LNX2-7C4E",
+          screen: {
+            virtual_x: 0,
+            virtual_y: 0,
+            virtual_width: 2560,
+            virtual_height: 1440,
+            monitors: [],
+          },
+          grid_x: -1,
+          grid_y: 0,
+          is_host: false,
+          rtt_ms: 2,
+        },
+      ]);
+      setDemoFocusId(localDev.device_id);
+      setDemoMode(true);
+    } else {
+      setDemoMode(false);
+    }
+    setSelectedId(null);
+  };
 
-  const hostIsFocused = isShowingDemo
-    ? demoFocusId === "__host__"
-    : snapshot.role === "host" &&
-      snapshot.active_focus_device_id === snapshot.local_device_id;
+  const devices: TopologyDeviceSnapshot[] = isShowingDemo
+    ? demoDevices
+    : snapshot.topology_devices.length > 0
+    ? snapshot.topology_devices
+    : [
+        {
+          device_id: snapshot.local_device_id,
+          device_name: snapshot.local_device_name,
+          os: snapshot.local_os,
+          ip: snapshot.local_ip,
+          fingerprint: snapshot.local_fingerprint,
+          screen: snapshot.local_screen,
+          grid_x: 0,
+          grid_y: 0,
+          is_host: snapshot.role !== "client",
+          rtt_ms: null,
+        },
+      ];
 
-  const handleDropOnCell = (deviceId: string, x: number, y: number) => {
-    if (x === 0 && y === 0) return;
+  const activeFocusId = isShowingDemo ? demoFocusId : snapshot.active_focus_device_id;
+
+  const moveDeviceTo = (deviceId: string, tx: number, ty: number) => {
+    const moving = devices.find((d) => d.device_id === deviceId);
+    if (!moving || (moving.grid_x === tx && moving.grid_y === ty)) return;
+
     if (isShowingDemo) {
-      setDemoPeers((prev) => {
-        const current = prev.find((p) => p.device_id === deviceId);
-        if (!current) return prev;
+      setDemoDevices((prev) => {
+        const cur = prev.find((d) => d.device_id === deviceId);
+        if (!cur) return prev;
         const occupant = prev.find(
-          (p) => p.device_id !== deviceId && p.grid_pos.x === x && p.grid_pos.y === y
+          (d) => d.device_id !== deviceId && d.grid_x === tx && d.grid_y === ty
         );
-        return prev.map((p) => {
-          if (p.device_id === deviceId) return { ...p, grid_pos: { x, y } };
-          if (occupant && p.device_id === occupant.device_id) {
-            return { ...p, grid_pos: current.grid_pos };
+        return prev.map((d) => {
+          if (d.device_id === deviceId) return { ...d, grid_x: tx, grid_y: ty };
+          if (occupant && d.device_id === occupant.device_id) {
+            return { ...d, grid_x: cur.grid_x, grid_y: cur.grid_y };
           }
-          return p;
+          return d;
         });
       });
       return;
     }
-    onMovePeer(deviceId, x, y);
+
+    onMovePeer(deviceId, tx, ty);
   };
 
-  const beams = useMemo(() => {
-    const nodes = [
-      { id: "__host__", x: 0, y: 0, focused: hostIsFocused },
-      ...activePeers.map((p) => ({
-        id: p.device_id,
-        x: p.grid_pos.x,
-        y: p.grid_pos.y,
-        focused: isShowingDemo ? demoFocusId === p.device_id : p.is_focused,
-      })),
-    ];
+  // Pure Pointer-Event drag engine (100% immune to Tauri native file dragDropEnabled conflicts!)
+  useEffect(() => {
+    if (!drag) return;
 
+    const findSlotUnderPointer = (clientX: number, clientY: number) => {
+      const els = document.elementsFromPoint(clientX, clientY);
+      for (const el of els) {
+        const slot = (el as HTMLElement).closest?.("[data-grid-x]") as HTMLElement | null;
+        if (slot) {
+          const gx = Number(slot.dataset.gridX);
+          const gy = Number(slot.dataset.gridY);
+          if (!Number.isNaN(gx) && !Number.isNaN(gy)) {
+            return { x: gx, y: gy };
+          }
+        }
+      }
+      return null;
+    };
+
+    const handleMove = (e: PointerEvent) => {
+      const dist = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
+      const moved = drag.moved || dist > 6;
+      setDrag((prev) => (prev ? { ...prev, x: e.clientX, y: e.clientY, moved } : null));
+      if (moved) {
+        setHoverCell(findSlotUnderPointer(e.clientX, e.clientY));
+      }
+    };
+
+    const handleUp = (e: PointerEvent) => {
+      if (drag.moved) {
+        const target = findSlotUnderPointer(e.clientX, e.clientY);
+        if (target) {
+          moveDeviceTo(drag.device.device_id, target.x, target.y);
+        }
+        setSelectedId(null);
+      } else {
+        // Short click: in Demo mode cycle focus; in real mode select/swap for 1-click placement
+        if (isShowingDemo) {
+          setDemoFocusId(drag.device.device_id);
+        } else if (selectedId && selectedId !== drag.device.device_id) {
+          moveDeviceTo(selectedId, drag.device.grid_x, drag.device.grid_y);
+          setSelectedId(null);
+        } else {
+          setSelectedId((prev) =>
+            prev === drag.device.device_id ? null : drag.device.device_id
+          );
+        }
+      }
+      setDrag(null);
+      setHoverCell(null);
+    };
+
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    return () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+    };
+  }, [drag, isShowingDemo, selectedId, devices]);
+
+  const deviceAt = (x: number, y: number): TopologyDeviceSnapshot | undefined =>
+    devices.find((d) => d.grid_x === x && d.grid_y === y);
+
+  const hostDevice = devices.find((d) => d.is_host) ?? devices[0];
+
+  const beams = useMemo(() => {
     const list: Array<{
       key: string;
       x1: number;
@@ -149,32 +255,32 @@ export const TopologyCanvas: React.FC<Props> = ({
       active: boolean;
     }> = [];
 
-    for (let i = 0; i < nodes.length; i++) {
-      for (let j = i + 1; j < nodes.length; j++) {
-        const a = nodes[i];
-        const b = nodes[j];
-        if (Math.abs(a.x - b.x) + Math.abs(a.y - b.y) === 1) {
-          const p1 = cellCenterPercent(a.x, a.y);
-          const p2 = cellCenterPercent(b.x, b.y);
+    for (let i = 0; i < devices.length; i++) {
+      for (let j = i + 1; j < devices.length; j++) {
+        const a = devices[i];
+        const b = devices[j];
+        if (Math.abs(a.grid_x - b.grid_x) + Math.abs(a.grid_y - b.grid_y) === 1) {
+          const p1 = cellCenterPercent(a.grid_x, a.grid_y);
+          const p2 = cellCenterPercent(b.grid_x, b.grid_y);
           list.push({
-            key: `${a.id}-${b.id}`,
+            key: `${a.device_id}-${b.device_id}`,
             x1: p1.cx,
             y1: p1.cy,
             x2: p2.cx,
             y2: p2.cy,
-            active: a.focused || b.focused,
+            active: a.device_id === activeFocusId || b.device_id === activeFocusId,
           });
         }
       }
     }
     return list;
-  }, [activePeers, demoFocusId, hostIsFocused, isShowingDemo]);
+  }, [devices, activeFocusId]);
 
-  const activeFocusLabel = isShowingDemo
-    ? demoFocusId === "__host__"
-      ? snapshot.local_device_name
-      : demoPeers.find((d) => d.device_id === demoFocusId)?.device_name
-    : snapshot.active_focus_device_name;
+  const activeFocusLabel =
+    devices.find((d) => d.device_id === activeFocusId)?.device_name ??
+    snapshot.active_focus_device_name;
+
+  const isInteracting = Boolean(drag?.moved || selectedId);
 
   return (
     <motion.section
@@ -197,17 +303,19 @@ export const TopologyCanvas: React.FC<Props> = ({
               }}
             >
               {isShowingDemo
-                ? "演示模式：拖拽显示器排布位置，点击设备切换焦点"
-                : "拖拽设备至本机四周磁吸位，鼠标触边无缝穿越"}
+                ? "演示模式：按住任意屏幕直接拖动换位，轻点可切换焦点"
+                : selectedId
+                ? "已选中设备：点击任意空格或另一台设备即可移动/互换位置"
+                : "主控端与被控端均可直接按住任意显示器拖动排布（支持点击选定换位）"}
             </span>
           </div>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          {snapshot.peers.length === 0 && (
+          {!hasRealPeers && (
             <button
               className={`key-btn key-btn-sm ${demoMode ? "key-btn-orange" : ""}`}
-              onClick={() => setDemoMode((v) => !v)}
+              onClick={toggleDemo}
             >
               <Sparkles size={12.5} />
               {demoMode ? "退出演示" : "演示多屏"}
@@ -230,18 +338,17 @@ export const TopologyCanvas: React.FC<Props> = ({
           {snapshot.role === "host"
             ? "TX: HOST ACTIVE"
             : snapshot.role === "client"
-            ? "RX: CLIENT LINK"
+            ? "RX: CLIENT SYNCED"
             : "STANDBY"}
         </span>
         <span className="oled-corner" style={{ bottom: 8, left: 13 }}>
-          ORIGIN (0,0) · {snapshot.local_screen.virtual_width}×
-          {snapshot.local_screen.virtual_height}
+          LOCAL · {snapshot.local_screen.virtual_width}×{snapshot.local_screen.virtual_height}
         </span>
         <span className="oled-corner" style={{ bottom: 8, right: 13 }}>
           FAILSAFE: CTRL+ALT+ESC
         </span>
 
-        {activePeers.length === 0 && (
+        {devices.length <= 1 && (
           <div className="oled-radar">
             <div className="oled-radar-ring" />
             <div className="oled-radar-ring" />
@@ -276,172 +383,164 @@ export const TopologyCanvas: React.FC<Props> = ({
           {ROWS.map((y) =>
             COLS.map((x) => {
               const key = `${x},${y}`;
-              const isCenter = x === 0 && y === 0;
-              const isNeighbor = Math.abs(x) + Math.abs(y) === 1;
-              const peer = !isCenter ? peerAt(x, y) : undefined;
-              const isDropOver = hoverCell === key && !isCenter;
+              const dev = deviceAt(x, y);
+              const dxHost = hostDevice ? x - hostDevice.grid_x : x;
+              const dyHost = hostDevice ? y - hostDevice.grid_y : y;
+              const isNeighborOfHost = Math.abs(dxHost) + Math.abs(dyHost) === 1;
 
-              if (isCenter) {
-                return (
-                  <div key={key} className="oled-slot">
-                    <motion.div
-                      layout
-                      className="display-unit host"
-                      onClick={() => isShowingDemo && setDemoFocusId("__host__")}
-                      whileHover={isShowingDemo ? { y: -2 } : undefined}
-                    >
-                      <div
-                        className={`display-chassis host-unit ${
-                          hostIsFocused ? "focused-unit" : ""
-                        }`}
-                      >
-                        <div className="unit-row">
-                          <span className="unit-title" title={snapshot.local_device_name}>
-                            {snapshot.local_device_name}
-                          </span>
-                          <span className="oled-pill orange">本机</span>
-                        </div>
-                        <div className="unit-row unit-meta">
-                          <span>{osLabel(snapshot.local_os)}</span>
-                          <span>
-                            {snapshot.local_screen.virtual_width}×
-                            {snapshot.local_screen.virtual_height}
-                          </span>
-                        </div>
-                        <div className="unit-row">
-                          <span className="unit-meta">{snapshot.local_ip}</span>
-                          {hostIsFocused && <span className="oled-pill green">ON</span>}
-                        </div>
-                      </div>
-                      <div className="display-foot-stem" />
-                      <div className="display-foot-base" />
-                    </motion.div>
-                  </div>
-                );
-              }
+              const isHover = hoverCell?.x === x && hoverCell?.y === y;
+              const isBeingDragged = Boolean(drag?.moved && drag.device.device_id === dev?.device_id);
+              const isSelected = Boolean(dev && selectedId === dev.device_id);
 
               const slotCls = [
                 "oled-slot",
-                !peer && isNeighbor ? "neighbor-empty" : "",
-                !peer && draggingId ? "drag-ready" : "",
-                isDropOver ? "drop-over" : "",
+                !dev && isNeighborOfHost ? "neighbor-empty" : "",
+                !dev && isInteracting ? "drag-ready" : "",
+                isHover ? "drop-over" : "",
               ]
                 .filter(Boolean)
                 .join(" ");
 
-              const peerFocused =
-                peer && (isShowingDemo ? demoFocusId === peer.device_id : peer.is_focused);
-
               return (
                 <div
                   key={key}
+                  data-grid-x={x}
+                  data-grid-y={y}
                   className={slotCls}
-                  onDragOver={(e) => {
-                    if (draggingId) {
-                      e.preventDefault();
-                      setHoverCell(key);
-                    }
-                  }}
-                  onDragLeave={() => {
-                    if (hoverCell === key) setHoverCell(null);
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setHoverCell(null);
-                    if (draggingId) {
-                      handleDropOnCell(draggingId, x, y);
-                      setDraggingId(null);
+                  onClick={() => {
+                    if (!dev && selectedId) {
+                      moveDeviceTo(selectedId, x, y);
+                      setSelectedId(null);
                     }
                   }}
                 >
-                  {peer ? (
+                  {dev ? (
                     <motion.div
                       layout
-                      layoutId={`oled-peer-${peer.device_id}`}
-                      transition={{ type: "spring", stiffness: 390, damping: 30 }}
-                      whileHover={{ y: -3 }}
-                      style={{ width: "100%", height: "100%" }}
+                      layoutId={`oled-dev-${dev.device_id}`}
+                      transition={{ type: "spring", stiffness: 400, damping: 30 }}
+                      style={{
+                        width: "100%",
+                        height: "100%",
+                        opacity: isBeingDragged ? 0.28 : 1,
+                      }}
                     >
                       <div
                         className="display-unit"
-                        draggable
-                        onDragStart={() => setDraggingId(peer.device_id)}
-                        onDragEnd={() => {
-                          setDraggingId(null);
-                          setHoverCell(null);
+                        style={{ touchAction: "none" }}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          if ((e.target as HTMLElement).closest("button")) return;
+                          e.preventDefault();
+                          setDrag({
+                            device: dev,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            x: e.clientX,
+                            y: e.clientY,
+                            moved: false,
+                          });
                         }}
-                        onClick={() => isShowingDemo && setDemoFocusId(peer.device_id)}
                       >
                         <div
-                          className={`display-chassis ${peerFocused ? "focused-unit" : ""}`}
+                          className={`display-chassis ${dev.is_host ? "host-unit" : ""} ${
+                            dev.device_id === activeFocusId ? "focused-unit" : ""
+                          } ${isSelected ? "selected-unit" : ""}`}
                         >
                           <div className="unit-row">
-                            <span className="unit-title" title={peer.device_name}>
-                              {peer.device_name}
+                            <span
+                              className="unit-title"
+                              title={dev.device_name}
+                              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                            >
+                              <GripHorizontal size={11} style={{ opacity: 0.45, flexShrink: 0 }} />
+                              <span
+                                style={{
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {dev.device_name}
+                              </span>
                             </span>
-                            <span className="oled-pill">{osLabel(peer.os)}</span>
+                            {dev.device_id === snapshot.local_device_id ? (
+                              <span className="oled-pill orange">
+                                {dev.is_host ? "主控·本机" : "被控·本机"}
+                              </span>
+                            ) : dev.is_host ? (
+                              <span className="oled-pill orange">主控端</span>
+                            ) : (
+                              <span className="oled-pill">{osLabel(dev.os)}</span>
+                            )}
                           </div>
 
                           <div className="unit-row unit-meta">
                             <span>
-                              {peer.screen.virtual_width}×{peer.screen.virtual_height}
+                              {osLabel(dev.os)} · {dev.screen.virtual_width}×
+                              {dev.screen.virtual_height}
                             </span>
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-                              <Wifi size={10} color="#22c55e" />
-                              {peer.rtt_ms != null ? `${peer.rtt_ms}ms` : "--"}
-                            </span>
+                            {!dev.is_host && dev.rtt_ms != null && (
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                <Wifi size={10} color="#22c55e" />
+                                {dev.rtt_ms}ms
+                              </span>
+                            )}
                           </div>
 
                           <div className="unit-row">
-                            {peerFocused ? (
-                              <span className="oled-pill green">ACTIVE</span>
+                            {dev.device_id === activeFocusId ? (
+                              <span className="oled-pill green">FOCUS</span>
                             ) : (
-                              <span className="unit-meta">{peer.ip}</span>
+                              <span className="unit-meta">{dev.ip}</span>
                             )}
-                            {!isShowingDemo && (
-                              <div style={{ display: "flex", gap: 4 }}>
-                                <button
-                                  title="发送文件"
-                                  style={{
-                                    border: "none",
-                                    background: "rgba(255,255,255,0.1)",
-                                    color: "#f7f5f0",
-                                    borderRadius: 5,
-                                    width: 20,
-                                    height: 20,
-                                    display: "grid",
-                                    placeItems: "center",
-                                    cursor: "pointer",
-                                  }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onSendFilesToPeer(peer.device_id);
-                                  }}
-                                >
-                                  <Send size={10} />
-                                </button>
-                                <button
-                                  title="断开"
-                                  style={{
-                                    border: "none",
-                                    background: "rgba(234,76,29,0.25)",
-                                    color: "#fca5a5",
-                                    borderRadius: 5,
-                                    width: 20,
-                                    height: 20,
-                                    display: "grid",
-                                    placeItems: "center",
-                                    cursor: "pointer",
-                                  }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onDisconnectPeer(peer.device_id);
-                                  }}
-                                >
-                                  <Unplug size={10} />
-                                </button>
-                              </div>
-                            )}
+
+                            {!isShowingDemo &&
+                              snapshot.role === "host" &&
+                              dev.device_id !== snapshot.local_device_id && (
+                                <div style={{ display: "flex", gap: 4 }}>
+                                  <button
+                                    title="发送文件"
+                                    style={{
+                                      border: "none",
+                                      background: "rgba(255,255,255,0.1)",
+                                      color: "#f7f5f0",
+                                      borderRadius: 5,
+                                      width: 20,
+                                      height: 20,
+                                      display: "grid",
+                                      placeItems: "center",
+                                      cursor: "pointer",
+                                    }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onSendFilesToPeer(dev.device_id);
+                                    }}
+                                  >
+                                    <Send size={10} />
+                                  </button>
+                                  <button
+                                    title="断开"
+                                    style={{
+                                      border: "none",
+                                      background: "rgba(234,76,29,0.28)",
+                                      color: "#fca5a5",
+                                      borderRadius: 5,
+                                      width: 20,
+                                      height: 20,
+                                      display: "grid",
+                                      placeItems: "center",
+                                      cursor: "pointer",
+                                    }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onDisconnectPeer(dev.device_id);
+                                    }}
+                                  >
+                                    <Unplug size={10} />
+                                  </button>
+                                </div>
+                              )}
                           </div>
                         </div>
                         <div className="display-foot-stem" />
@@ -449,33 +548,33 @@ export const TopologyCanvas: React.FC<Props> = ({
                       </div>
                     </motion.div>
                   ) : (
-                    (isNeighbor || draggingId) && (
+                    (isNeighborOfHost || isInteracting) && (
                       <div className="oled-slot-label">
-                        {x === -1 && y === 0 && (
+                        {dxHost === -1 && dyHost === 0 && (
                           <>
                             <ArrowLeft size={12} />
                             <span>LEFT</span>
                           </>
                         )}
-                        {x === 1 && y === 0 && (
+                        {dxHost === 1 && dyHost === 0 && (
                           <>
                             <ArrowRight size={12} />
                             <span>RIGHT</span>
                           </>
                         )}
-                        {x === 0 && y === -1 && (
+                        {dxHost === 0 && dyHost === -1 && (
                           <>
                             <ArrowUp size={12} />
                             <span>TOP</span>
                           </>
                         )}
-                        {x === 0 && y === 1 && (
+                        {dxHost === 0 && dyHost === 1 && (
                           <>
                             <ArrowDown size={12} />
                             <span>BOTTOM</span>
                           </>
                         )}
-                        {!isNeighbor && draggingId && <span>DROP</span>}
+                        {!isNeighborOfHost && isInteracting && <span>MOVE HERE</span>}
                       </div>
                     )
                   )}
@@ -485,6 +584,27 @@ export const TopologyCanvas: React.FC<Props> = ({
           )}
         </div>
       </div>
+
+      {/* Live Pointer-Tracking Floating Ghost Tile */}
+      {drag?.moved && (
+        <div
+          className="drag-ghost-tile"
+          style={{
+            left: drag.x,
+            top: drag.y,
+          }}
+        >
+          <div className="unit-row">
+            <span className="unit-title">{drag.device.device_name}</span>
+            <span className="oled-pill orange">
+              {drag.device.is_host ? "主控" : osLabel(drag.device.os)}
+            </span>
+          </div>
+          <div className="unit-meta" style={{ marginTop: 6 }}>
+            松开以吸附到高亮格位
+          </div>
+        </div>
+      )}
     </motion.section>
   );
 };

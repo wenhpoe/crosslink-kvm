@@ -212,8 +212,31 @@ pub enum ClipboardPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopologyDeviceSnapshot {
+    pub device_id: String,
+    pub device_name: String,
+    pub os: OsKind,
+    pub ip: String,
+    pub fingerprint: String,
+    pub screen: ScreenInfo,
+    pub grid_x: i32,
+    pub grid_y: i32,
+    pub is_host: bool,
+    pub rtt_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     ScreenUpdate(ScreenInfo),
+    TopologySync {
+        devices: Vec<TopologyDeviceSnapshot>,
+        active_focus_device_id: String,
+    },
+    RequestMoveDevice {
+        device_id: String,
+        grid_x: i32,
+        grid_y: i32,
+    },
     Enter {
         edge: Edge,
         normalized_pos: f32,

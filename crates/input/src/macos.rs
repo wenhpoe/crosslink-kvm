@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 #[repr(C)]
@@ -66,6 +67,7 @@ const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFFFFFE;
 
 // Event fields
+const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
@@ -73,6 +75,13 @@ const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_SCROLL_WHEEL_DELTA_AXIS_1: u32 = 11;
 const K_CG_SCROLL_WHEEL_DELTA_AXIS_2: u32 = 12;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+
+// Modifier flags (CGEventFlags)
+const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
@@ -104,6 +113,8 @@ extern "C" {
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventCreate(source: *const c_void) -> CGEventRef;
@@ -352,15 +363,34 @@ unsafe extern "C" fn event_tap_callback(
             null_mut()
         }
         K_CG_EVENT_FLAGS_CHANGED => {
+            let flags = CGEventGetFlags(event);
             let vk = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
             let code = KeyCode::from_macos_keycode(vk);
-            if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
-                let prev = state.ctrl_down.load(Ordering::Relaxed);
-                state.ctrl_down.store(!prev, Ordering::Relaxed);
-            } else if matches!(code, KeyCode::AltLeft | KeyCode::AltRight) {
-                let prev = state.alt_down.load(Ordering::Relaxed);
-                state.alt_down.store(!prev, Ordering::Relaxed);
-            }
+
+            let pressed = match code {
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                    (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0
+                }
+                KeyCode::ControlLeft | KeyCode::ControlRight => {
+                    let down = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
+                    state.ctrl_down.store(down, Ordering::Relaxed);
+                    down
+                }
+                KeyCode::AltLeft | KeyCode::AltRight => {
+                    let down = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
+                    state.alt_down.store(down, Ordering::Relaxed);
+                    down
+                }
+                KeyCode::MetaLeft | KeyCode::MetaRight => {
+                    (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+                }
+                KeyCode::CapsLock => (flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT) != 0,
+                _ => return null_mut(),
+            };
+
+            let _ = state
+                .tx
+                .try_send(CapturedEvent::RemoteInput(InputEvent::Key { code, pressed }));
             null_mut()
         }
         _ => event,
@@ -499,9 +529,17 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
     }
 }
 
+struct ClickTracker {
+    last_time: Option<Instant>,
+    last_pos: CGPoint,
+    last_button: Option<MouseButton>,
+    click_count: i64,
+}
+
 struct MacInjector {
     pressed_keys: Mutex<HashSet<KeyCode>>,
     pressed_buttons: Mutex<HashSet<MouseButton>>,
+    click_tracker: Mutex<ClickTracker>,
 }
 
 impl MacInjector {
@@ -517,9 +555,41 @@ impl MacInjector {
         }
     }
 
+    fn active_modifier_flags(&self) -> u64 {
+        let keys = self.pressed_keys.lock();
+        let mut flags = 0u64;
+        if keys.contains(&KeyCode::ShiftLeft) || keys.contains(&KeyCode::ShiftRight) {
+            flags |= K_CG_EVENT_FLAG_MASK_SHIFT;
+        }
+        if keys.contains(&KeyCode::ControlLeft) || keys.contains(&KeyCode::ControlRight) {
+            flags |= K_CG_EVENT_FLAG_MASK_CONTROL;
+        }
+        if keys.contains(&KeyCode::AltLeft) || keys.contains(&KeyCode::AltRight) {
+            flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE;
+        }
+        if keys.contains(&KeyCode::MetaLeft) || keys.contains(&KeyCode::MetaRight) {
+            flags |= K_CG_EVENT_FLAG_MASK_COMMAND;
+        }
+        if keys.contains(&KeyCode::CapsLock) {
+            flags |= K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
+        }
+        flags
+    }
+
     fn post_tagged(ev: CGEventRef) {
         if !ev.is_null() {
             unsafe {
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, CROSSLINK_INJECTED_TAG);
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+        }
+    }
+
+    fn post_tagged_with_flags(ev: CGEventRef, flags: u64) {
+        if !ev.is_null() {
+            unsafe {
+                CGEventSetFlags(ev, flags);
                 CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, CROSSLINK_INJECTED_TAG);
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev);
@@ -542,14 +612,24 @@ impl InputInjector for MacInjector {
                     x: (cur.x + dx as f64).clamp(min_x, max_x),
                     y: (cur.y + dy as f64).clamp(min_y, max_y),
                 };
-                let is_left_held = self.pressed_buttons.lock().contains(&MouseButton::Left);
-                let ev_type = if is_left_held {
-                    K_CG_EVENT_LEFT_MOUSE_DRAGGED
-                } else {
-                    K_CG_EVENT_MOUSE_MOVED
+                let (ev_type, btn_num) = {
+                    let btns = self.pressed_buttons.lock();
+                    if btns.contains(&MouseButton::Left) {
+                        (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
+                    } else if btns.contains(&MouseButton::Right) {
+                        (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
+                    } else if btns.contains(&MouseButton::Middle) {
+                        (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 2)
+                    } else {
+                        (K_CG_EVENT_MOUSE_MOVED, 0)
+                    }
                 };
+                let flags = self.active_modifier_flags();
                 unsafe {
-                    Self::post_tagged(CGEventCreateMouseEvent(null_mut(), ev_type, pos, 0));
+                    Self::post_tagged_with_flags(
+                        CGEventCreateMouseEvent(null_mut(), ev_type, pos, btn_num),
+                        flags,
+                    );
                 }
                 Ok(())
             }
@@ -561,13 +641,12 @@ impl InputInjector for MacInjector {
                     y: screen.virtual_y as f64
                         + (norm_y.clamp(0.0, 1.0) as f64 * screen.virtual_height as f64),
                 };
+                let flags = self.active_modifier_flags();
                 unsafe {
-                    Self::post_tagged(CGEventCreateMouseEvent(
-                        null_mut(),
-                        K_CG_EVENT_MOUSE_MOVED,
-                        pos,
-                        0,
-                    ));
+                    Self::post_tagged_with_flags(
+                        CGEventCreateMouseEvent(null_mut(), K_CG_EVENT_MOUSE_MOVED, pos, 0),
+                        flags,
+                    );
                 }
                 Ok(())
             }
@@ -581,6 +660,29 @@ impl InputInjector for MacInjector {
                     }
                 }
                 let pos = Self::current_cursor_pos();
+                let click_state = {
+                    let mut tr = self.click_tracker.lock();
+                    if pressed {
+                        let now = Instant::now();
+                        let same_spot = (pos.x - tr.last_pos.x).hypot(pos.y - tr.last_pos.y) <= 6.0;
+                        let within_window = tr
+                            .last_time
+                            .map(|t| now.duration_since(t) <= Duration::from_millis(450))
+                            .unwrap_or(false);
+                        if tr.last_button == Some(button) && same_spot && within_window {
+                            tr.click_count = (tr.click_count % 3) + 1;
+                        } else {
+                            tr.click_count = 1;
+                        }
+                        tr.last_time = Some(now);
+                        tr.last_pos = pos;
+                        tr.last_button = Some(button);
+                        tr.click_count
+                    } else {
+                        tr.click_count.max(1)
+                    }
+                };
+
                 let (ev_type, btn_num) = match (button, pressed) {
                     (MouseButton::Left, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
                     (MouseButton::Left, false) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
@@ -593,23 +695,32 @@ impl InputInjector for MacInjector {
                     (MouseButton::Forward, true) => (K_CG_EVENT_OTHER_MOUSE_DOWN, 4),
                     (MouseButton::Forward, false) => (K_CG_EVENT_OTHER_MOUSE_UP, 4),
                 };
+                let flags = self.active_modifier_flags();
                 unsafe {
-                    Self::post_tagged(CGEventCreateMouseEvent(null_mut(), ev_type, pos, btn_num));
+                    let ev = CGEventCreateMouseEvent(null_mut(), ev_type, pos, btn_num);
+                    if !ev.is_null() {
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+                        Self::post_tagged_with_flags(ev, flags);
+                    }
                 }
                 Ok(())
             }
             InputEvent::MouseWheel { dx, dy } => {
                 let y_px = dy / 4;
                 let x_px = dx / 4;
+                let flags = self.active_modifier_flags();
                 unsafe {
-                    Self::post_tagged(CGEventCreateScrollWheelEvent2(
-                        null_mut(),
-                        K_CG_SCROLL_EVENT_UNIT_PIXEL,
-                        2,
-                        y_px,
-                        x_px,
-                        0,
-                    ));
+                    Self::post_tagged_with_flags(
+                        CGEventCreateScrollWheelEvent2(
+                            null_mut(),
+                            K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                            2,
+                            y_px,
+                            x_px,
+                            0,
+                        ),
+                        flags,
+                    );
                 }
                 Ok(())
             }
@@ -623,9 +734,13 @@ impl InputInjector for MacInjector {
                         g.remove(&mapped);
                     }
                 }
+                let flags = self.active_modifier_flags();
                 if let Some(vk) = mapped.to_macos_keycode() {
                     unsafe {
-                        Self::post_tagged(CGEventCreateKeyboardEvent(null_mut(), vk, pressed));
+                        Self::post_tagged_with_flags(
+                            CGEventCreateKeyboardEvent(null_mut(), vk, pressed),
+                            flags,
+                        );
                     }
                 }
                 Ok(())
@@ -686,5 +801,11 @@ pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
     Ok(Box::new(MacInjector {
         pressed_keys: Mutex::new(HashSet::new()),
         pressed_buttons: Mutex::new(HashSet::new()),
+        click_tracker: Mutex::new(ClickTracker {
+            last_time: None,
+            last_pos: CGPoint { x: 0.0, y: 0.0 },
+            last_button: None,
+            click_count: 1,
+        }),
     }))
 }

@@ -3,6 +3,10 @@ use crosslink_protocol::{Edge, ScreenInfo};
 use std::collections::HashMap;
 
 pub const HOST_NODE_ID: &str = "__host__";
+pub const GRID_MIN_X: i32 = -2;
+pub const GRID_MAX_X: i32 = 2;
+pub const GRID_MIN_Y: i32 = -1;
+pub const GRID_MAX_Y: i32 = 1;
 
 #[derive(Debug, Clone)]
 pub struct TopologyNode {
@@ -16,18 +20,38 @@ pub struct TopologyMap {
     nodes: HashMap<String, TopologyNode>,
 }
 
+fn in_bounds(pos: GridPos) -> bool {
+    pos.x >= GRID_MIN_X && pos.x <= GRID_MAX_X && pos.y >= GRID_MIN_Y && pos.y <= GRID_MAX_Y
+}
+
 impl TopologyMap {
     pub fn new(host_screen: ScreenInfo) -> Self {
+        Self::new_with_host_pos(host_screen, GridPos { x: 0, y: 0 })
+    }
+
+    pub fn new_with_host_pos(host_screen: ScreenInfo, host_pos: GridPos) -> Self {
+        let pos = if in_bounds(host_pos) {
+            host_pos
+        } else {
+            GridPos { x: 0, y: 0 }
+        };
         let mut map = Self::default();
         map.nodes.insert(
             HOST_NODE_ID.to_string(),
             TopologyNode {
                 device_id: HOST_NODE_ID.to_string(),
-                pos: GridPos { x: 0, y: 0 },
+                pos,
                 screen: host_screen,
             },
         );
         map
+    }
+
+    pub fn host_pos(&self) -> GridPos {
+        self.nodes
+            .get(HOST_NODE_ID)
+            .map(|n| n.pos)
+            .unwrap_or(GridPos { x: 0, y: 0 })
     }
 
     pub fn update_host_screen(&mut self, screen: ScreenInfo) {
@@ -43,9 +67,7 @@ impl TopologyMap {
         saved_pos: Option<GridPos>,
     ) -> GridPos {
         let pos = match saved_pos {
-            Some(p) if p != GridPos { x: 0, y: 0 } && !self.is_occupied_by_other(&device_id, p) => {
-                p
-            }
+            Some(p) if in_bounds(p) && !self.is_occupied_by_other(&device_id, p) => p,
             _ => self.find_open_slot(&device_id),
         };
         self.nodes.insert(
@@ -65,12 +87,17 @@ impl TopologyMap {
         }
     }
 
-    pub fn set_client_position(&mut self, device_id: &str, target: GridPos) -> Option<GridPos> {
-        if device_id == HOST_NODE_ID || target == (GridPos { x: 0, y: 0 }) {
+    /// Move ANY device (including `HOST_NODE_ID`) to `target` within the 5x3 grid.
+    /// If another device occupies `target`, their positions are swapped cleanly.
+    pub fn set_device_position(&mut self, device_id: &str, target: GridPos) -> Option<GridPos> {
+        if !in_bounds(target) {
             return None;
         }
         let current_pos = self.nodes.get(device_id)?.pos;
-        // If another peer occupies `target`, swap positions cleanly.
+        if current_pos == target {
+            return Some(target);
+        }
+
         let occupant = self
             .nodes
             .values()
@@ -86,6 +113,10 @@ impl TopologyMap {
             node.pos = target;
         }
         Some(target)
+    }
+
+    pub fn set_client_position(&mut self, device_id: &str, target: GridPos) -> Option<GridPos> {
+        self.set_device_position(device_id, target)
     }
 
     pub fn update_client_screen(&mut self, device_id: &str, screen: ScreenInfo) {
@@ -116,7 +147,6 @@ impl TopologyMap {
     pub fn all_positions(&self) -> HashMap<String, GridPos> {
         self.nodes
             .iter()
-            .filter(|(k, _)| k.as_str() != HOST_NODE_ID)
             .map(|(k, v)| (k.clone(), v.pos))
             .collect()
     }
@@ -128,22 +158,37 @@ impl TopologyMap {
     }
 
     fn find_open_slot(&self, device_id: &str) -> GridPos {
-        let candidates = [
-            GridPos { x: 1, y: 0 },
-            GridPos { x: -1, y: 0 },
-            GridPos { x: 0, y: -1 },
-            GridPos { x: 0, y: 1 },
-            GridPos { x: 2, y: 0 },
-            GridPos { x: -2, y: 0 },
-            GridPos { x: 1, y: -1 },
-            GridPos { x: -1, y: -1 },
+        let hp = self.host_pos();
+        let relative = [
+            (1, 0),
+            (-1, 0),
+            (0, -1),
+            (0, 1),
+            (2, 0),
+            (-2, 0),
+            (1, -1),
+            (-1, -1),
+            (1, 1),
+            (-1, 1),
         ];
-        for c in candidates {
-            if !self.is_occupied_by_other(device_id, c) {
+        for (dx, dy) in relative {
+            let c = GridPos {
+                x: hp.x + dx,
+                y: hp.y + dy,
+            };
+            if in_bounds(c) && !self.is_occupied_by_other(device_id, c) {
                 return c;
             }
         }
-        GridPos { x: 1, y: 1 }
+        for y in GRID_MIN_Y..=GRID_MAX_Y {
+            for x in GRID_MIN_X..=GRID_MAX_X {
+                let c = GridPos { x, y };
+                if !self.is_occupied_by_other(device_id, c) {
+                    return c;
+                }
+            }
+        }
+        GridPos { x: 1, y: 0 }
     }
 }
 
@@ -219,7 +264,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn topology_neighbors_and_swapping() {
+    fn topology_neighbors_and_swapping_including_host() {
         let mut topo = TopologyMap::new(ScreenInfo::default());
         let p1 = topo.upsert_client("mac".into(), ScreenInfo::default(), None);
         assert_eq!(p1, GridPos { x: 1, y: 0 });
@@ -236,7 +281,7 @@ mod tests {
         );
 
         // Swap mac to Left; linux should automatically swap to Right.
-        topo.set_client_position("mac", GridPos { x: -1, y: 0 });
+        topo.set_device_position("mac", GridPos { x: -1, y: 0 });
         assert_eq!(
             topo.neighbor_of(HOST_NODE_ID, Edge::Left).unwrap().device_id,
             "mac"
@@ -245,14 +290,24 @@ mod tests {
             topo.neighbor_of(HOST_NODE_ID, Edge::Right).unwrap().device_id,
             "linux"
         );
+
+        // Move Host onto mac's slot (-1, 0): Host and mac swap cleanly!
+        topo.set_device_position(HOST_NODE_ID, GridPos { x: -1, y: 0 });
+        assert_eq!(topo.host_pos(), GridPos { x: -1, y: 0 });
+        assert_eq!(
+            topo.neighbor_of(HOST_NODE_ID, Edge::Right).unwrap().device_id,
+            "mac"
+        );
+        assert_eq!(
+            topo.neighbor_of("mac", Edge::Right).unwrap().device_id,
+            "linux"
+        );
     }
 
     #[test]
     fn corner_dead_zone_prevents_accidental_close_button_switch() {
-        let screen = ScreenInfo::default(); // 1920x1080
-        // Top-right corner (1919, 10) should be ignored when dead-zone is 28px.
+        let screen = ScreenInfo::default();
         assert_eq!(detect_edge_hit(&screen, 1919, 10, 28), None);
-        // Middle of right edge (1919, 540) should trigger Right at ~0.5.
         let (edge, pos) = detect_edge_hit(&screen, 1919, 540, 28).unwrap();
         assert_eq!(edge, Edge::Right);
         assert!((pos - 0.5).abs() < 0.01);

@@ -33,6 +33,8 @@ pub enum NetError {
     Crypto(#[from] CryptoError),
     #[error("handshake timed out")]
     HandshakeTimeout,
+    #[error("检测到非 CrossLink 客户端（如 Synergy/Barrier 或 TLS 代理）连接到此端口，请在「精工调校」更换监听端口")]
+    UnexpectedTlsClient,
     #[error("connection rejected by remote host: {0}")]
     Rejected(String),
     #[error("invalid transfer path: {0}")]
@@ -57,6 +59,10 @@ async fn read_plain_frame<T: for<'de> Deserialize<'de>>(
 ) -> Result<T, NetError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
+    // Detect TLS ClientHello record header (0x16 0x03 ...) from Synergy/Barrier or TLS proxies.
+    if len_buf[0] == 0x16 && len_buf[1] == 0x03 {
+        return Err(NetError::UnexpectedTlsClient);
+    }
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME_SIZE {
         return Err(ProtocolError::FrameTooLarge(len).into());

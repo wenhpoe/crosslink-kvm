@@ -19,11 +19,8 @@ jobs:
             args: ""
             rust_target: ""
           - platform: macos-latest
-            args: "--target aarch64-apple-darwin"
-            rust_target: "aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
-            rust_target: "x86_64-apple-darwin"
+            args: "--target universal-apple-darwin"
+            rust_target: "aarch64-apple-darwin,x86_64-apple-darwin"
           - platform: ubuntu-22.04
             args: ""
             rust_target: ""
@@ -74,10 +71,10 @@ jobs:
           releaseBody: |
             ## CrossLink KVM v__VERSION__
 
-            跨平台局域网键鼠共享、双向剪贴板同步与独立通道加密文件互传工具。
-
-            - 支持 **Windows (.exe / .msi)**、**macOS (Apple Silicon & Intel .dmg)**、**Linux (.AppImage / .deb)**
-            - 已内置数字签名 `latest.json`，已安装的桌面端可自动检测并一键升级重启。
+            - 支持在主控端与被控端自由指针拖拽（及轻点选定换位）所有屏幕位置（含主控本机）
+            - 主控端实时向所有被控端同步 2D 拓扑位置与焦点状态，被控端可见主控端方位并可反向调整
+            - 修复 macOS 修饰键组合键（`CGEventSetFlags`）、双击/三击（`clickState`）及 Mac 主控端修饰键转发
+            - 补齐外部 TLS 误连端口中文提示与 Universal macOS（Apple Silicon + Intel）原生安装包
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

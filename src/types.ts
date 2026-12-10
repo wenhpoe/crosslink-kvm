@@ -36,6 +36,19 @@ export interface ConnectedPeerInfo {
   is_focused: boolean;
 }
 
+export interface TopologyDeviceSnapshot {
+  device_id: string;
+  device_name: string;
+  os: OsKind;
+  ip: string;
+  fingerprint: string;
+  screen: ScreenInfo;
+  grid_x: number;
+  grid_y: number;
+  is_host: boolean;
+  rtt_ms: number | null;
+}
+
 export interface DiscoveredPeerInfo {
   device_id: string;
   device_name: string;
@@ -122,6 +135,7 @@ export interface EngineSnapshot {
   client_connected_host: string | null;
   client_status_message: string;
   peers: ConnectedPeerInfo[];
+  topology_devices: TopologyDeviceSnapshot[];
   discovered: DiscoveredPeerInfo[];
   transfers: TransferProgress[];
   clipboard_history: ClipboardHistoryEntry[];

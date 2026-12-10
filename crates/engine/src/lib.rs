@@ -23,7 +23,7 @@ use crosslink_net::transfer::{
 use crosslink_net::{accept_handshake, connect_handshake};
 use crosslink_protocol::{
     ChannelKind, ClipboardPayload, ControlMessage, DeviceIdentity, DeviceRole, DiscoveryBeacon,
-    Edge, InputEvent, OsKind, ScreenInfo, PROTOCOL_VERSION,
+    Edge, InputEvent, OsKind, ScreenInfo, TopologyDeviceSnapshot, PROTOCOL_VERSION,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
@@ -87,6 +87,8 @@ struct RuntimeInner {
     client_host_device_id: Option<String>,
     client_status_message: String,
     client_is_focused: bool,
+    client_topology_devices: Vec<TopologyDeviceSnapshot>,
+    client_active_focus_id: Option<String>,
     client_control_tx: Option<mpsc::Sender<ControlMessage>>,
     client_bulk_tx: Option<mpsc::Sender<BulkSendJob>>,
     peers: HashMap<String, PeerHandle>,
@@ -113,7 +115,12 @@ impl KvmEngine {
         let config = AppConfig::load_or_create();
         let local_screen = get_screen_info();
         let local_fingerprint = compute_fingerprint(&config.device_id);
-        let topology = TopologyMap::new(local_screen.clone());
+        let saved_host_pos = config
+            .peer_positions
+            .get(HOST_NODE_ID)
+            .copied()
+            .unwrap_or(GridPos { x: 0, y: 0 });
+        let topology = TopologyMap::new_with_host_pos(local_screen.clone(), saved_host_pos);
 
         let cb_opts = ClipboardOptions {
             sync_text: config.clipboard_sync_text,
@@ -135,6 +142,8 @@ impl KvmEngine {
             client_host_device_id: None,
             client_status_message: "未连接".to_string(),
             client_is_focused: false,
+            client_topology_devices: Vec::new(),
+            client_active_focus_id: None,
             client_control_tx: None,
             client_bulk_tx: None,
             peers: HashMap::new(),
@@ -222,6 +231,7 @@ impl KvmEngine {
         };
 
         let g = self.inner.read();
+        let local_ip = local_lan_ipv4();
         let (active_id, active_name) = match g.role {
             DeviceRole::Host => match &g.active_target {
                 ActiveTarget::Local => (g.config.device_id.clone(), g.config.device_name.clone()),
@@ -232,7 +242,23 @@ impl KvmEngine {
                 } => (device_id.clone(), device_name.clone()),
             },
             DeviceRole::Client => {
-                if g.client_is_focused {
+                if let Some(ref focused_id) = g.client_active_focus_id {
+                    let focused_name = g
+                        .client_topology_devices
+                        .iter()
+                        .find(|d| &d.device_id == focused_id)
+                        .map(|d| d.device_name.clone())
+                        .unwrap_or_else(|| {
+                            if focused_id == &g.config.device_id {
+                                g.config.device_name.clone()
+                            } else {
+                                g.client_connected_host
+                                    .clone()
+                                    .unwrap_or_else(|| "主控端".into())
+                            }
+                        });
+                    (focused_id.clone(), focused_name)
+                } else if g.client_is_focused {
                     (g.config.device_id.clone(), g.config.device_name.clone())
                 } else {
                     (
@@ -277,6 +303,28 @@ impl KvmEngine {
             .collect();
         peers.sort_by(|a, b| a.device_name.cmp(&b.device_name));
 
+        let topology_devices: Vec<TopologyDeviceSnapshot> = match g.role {
+            DeviceRole::Host => Self::build_host_topology_devices(&g, &local_ip),
+            DeviceRole::Client if !g.client_topology_devices.is_empty() => {
+                g.client_topology_devices.clone()
+            }
+            _ => {
+                let hp = g.topology.host_pos();
+                vec![TopologyDeviceSnapshot {
+                    device_id: g.config.device_id.clone(),
+                    device_name: g.config.device_name.clone(),
+                    os: OsKind::current(),
+                    ip: local_ip.clone(),
+                    fingerprint: g.local_fingerprint.clone(),
+                    screen: g.local_screen.clone(),
+                    grid_x: hp.x,
+                    grid_y: hp.y,
+                    is_host: g.role != DeviceRole::Client,
+                    rtt_ms: None,
+                }]
+            }
+        };
+
         let mut transfers: Vec<TransferProgress> = g.transfers.values().cloned().collect();
         transfers.reverse();
 
@@ -286,7 +334,7 @@ impl KvmEngine {
             local_device_id: g.config.device_id.clone(),
             local_device_name: g.config.device_name.clone(),
             local_os: OsKind::current(),
-            local_ip: local_lan_ipv4(),
+            local_ip,
             local_fingerprint: g.local_fingerprint.clone(),
             local_screen: g.local_screen.clone(),
             active_focus_device_id: active_id,
@@ -294,12 +342,80 @@ impl KvmEngine {
             client_connected_host: g.client_connected_host.clone(),
             client_status_message: g.client_status_message.clone(),
             peers,
+            topology_devices,
             discovered,
             transfers,
             clipboard_history: g.clipboard_history.iter().cloned().collect(),
             logs: g.logs.iter().cloned().collect(),
             diagnostics: check_platform_diagnostics(),
             config: g.config.clone(),
+        }
+    }
+
+    fn build_host_topology_devices(
+        g: &RuntimeInner,
+        local_ip: &str,
+    ) -> Vec<TopologyDeviceSnapshot> {
+        let hp = g.topology.host_pos();
+        let mut list = Vec::with_capacity(1 + g.peers.len());
+        list.push(TopologyDeviceSnapshot {
+            device_id: g.config.device_id.clone(),
+            device_name: g.config.device_name.clone(),
+            os: OsKind::current(),
+            ip: local_ip.to_string(),
+            fingerprint: g.local_fingerprint.clone(),
+            screen: g.local_screen.clone(),
+            grid_x: hp.x,
+            grid_y: hp.y,
+            is_host: true,
+            rtt_ms: None,
+        });
+        for p in g.peers.values() {
+            let pos = g
+                .topology
+                .get(&p.identity.device_id)
+                .map(|n| n.pos)
+                .unwrap_or(GridPos { x: 1, y: 0 });
+            list.push(TopologyDeviceSnapshot {
+                device_id: p.identity.device_id.clone(),
+                device_name: p.identity.device_name.clone(),
+                os: p.identity.os,
+                ip: p.ip.clone(),
+                fingerprint: p.identity.fingerprint.clone(),
+                screen: p.screen.clone(),
+                grid_x: pos.x,
+                grid_y: pos.y,
+                is_host: false,
+                rtt_ms: p.rtt_ms,
+            });
+        }
+        list
+    }
+
+    fn broadcast_topology_sync(&self) {
+        let (msg, senders) = {
+            let g = self.inner.read();
+            if g.role != DeviceRole::Host || g.peers.is_empty() {
+                return;
+            }
+            let local_ip = local_lan_ipv4();
+            let devices = Self::build_host_topology_devices(&g, &local_ip);
+            let active_focus_device_id = match &g.active_target {
+                ActiveTarget::Local => g.config.device_id.clone(),
+                ActiveTarget::Remote { device_id, .. } => device_id.clone(),
+            };
+            let senders: Vec<mpsc::Sender<ControlMessage>> =
+                g.peers.values().map(|p| p.control_tx.clone()).collect();
+            (
+                ControlMessage::TopologySync {
+                    devices,
+                    active_focus_device_id,
+                },
+                senders,
+            )
+        };
+        for tx in senders {
+            let _ = tx.try_send(msg.clone());
         }
     }
 
@@ -382,11 +498,19 @@ impl KvmEngine {
                 let _ = peer.shutdown_tx.send(true);
             }
             let host_screen = g.local_screen.clone();
-            g.topology = TopologyMap::new(host_screen);
+            let saved_host_pos = g
+                .config
+                .peer_positions
+                .get(HOST_NODE_ID)
+                .copied()
+                .unwrap_or(GridPos { x: 0, y: 0 });
+            g.topology = TopologyMap::new_with_host_pos(host_screen, saved_host_pos);
             g.active_target = ActiveTarget::Local;
             g.client_connected_host = None;
             g.client_host_device_id = None;
             g.client_is_focused = false;
+            g.client_topology_devices.clear();
+            g.client_active_focus_id = None;
             g.client_control_tx = None;
             g.client_bulk_tx = None;
             g.client_status_message = "已停止".to_string();
@@ -419,7 +543,13 @@ impl KvmEngine {
             g.role = DeviceRole::Host;
             g.paused = false;
             g.local_screen = local_screen.clone();
-            g.topology = TopologyMap::new(local_screen);
+            let saved_host_pos = g
+                .config
+                .peer_positions
+                .get(HOST_NODE_ID)
+                .copied()
+                .unwrap_or(GridPos { x: 0, y: 0 });
+            g.topology = TopologyMap::new_with_host_pos(local_screen, saved_host_pos);
             g.active_target = ActiveTarget::Local;
             g.capture_handle = Some(capture_arc.clone());
             g.session_shutdown = Some(shutdown_tx);
@@ -558,6 +688,7 @@ impl KvmEngine {
                         conn.peer_screen.virtual_height
                     ),
                 );
+                self.broadcast_topology_sync();
                 self.emit_snapshot().await;
 
                 // Writer task
@@ -707,6 +838,7 @@ impl KvmEngine {
                     }
                     g.topology.update_client_screen(peer_id, screen);
                 }
+                self.broadcast_topology_sync();
                 self.emit_snapshot().await;
             }
             ControlMessage::Pong { timestamp_ms } => {
@@ -772,6 +904,15 @@ impl KvmEngine {
                         .await;
                 }
             }
+            ControlMessage::RequestMoveDevice {
+                device_id,
+                grid_x,
+                grid_y,
+            } => {
+                let _ = self
+                    .set_peer_position(device_id, GridPos { x: grid_x, y: grid_y })
+                    .await;
+            }
             ControlMessage::Disconnect { reason } => {
                 self.push_log("info", format!("{peer_name} 主动断开: {reason}"));
             }
@@ -805,6 +946,7 @@ impl KvmEngine {
         } else {
             self.push_log("info", format!("设备已断开: {peer_name}"));
         }
+        self.broadcast_topology_sync();
         self.emit_snapshot().await;
     }
 
@@ -839,6 +981,7 @@ impl KvmEngine {
                     let _ = tx.try_send(ControlMessage::Leave);
                 }
                 self.push_log("warn", "触发紧急解锁快捷键 (Ctrl+Alt+Esc)，焦点已返回本机");
+                self.broadcast_topology_sync();
                 rt.spawn({
                     let eng = self.clone();
                     async move {
@@ -922,6 +1065,7 @@ impl KvmEngine {
                 });
                 capture.enter_remote_mode(anchor_x, anchor_y);
                 debug!("Switched cursor focus to remote peer {}", target.1);
+                self.broadcast_topology_sync();
 
                 rt.spawn({
                     let eng = self.clone();
@@ -1095,6 +1239,7 @@ impl KvmEngine {
                             normalized_pos: norm_pos,
                         });
                     }
+                    self.broadcast_topology_sync();
                     rt.spawn({
                         let eng = self.clone();
                         async move {
@@ -1322,6 +1467,8 @@ impl KvmEngine {
                             let mut g = eng.inner.write();
                             g.client_connected_host = None;
                             g.client_is_focused = false;
+                            g.client_topology_devices.clear();
+                            g.client_active_focus_id = None;
                             g.client_control_tx = None;
                             g.client_bulk_tx = None;
                             if g.role == DeviceRole::Client {
@@ -1365,6 +1512,18 @@ impl KvmEngine {
         injector: &Arc<Box<dyn crosslink_input::InputInjector>>,
     ) {
         match msg {
+            ControlMessage::TopologySync {
+                devices,
+                active_focus_device_id,
+            } => {
+                {
+                    let mut g = self.inner.write();
+                    g.client_is_focused = active_focus_device_id == g.config.device_id;
+                    g.client_topology_devices = devices;
+                    g.client_active_focus_id = Some(active_focus_device_id);
+                }
+                self.emit_snapshot().await;
+            }
             ControlMessage::Enter {
                 edge,
                 normalized_pos,
@@ -1788,6 +1947,7 @@ impl KvmEngine {
             let _ = tx.send(ControlMessage::Leave).await;
         }
         self.push_log("info", "已手动将焦点释放回本机");
+        self.broadcast_topology_sync();
         self.emit_snapshot().await;
     }
 
@@ -1796,15 +1956,39 @@ impl KvmEngine {
         device_id: String,
         pos: GridPos,
     ) -> Result<(), String> {
+        let role = self.inner.read().role;
+        if role == DeviceRole::Client {
+            let tx = self
+                .inner
+                .read()
+                .client_control_tx
+                .clone()
+                .ok_or_else(|| "尚未连接到主控端".to_string())?;
+            tx.send(ControlMessage::RequestMoveDevice {
+                device_id,
+                grid_x: pos.x,
+                grid_y: pos.y,
+            })
+            .await
+            .map_err(|_| "同步布局请求发送失败".to_string())?;
+            return Ok(());
+        }
+
         {
             let mut g = self.inner.write();
-            if g.topology.set_client_position(&device_id, pos).is_none() {
-                return Err("无法移动到该位置（不能覆盖本机中心格）".to_string());
+            let resolved_id = if device_id == g.config.device_id || device_id == HOST_NODE_ID {
+                HOST_NODE_ID.to_string()
+            } else {
+                device_id.clone()
+            };
+            if g.topology.set_device_position(&resolved_id, pos).is_none() {
+                return Err("目标位置超出 5×3 网格范围".to_string());
             }
             g.config.peer_positions = g.topology.all_positions();
             let _ = g.config.save();
         }
-        self.push_log("info", format!("已调整设备屏幕位置至 ({}, {})", pos.x, pos.y));
+        self.broadcast_topology_sync();
+        self.push_log("info", format!("已调整屏幕拓扑位置至 ({}, {})", pos.x, pos.y));
         self.emit_snapshot().await;
         Ok(())
     }

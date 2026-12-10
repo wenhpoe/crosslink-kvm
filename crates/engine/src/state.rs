@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, GridPos};
 use crosslink_input::PlatformDiagnostics;
 use crosslink_net::transfer::TransferProgress;
-use crosslink_protocol::{DeviceRole, OsKind, ScreenInfo};
+use crosslink_protocol::{DeviceRole, OsKind, ScreenInfo, TopologyDeviceSnapshot};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +72,7 @@ pub struct EngineSnapshot {
     pub client_connected_host: Option<String>,
     pub client_status_message: String,
     pub peers: Vec<ConnectedPeerInfo>,
+    pub topology_devices: Vec<TopologyDeviceSnapshot>,
     pub discovered: Vec<DiscoveredPeerInfo>,
     pub transfers: Vec<TransferProgress>,
     pub clipboard_history: Vec<ClipboardHistoryEntry>,
