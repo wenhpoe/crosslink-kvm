@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CrossLink KVM",
+  "version": "0.1.0",
+  "identifier": "dev.crosslink.kvm",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "CrossLink KVM",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 980,
+        "minHeight": 680,
+        "resizable": true,
+        "center": true,
+        "backgroundColor": "#e8e5de",
+        "theme": "Light"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEYwN0I2RTkzMDYzRDczQTEKUldTaGN6MEdrMjU3OEZkV3dSZlRWVEtHSndRcVNCQ1orZFRqWG0xUTQwWTd3L3BjVmNEVGtoMmsK",
+      "endpoints": [
+        "https://github.com/wenhpoe/crosslink-kvm/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}

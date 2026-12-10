@@ -1,0 +1,352 @@
+import React, { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowDownCircle,
+  CheckCircle2,
+  Moon,
+  RefreshCw,
+  Save,
+  Sun,
+} from "lucide-react";
+import { AppConfig, EngineSnapshot } from "../types";
+import { AutoUpdaterState } from "../hooks/useAutoUpdater";
+import { SpotlightCard } from "./SpotlightCard";
+import { ToggleSwitch } from "./ToggleSwitch";
+
+interface Props {
+  snapshot: EngineSnapshot;
+  theme: "light" | "dark";
+  updater: AutoUpdaterState;
+  onToggleTheme: () => void;
+  onSaveConfig: (cfg: AppConfig) => void;
+}
+
+export const SettingsTab: React.FC<Props> = ({
+  snapshot,
+  theme,
+  updater,
+  onToggleTheme,
+  onSaveConfig,
+}) => {
+  const [draft, setDraft] = useState<AppConfig>(snapshot.config);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setDraft(snapshot.config);
+  }, [snapshot.config]);
+
+  const handleSave = () => {
+    onSaveConfig(draft);
+    setSavedNotice(true);
+    setTimeout(() => setSavedNotice(false), 1800);
+  };
+
+  return (
+    <div className="bento-container">
+      <div className="bottom-bento" style={{ alignItems: "start" }}>
+        {/* Left: Calibration & Preferences */}
+        <SpotlightCard delay={0}>
+          <div className="panel-head">
+            <div>
+              <div className="panel-eyebrow">CALIBRATION // PREFERENCES</div>
+              <h2 className="panel-title">精工调校与边缘穿越参数</h2>
+              <p className="panel-desc">微调驻留延迟、角落防误触保护区、主题与跨系统按键映射</p>
+            </div>
+            <button className="key-btn key-btn-orange key-btn-sm" onClick={handleSave}>
+              {savedNotice ? <CheckCircle2 size={13.5} /> : <Save size={13.5} />}
+              {savedNotice ? "已保存" : "保存参数"}
+            </button>
+          </div>
+
+          <div className="form-grid">
+            <div className="field">
+              <label>本机显示名称</label>
+              <input
+                className="recess-input"
+                value={draft.device_name}
+                onChange={(e) => setDraft({ ...draft, device_name: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>主控监听端口 (TCP)</label>
+              <input
+                className="recess-input mono"
+                type="number"
+                min={1024}
+                max={65535}
+                value={draft.port}
+                onChange={(e) =>
+                  setDraft({ ...draft, port: Number(e.target.value) || 24800 })
+                }
+              />
+            </div>
+            <div className="field">
+              <label>边缘驻留延迟（毫秒）</label>
+              <input
+                className="recess-input mono"
+                type="number"
+                min={0}
+                max={500}
+                value={draft.edge_switch_delay_ms}
+                onChange={(e) =>
+                  setDraft({ ...draft, edge_switch_delay_ms: Number(e.target.value) || 0 })
+                }
+              />
+            </div>
+            <div className="field">
+              <label>四角关闭按钮防误触死区（px）</label>
+              <input
+                className="recess-input mono"
+                type="number"
+                min={0}
+                max={200}
+                value={draft.corner_dead_zone_px}
+                onChange={(e) =>
+                  setDraft({ ...draft, corner_dead_zone_px: Number(e.target.value) || 0 })
+                }
+              />
+            </div>
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label>默认文件接收目录</label>
+              <input
+                className="recess-input mono"
+                value={draft.receive_dir}
+                onChange={(e) => setDraft({ ...draft, receive_dir: e.target.value })}
+              />
+            </div>
+          </div>
+
+          <div style={{ marginTop: 14 }}>
+            <div className="switch-row">
+              <div>
+                <div style={{ fontWeight: 650 }}>机身外观主题（暖铝浅色 / 钛灰深色）</div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                  当前：{theme === "light" ? "暖阳极氧化铝 · 浅色" : "深炭黑钛金 · 深色"}，同步切换系统标题栏
+                </div>
+              </div>
+              <button className="key-btn key-btn-sm" onClick={onToggleTheme}>
+                {theme === "light" ? <Moon size={13} /> : <Sun size={13} />}
+                {theme === "light" ? "切至深色" : "切至浅色"}
+              </button>
+            </div>
+
+            <div className="switch-row">
+              <div>
+                <div style={{ fontWeight: 650 }}>启动时自动检测软件更新</div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                  后台静默比对 GitHub Releases 最新签名版本
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={draft.auto_check_updates}
+                ariaLabel="启动时自动检测更新"
+                onChange={(next) => {
+                  const updated = { ...draft, auto_check_updates: next };
+                  setDraft(updated);
+                  onSaveConfig(updated);
+                }}
+              />
+            </div>
+
+            <div className="switch-row">
+              <div>
+                <div style={{ fontWeight: 650 }}>macOS ↔ Windows/Linux 互换 Ctrl / Cmd</div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                  跨系统复制粘贴自动保持肌肉记忆
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={draft.swap_ctrl_meta_for_macos}
+                ariaLabel="互换 Ctrl 与 Cmd"
+                onChange={(next) => setDraft({ ...draft, swap_ctrl_meta_for_macos: next })}
+              />
+            </div>
+
+            <div className="switch-row">
+              <div>
+                <div style={{ fontWeight: 650 }}>关闭窗口时最小化至系统托盘</div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                  后台静默运行，随时从右下角托盘唤出或退出
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={draft.minimize_to_tray_on_close}
+                ariaLabel="最小化到托盘"
+                onChange={(next) => setDraft({ ...draft, minimize_to_tray_on_close: next })}
+              />
+            </div>
+          </div>
+        </SpotlightCard>
+
+        {/* Right: Auto-Updater + Diagnostics + OLED System Log */}
+        <div className="side-deck">
+          {/* Software Auto-Update Module */}
+          <SpotlightCard delay={0.04}>
+            <div className="panel-head" style={{ marginBottom: 12 }}>
+              <div>
+                <div className="panel-eyebrow">OTA UPDATER // GITHUB RELEASES</div>
+                <h2 className="panel-title">版本与自动更新</h2>
+              </div>
+              <span className="tag-chip mono">v{updater.currentVersion}</span>
+            </div>
+
+            <div className="tactile-row" style={{ marginBottom: 10 }}>
+              <div>
+                <div style={{ fontWeight: 650, fontSize: 12.5 }}>
+                  {updater.status === "checking"
+                    ? "正在连接 GitHub 检测最新版本..."
+                    : updater.status === "available" && updater.availableUpdate
+                    ? `发现新版本 v${updater.availableUpdate.version}`
+                    : updater.status === "downloading"
+                    ? `正在下载更新包 (${updater.downloadProgress}%)`
+                    : updater.status === "installing"
+                    ? "校验签名并安装中，即将重启..."
+                    : updater.status === "up-to-date"
+                    ? "当前已是最新版本"
+                    : updater.status === "error"
+                    ? "检测更新失败"
+                    : "已接入自动签名更新通道"}
+                </div>
+                <div style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 2 }}>
+                  源：wenhpoe/crosslink-kvm
+                  {updater.lastCheckedAt ? ` · 上次检测 ${updater.lastCheckedAt}` : ""}
+                </div>
+              </div>
+
+              {updater.status === "available" ? (
+                <button
+                  className="key-btn key-btn-orange key-btn-sm"
+                  onClick={() => updater.setModalOpen(true)}
+                >
+                  <ArrowDownCircle size={13} /> 立即更新
+                </button>
+              ) : (
+                <button
+                  className="key-btn key-btn-sm"
+                  disabled={
+                    updater.status === "checking" ||
+                    updater.status === "downloading" ||
+                    updater.status === "installing"
+                  }
+                  onClick={() => updater.checkForUpdate(false)}
+                >
+                  <RefreshCw size={12.5} /> 检查更新
+                </button>
+              )}
+            </div>
+
+            {(updater.status === "downloading" || updater.status === "installing") && (
+              <div className="meter-track" style={{ marginBottom: 8 }}>
+                <div
+                  className="meter-fill"
+                  style={{ width: `${updater.downloadProgress}%` }}
+                />
+              </div>
+            )}
+
+            {updater.error && (
+              <div className="warn-callout">
+                <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>{updater.error}</span>
+              </div>
+            )}
+          </SpotlightCard>
+
+          <SpotlightCard delay={0.07}>
+            <div className="panel-head">
+              <div>
+                <div className="panel-eyebrow">DIAGNOSTICS // SECURITY</div>
+                <h2 className="panel-title">系统驱动与安全指纹</h2>
+              </div>
+              <div style={{ display: "flex", gap: 5 }}>
+                <span className={`tag-chip ${snapshot.diagnostics.capture_ready ? "ok" : ""}`}>
+                  捕获:{snapshot.diagnostics.capture_ready ? "OK" : "NO"}
+                </span>
+                <span className={`tag-chip ${snapshot.diagnostics.inject_ready ? "ok" : ""}`}>
+                  注入:{snapshot.diagnostics.inject_ready ? "OK" : "NO"}
+                </span>
+              </div>
+            </div>
+
+            <div className="list-stack" style={{ marginBottom: 12 }}>
+              <div className="tactile-row">
+                <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>运行平台</span>
+                <span className="mono" style={{ fontWeight: 650 }}>
+                  {snapshot.diagnostics.os.toUpperCase()} · {snapshot.diagnostics.display_server}
+                </span>
+              </div>
+              <div className="tactile-row">
+                <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>设备指纹</span>
+                <span className="mono" style={{ fontWeight: 650 }}>
+                  {snapshot.local_fingerprint}
+                </span>
+              </div>
+            </div>
+
+            {snapshot.diagnostics.warnings.length > 0 ? (
+              <div className="list-stack">
+                {snapshot.diagnostics.warnings.map((w, i) => (
+                  <div key={i} className="warn-callout">
+                    <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                    <span>{w}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 7,
+                  color: "var(--signal-green)",
+                  fontWeight: 600,
+                  fontSize: 12.5,
+                }}
+              >
+                <CheckCircle2 size={15} /> 全部系统底层权限就绪
+              </div>
+            )}
+          </SpotlightCard>
+
+          <SpotlightCard delay={0.11}>
+            <div className="panel-head" style={{ marginBottom: 10 }}>
+              <div>
+                <div className="panel-eyebrow">ENGINE TELEMETRY</div>
+                <h2 className="panel-title">实时运行日志</h2>
+              </div>
+              <span className="tag-chip">{snapshot.logs.length} 条</span>
+            </div>
+            <div className="oled-log">
+              {snapshot.logs.length === 0 ? (
+                <div style={{ color: "#71717a" }}>暂无运行日志</div>
+              ) : (
+                snapshot.logs
+                  .slice()
+                  .reverse()
+                  .map((log, i) => (
+                    <div key={i}>
+                      <span style={{ color: "#71717a" }}>[{log.timestamp}]</span>{" "}
+                      <span
+                        style={{
+                          color:
+                            log.level === "error"
+                              ? "#f87171"
+                              : log.level === "warn"
+                              ? "#fbbf24"
+                              : "#ea4c1d",
+                          fontWeight: 650,
+                        }}
+                      >
+                        {log.level.toUpperCase()}
+                      </span>{" "}
+                      <span>{log.message}</span>
+                    </div>
+                  ))
+              )}
+            </div>
+          </SpotlightCard>
+        </div>
+      </div>
+    </div>
+  );
+};

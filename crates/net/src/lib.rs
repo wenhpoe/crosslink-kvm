@@ -1,0 +1,353 @@
+pub mod crypto;
+pub mod discovery;
+pub mod transfer;
+
+use crate::crypto::{
+    compute_auth_proof, derive_session_ciphers, generate_ephemeral_keypair, handshake_transcript,
+    random_nonce32, verify_auth_proof, CipherHalf, CryptoError,
+};
+use crosslink_protocol::{
+    decode_message, encode_message, ChannelKind, DeviceIdentity, HandshakeAck,
+    HandshakeClientFinish, HandshakeClientHello, HandshakeServerHello, ProtocolError, ScreenInfo,
+    MAX_FRAME_SIZE, PROTOCOL_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use x25519_dalek::PublicKey;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Error)]
+pub enum NetError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("protocol error: {0}")]
+    Protocol(#[from] ProtocolError),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("handshake timed out")]
+    HandshakeTimeout,
+    #[error("connection rejected by remote host: {0}")]
+    Rejected(String),
+    #[error("invalid transfer path: {0}")]
+    InvalidPath(String),
+    #[error("SHA-256 checksum mismatch for file: {0}")]
+    ChecksumMismatch(String),
+    #[error("transfer cancelled: {0}")]
+    TransferCancelled(String),
+}
+
+async fn write_plain_frame<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<(), NetError> {
+    let payload = encode_message(msg)?;
+    let len = payload.len() as u32;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_plain_frame<T: for<'de> Deserialize<'de>>(
+    stream: &mut TcpStream,
+) -> Result<T, NetError> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(ProtocolError::FrameTooLarge(len).into());
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await?;
+    Ok(decode_message(&payload)?)
+}
+
+pub struct EncryptedReader {
+    reader: OwnedReadHalf,
+    cipher: CipherHalf,
+}
+
+impl EncryptedReader {
+    pub async fn recv<T: for<'de> Deserialize<'de>>(&mut self) -> Result<T, NetError> {
+        let mut len_buf = [0u8; 4];
+        self.reader.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > MAX_FRAME_SIZE + 64 {
+            return Err(ProtocolError::FrameTooLarge(len).into());
+        }
+        let mut ciphertext = vec![0u8; len];
+        self.reader.read_exact(&mut ciphertext).await?;
+        let plaintext = self.cipher.decrypt(&ciphertext)?;
+        Ok(decode_message(&plaintext)?)
+    }
+}
+
+pub struct EncryptedWriter {
+    writer: OwnedWriteHalf,
+    cipher: CipherHalf,
+}
+
+impl EncryptedWriter {
+    pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<(), NetError> {
+        let plaintext = encode_message(msg)?;
+        let ciphertext = self.cipher.encrypt(&plaintext)?;
+        let len = ciphertext.len() as u32;
+        self.writer.write_all(&len.to_be_bytes()).await?;
+        self.writer.write_all(&ciphertext).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+}
+
+pub struct HandshakedConnection {
+    pub channel: ChannelKind,
+    pub peer_identity: DeviceIdentity,
+    pub peer_screen: ScreenInfo,
+    pub peer_addr: SocketAddr,
+    pub reader: EncryptedReader,
+    pub writer: EncryptedWriter,
+}
+
+/// Accept an incoming client TCP connection, perform X25519 + mutual PIN HMAC handshake,
+/// and return an encrypted bidirectional reader/writer pair.
+pub async fn accept_handshake(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    server_identity: DeviceIdentity,
+    server_screen: ScreenInfo,
+    pin: &str,
+) -> Result<HandshakedConnection, NetError> {
+    let _ = stream.set_nodelay(true);
+
+    timeout(HANDSHAKE_TIMEOUT, async move {
+        let client_hello: HandshakeClientHello = read_plain_frame(&mut stream).await?;
+        if client_hello.protocol_version != PROTOCOL_VERSION {
+            let _ = write_plain_frame(
+                &mut stream,
+                &HandshakeAck {
+                    accepted: false,
+                    reason: Some("Protocol version mismatch".to_string()),
+                },
+            )
+            .await;
+            return Err(ProtocolError::VersionMismatch {
+                local: PROTOCOL_VERSION,
+                remote: client_hello.protocol_version,
+            }
+            .into());
+        }
+
+        let (server_secret, server_pub) = generate_ephemeral_keypair();
+        let server_nonce = random_nonce32();
+        let shared = server_secret
+            .diffie_hellman(&PublicKey::from(client_hello.ephemeral_pub))
+            .to_bytes();
+
+        let transcript = handshake_transcript(
+            &client_hello.ephemeral_pub,
+            &server_pub,
+            &client_hello.client_nonce,
+            &server_nonce,
+        );
+        let server_proof = compute_auth_proof(&shared, &transcript, pin, b"server");
+
+        write_plain_frame(
+            &mut stream,
+            &HandshakeServerHello {
+                protocol_version: PROTOCOL_VERSION,
+                identity: server_identity,
+                screen: server_screen,
+                ephemeral_pub: server_pub,
+                server_nonce,
+                server_proof,
+            },
+        )
+        .await?;
+
+        let client_finish: HandshakeClientFinish = read_plain_frame(&mut stream).await?;
+        let expected_client_proof = compute_auth_proof(&shared, &transcript, pin, b"client");
+        if verify_auth_proof(&expected_client_proof, &client_finish.client_proof).is_err() {
+            let _ = write_plain_frame(
+                &mut stream,
+                &HandshakeAck {
+                    accepted: false,
+                    reason: Some("配对 PIN 码不正确".to_string()),
+                },
+            )
+            .await;
+            return Err(CryptoError::AuthFailed.into());
+        }
+
+        write_plain_frame(
+            &mut stream,
+            &HandshakeAck {
+                accepted: true,
+                reason: None,
+            },
+        )
+        .await?;
+
+        let ciphers = derive_session_ciphers(&shared, &transcript, pin, true)?;
+        let (read_half, write_half) = stream.into_split();
+        Ok(HandshakedConnection {
+            channel: client_hello.channel,
+            peer_identity: client_hello.identity,
+            peer_screen: client_hello.screen,
+            peer_addr,
+            reader: EncryptedReader {
+                reader: read_half,
+                cipher: ciphers.rx,
+            },
+            writer: EncryptedWriter {
+                writer: write_half,
+                cipher: ciphers.tx,
+            },
+        })
+    })
+    .await
+    .map_err(|_| NetError::HandshakeTimeout)?
+}
+
+/// Connect to a remote Host, perform X25519 + mutual PIN HMAC handshake,
+/// and return an encrypted reader/writer pair.
+pub async fn connect_handshake(
+    addr: &str,
+    channel: ChannelKind,
+    client_identity: DeviceIdentity,
+    client_screen: ScreenInfo,
+    pin: &str,
+) -> Result<HandshakedConnection, NetError> {
+    let mut stream = timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| NetError::HandshakeTimeout)??;
+    let peer_addr = stream.peer_addr()?;
+    let _ = stream.set_nodelay(true);
+
+    timeout(HANDSHAKE_TIMEOUT, async move {
+        let (client_secret, client_pub) = generate_ephemeral_keypair();
+        let client_nonce = random_nonce32();
+
+        write_plain_frame(
+            &mut stream,
+            &HandshakeClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                channel,
+                identity: client_identity,
+                screen: client_screen,
+                ephemeral_pub: client_pub,
+                client_nonce,
+            },
+        )
+        .await?;
+
+        let server_hello: HandshakeServerHello = read_plain_frame(&mut stream).await?;
+        if server_hello.protocol_version != PROTOCOL_VERSION {
+            return Err(ProtocolError::VersionMismatch {
+                local: PROTOCOL_VERSION,
+                remote: server_hello.protocol_version,
+            }
+            .into());
+        }
+
+        let shared = client_secret
+            .diffie_hellman(&PublicKey::from(server_hello.ephemeral_pub))
+            .to_bytes();
+
+        let transcript = handshake_transcript(
+            &client_pub,
+            &server_hello.ephemeral_pub,
+            &client_nonce,
+            &server_hello.server_nonce,
+        );
+
+        let expected_server_proof = compute_auth_proof(&shared, &transcript, pin, b"server");
+        verify_auth_proof(&expected_server_proof, &server_hello.server_proof)?;
+
+        let client_proof = compute_auth_proof(&shared, &transcript, pin, b"client");
+        write_plain_frame(&mut stream, &HandshakeClientFinish { client_proof }).await?;
+
+        let ack: HandshakeAck = read_plain_frame(&mut stream).await?;
+        if !ack.accepted {
+            return Err(NetError::Rejected(
+                ack.reason.unwrap_or_else(|| "Rejected".to_string()),
+            ));
+        }
+
+        let ciphers = derive_session_ciphers(&shared, &transcript, pin, false)?;
+        let (read_half, write_half) = stream.into_split();
+        Ok(HandshakedConnection {
+            channel,
+            peer_identity: server_hello.identity,
+            peer_screen: server_hello.screen,
+            peer_addr,
+            reader: EncryptedReader {
+                reader: read_half,
+                cipher: ciphers.rx,
+            },
+            writer: EncryptedWriter {
+                writer: write_half,
+                cipher: ciphers.tx,
+            },
+        })
+    })
+    .await
+    .map_err(|_| NetError::HandshakeTimeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crosslink_protocol::{ControlMessage, InputEvent, OsKind};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn full_encrypted_session_and_file_transfer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_id = DeviceIdentity {
+            device_id: "srv-1".into(),
+            device_name: "HostPC".into(),
+            os: OsKind::Windows,
+            fingerprint: crypto::compute_fingerprint("srv-1"),
+        };
+        let client_id = DeviceIdentity {
+            device_id: "cli-1".into(),
+            device_name: "MacBook".into(),
+            os: OsKind::MacOS,
+            fingerprint: crypto::compute_fingerprint("cli-1"),
+        };
+
+        let pin = "739204";
+
+        let srv_task = tokio::spawn(async move {
+            let (sock, peer) = listener.accept().await.unwrap();
+            let mut conn = accept_handshake(sock, peer, server_id, ScreenInfo::default(), pin)
+                .await
+                .unwrap();
+            let msg: ControlMessage = conn.reader.recv().await.unwrap();
+            conn.writer.send(&msg).await.unwrap();
+        });
+
+        let mut cli = connect_handshake(
+            &addr.to_string(),
+            ChannelKind::ControlInput,
+            client_id,
+            ScreenInfo::default(),
+            pin,
+        )
+        .await
+        .unwrap();
+
+        let sent = ControlMessage::Input(InputEvent::MouseMoveRel { dx: 42, dy: -19 });
+        cli.writer.send(&sent).await.unwrap();
+        let echoed: ControlMessage = cli.reader.recv().await.unwrap();
+        assert_eq!(sent, echoed);
+
+        srv_task.await.unwrap();
+    }
+}

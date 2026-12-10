@@ -1,0 +1,21 @@
+[package]
+name = "crosslink-clipboard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crosslink-protocol.workspace = true
+arboard.workspace = true
+image.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+] }

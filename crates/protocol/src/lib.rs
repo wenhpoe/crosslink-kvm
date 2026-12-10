@@ -1,0 +1,363 @@
+pub mod keycode;
+
+pub use keycode::KeyCode;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const DEFAULT_PORT: u16 = 24800;
+pub const DISCOVERY_PORT: u16 = 24801;
+pub const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024; // 32 MiB
+pub const FILE_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
+
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("frame size {0} exceeds maximum allowed {MAX_FRAME_SIZE}")]
+    FrameTooLarge(usize),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] bincode::Error),
+    #[error("protocol version mismatch: local={local}, remote={remote}")]
+    VersionMismatch { local: u16, remote: u16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OsKind {
+    Windows,
+    MacOS,
+    Linux,
+    Unknown,
+}
+
+impl OsKind {
+    pub fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            OsKind::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            OsKind::MacOS
+        }
+        #[cfg(target_os = "linux")]
+        {
+            OsKind::Linux
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            OsKind::Unknown
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            OsKind::Windows => "Windows",
+            OsKind::MacOS => "macOS",
+            OsKind::Linux => "Linux",
+            OsKind::Unknown => "Unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    pub fn opposite(self) -> Self {
+        match self {
+            Edge::Left => Edge::Right,
+            Edge::Right => Edge::Left,
+            Edge::Top => Edge::Bottom,
+            Edge::Bottom => Edge::Top,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceRole {
+    Stopped,
+    Host,
+    Client,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub scale_factor: f32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenInfo {
+    pub virtual_x: i32,
+    pub virtual_y: i32,
+    pub virtual_width: i32,
+    pub virtual_height: i32,
+    pub monitors: Vec<MonitorRect>,
+}
+
+impl Default for ScreenInfo {
+    fn default() -> Self {
+        Self {
+            virtual_x: 0,
+            virtual_y: 0,
+            virtual_width: 1920,
+            virtual_height: 1080,
+            monitors: vec![MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            }],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelKind {
+    ControlInput = 1,
+    BulkTransfer = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceIdentity {
+    pub device_id: String,
+    pub device_name: String,
+    pub os: OsKind,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HandshakeClientHello {
+    pub protocol_version: u16,
+    pub channel: ChannelKind,
+    pub identity: DeviceIdentity,
+    pub screen: ScreenInfo,
+    pub ephemeral_pub: [u8; 32],
+    pub client_nonce: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HandshakeServerHello {
+    pub protocol_version: u16,
+    pub identity: DeviceIdentity,
+    pub screen: ScreenInfo,
+    pub ephemeral_pub: [u8; 32],
+    pub server_nonce: [u8; 32],
+    pub server_proof: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandshakeClientFinish {
+    pub client_proof: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandshakeAck {
+    pub accepted: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum InputEvent {
+    MouseMoveRel { dx: i32, dy: i32 },
+    MouseMoveAbs { norm_x: f32, norm_y: f32 },
+    MouseButton { button: MouseButton, pressed: bool },
+    MouseWheel { dx: i32, dy: i32 },
+    Key { code: KeyCode, pressed: bool },
+    ReleaseAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOfferEntry {
+    pub relative_path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClipboardPayload {
+    Text(String),
+    ImagePng {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+    FileOffer {
+        transfer_id: String,
+        files: Vec<FileOfferEntry>,
+        total_bytes: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ControlMessage {
+    ScreenUpdate(ScreenInfo),
+    Enter {
+        edge: Edge,
+        normalized_pos: f32,
+    },
+    Leave,
+    Input(InputEvent),
+    ClipboardSync {
+        seq: u64,
+        origin_device_id: String,
+        content_hash: [u8; 32],
+        payload: ClipboardPayload,
+    },
+    RequestFileTransfer {
+        transfer_id: String,
+    },
+    Ping {
+        timestamp_ms: u64,
+    },
+    Pong {
+        timestamp_ms: u64,
+    },
+    Disconnect {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum BulkMessage {
+    FileHeader {
+        transfer_id: String,
+        file_index: u32,
+        total_files: u32,
+        relative_path: String,
+        size: u64,
+        set_clipboard_on_complete: bool,
+    },
+    FileChunk {
+        transfer_id: String,
+        file_index: u32,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    FileFinish {
+        transfer_id: String,
+        file_index: u32,
+        sha256: [u8; 32],
+    },
+    TransferComplete {
+        transfer_id: String,
+    },
+    TransferCancel {
+        transfer_id: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryBeacon {
+    pub protocol_version: u16,
+    pub device_id: String,
+    pub device_name: String,
+    pub os: OsKind,
+    pub role: DeviceRole,
+    pub port: u16,
+    pub fingerprint: String,
+    pub screen_width: i32,
+    pub screen_height: i32,
+}
+
+pub fn encode_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
+    let bytes = bincode::serialize(msg)?;
+    if bytes.len() > MAX_FRAME_SIZE {
+        return Err(ProtocolError::FrameTooLarge(bytes.len()));
+    }
+    Ok(bytes)
+}
+
+pub fn decode_message<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ProtocolError> {
+    if bytes.len() > MAX_FRAME_SIZE {
+        return Err(ProtocolError::FrameTooLarge(bytes.len()));
+    }
+    Ok(bincode::deserialize(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_scancode_roundtrip() {
+        let keys = [
+            KeyCode::KeyA,
+            KeyCode::KeyZ,
+            KeyCode::Enter,
+            KeyCode::Escape,
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::MetaLeft,
+            KeyCode::ArrowUp,
+            KeyCode::ArrowRight,
+            KeyCode::Delete,
+            KeyCode::F12,
+        ];
+        for k in keys {
+            let (sc, ext) = k.to_windows_scancode().expect("mapped");
+            let back = KeyCode::from_windows_scancode(sc, ext);
+            assert_eq!(k, back);
+        }
+    }
+
+    #[test]
+    fn macos_and_linux_keycode_roundtrip() {
+        let keys = [
+            KeyCode::KeyA,
+            KeyCode::KeyC,
+            KeyCode::KeyV,
+            KeyCode::Space,
+            KeyCode::Tab,
+            KeyCode::ShiftLeft,
+            KeyCode::MetaLeft,
+            KeyCode::ArrowDown,
+            KeyCode::F5,
+        ];
+        for k in keys {
+            let mac = k.to_macos_keycode().expect("mac mapped");
+            assert_eq!(KeyCode::from_macos_keycode(mac), k);
+            let ev = k.to_linux_evdev().expect("evdev mapped");
+            assert_eq!(KeyCode::from_linux_evdev(ev), k);
+        }
+    }
+
+    #[test]
+    fn control_message_roundtrip() {
+        let msg = ControlMessage::Input(InputEvent::MouseMoveRel { dx: -14, dy: 27 });
+        let raw = encode_message(&msg).unwrap();
+        let decoded: ControlMessage = decode_message(&raw).unwrap();
+        assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn edge_opposites() {
+        assert_eq!(Edge::Left.opposite(), Edge::Right);
+        assert_eq!(Edge::Right.opposite(), Edge::Left);
+        assert_eq!(Edge::Top.opposite(), Edge::Bottom);
+        assert_eq!(Edge::Bottom.opposite(), Edge::Top);
+    }
+}

@@ -1,0 +1,1866 @@
+pub mod config;
+pub mod state;
+pub mod topology;
+
+use crate::config::{generate_pin, AppConfig, GridPos};
+use crate::state::{
+    ClipboardEntryKind, ClipboardHistoryEntry, ConnectedPeerInfo, DiscoveredPeerInfo, EngineEvent,
+    EngineSnapshot, LogEntry,
+};
+use crate::topology::{detect_edge_hit, reentry_coords, TopologyMap, HOST_NODE_ID};
+use chrono::Local;
+use crosslink_clipboard::{ClipboardManager, ClipboardOptions, LocalClipboardItem};
+use crosslink_input::{
+    check_platform_diagnostics, create_injector, edge_entry_coords, get_screen_info,
+    start_capture, CapturedEvent, InputCaptureHandle,
+};
+use crosslink_net::crypto::compute_fingerprint;
+use crosslink_net::discovery::{local_lan_ipv4, DiscoveryService};
+use crosslink_net::transfer::{
+    build_file_offers, collect_transfer_entries, receive_files, send_files, TransferDirection,
+    TransferProgress, TransferStatus,
+};
+use crosslink_net::{accept_handshake, connect_handshake};
+use crosslink_protocol::{
+    ChannelKind, ClipboardPayload, ControlMessage, DeviceIdentity, DeviceRole, DiscoveryBeacon,
+    Edge, InputEvent, OsKind, ScreenInfo, PROTOCOL_VERSION,
+};
+use parking_lot::RwLock;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc, watch};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn now_hms() -> String {
+    Local::now().format("%H:%M:%S").to_string()
+}
+
+struct BulkSendJob {
+    transfer_id: String,
+    entries: Vec<(String, PathBuf, u64)>,
+    set_clipboard_on_complete: bool,
+}
+
+struct PeerHandle {
+    identity: DeviceIdentity,
+    ip: String,
+    screen: ScreenInfo,
+    rtt_ms: Option<u64>,
+    control_tx: mpsc::Sender<ControlMessage>,
+    bulk_tx: Option<mpsc::Sender<BulkSendJob>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone)]
+enum ActiveTarget {
+    Local,
+    Remote {
+        device_id: String,
+        device_name: String,
+        os: OsKind,
+        screen: ScreenInfo,
+        cursor_x: i32,
+        cursor_y: i32,
+    },
+}
+
+struct RuntimeInner {
+    role: DeviceRole,
+    paused: bool,
+    config: AppConfig,
+    local_screen: ScreenInfo,
+    local_fingerprint: String,
+    active_target: ActiveTarget,
+    client_connected_host: Option<String>,
+    client_host_device_id: Option<String>,
+    client_status_message: String,
+    client_is_focused: bool,
+    client_control_tx: Option<mpsc::Sender<ControlMessage>>,
+    client_bulk_tx: Option<mpsc::Sender<BulkSendJob>>,
+    peers: HashMap<String, PeerHandle>,
+    topology: TopologyMap,
+    pending_offers: HashMap<String, Vec<(String, PathBuf, u64)>>,
+    transfers: HashMap<String, TransferProgress>,
+    clipboard_history: VecDeque<ClipboardHistoryEntry>,
+    logs: VecDeque<LogEntry>,
+    capture_handle: Option<Arc<Box<dyn InputCaptureHandle>>>,
+    session_shutdown: Option<watch::Sender<bool>>,
+}
+
+pub struct KvmEngine {
+    inner: Arc<RwLock<RuntimeInner>>,
+    clipboard: Arc<ClipboardManager>,
+    discovery: RwLock<Option<DiscoveryService>>,
+    events_tx: broadcast::Sender<EngineEvent>,
+    clipboard_seq: Arc<AtomicU64>,
+    services_started: AtomicBool,
+}
+
+impl KvmEngine {
+    pub fn new() -> Arc<Self> {
+        let config = AppConfig::load_or_create();
+        let local_screen = get_screen_info();
+        let local_fingerprint = compute_fingerprint(&config.device_id);
+        let topology = TopologyMap::new(local_screen.clone());
+
+        let cb_opts = ClipboardOptions {
+            sync_text: config.clipboard_sync_text,
+            sync_image: config.clipboard_sync_image,
+            sync_files: config.clipboard_sync_files,
+            ..Default::default()
+        };
+        let clipboard = Arc::new(ClipboardManager::new(cb_opts));
+        let (events_tx, _) = broadcast::channel(128);
+
+        let inner = Arc::new(RwLock::new(RuntimeInner {
+            role: DeviceRole::Stopped,
+            paused: false,
+            config,
+            local_screen,
+            local_fingerprint,
+            active_target: ActiveTarget::Local,
+            client_connected_host: None,
+            client_host_device_id: None,
+            client_status_message: "未连接".to_string(),
+            client_is_focused: false,
+            client_control_tx: None,
+            client_bulk_tx: None,
+            peers: HashMap::new(),
+            topology,
+            pending_offers: HashMap::new(),
+            transfers: HashMap::new(),
+            clipboard_history: VecDeque::with_capacity(32),
+            logs: VecDeque::with_capacity(120),
+            capture_handle: None,
+            session_shutdown: None,
+        }));
+
+        let engine = Arc::new(Self {
+            inner,
+            clipboard,
+            discovery: RwLock::new(None),
+            events_tx,
+            clipboard_seq: Arc::new(AtomicU64::new(1)),
+            services_started: AtomicBool::new(false),
+        });
+
+        engine.push_log("info", "CrossLink KVM 引擎初始化完成");
+        engine
+    }
+
+    /// Must be called once from inside a Tokio runtime context (e.g. `tauri::async_runtime::spawn`).
+    pub fn start_services(self: &Arc<Self>) {
+        if self.services_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let initial_beacon = {
+            let g = self.inner.read();
+            DiscoveryBeacon {
+                protocol_version: PROTOCOL_VERSION,
+                device_id: g.config.device_id.clone(),
+                device_name: g.config.device_name.clone(),
+                os: OsKind::current(),
+                role: g.role,
+                port: g.config.port,
+                fingerprint: g.local_fingerprint.clone(),
+                screen_width: g.local_screen.virtual_width,
+                screen_height: g.local_screen.virtual_height,
+            }
+        };
+        *self.discovery.write() = Some(DiscoveryService::start(initial_beacon));
+        self.start_clipboard_watcher();
+
+        // Periodic UI refresh for LAN discovery list updates.
+        let eng = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                ticker.tick().await;
+                eng.emit_snapshot().await;
+            }
+        });
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn snapshot(&self) -> EngineSnapshot {
+        let discovered_raw = {
+            let opt = self.discovery.read();
+            opt.as_ref().map(|d| d.peers_handle())
+        };
+        let discovered: Vec<DiscoveredPeerInfo> = match discovered_raw {
+            Some(list_fut) => list_fut
+                .await
+                .into_iter()
+                .map(|p| DiscoveredPeerInfo {
+                    device_id: p.beacon.device_id,
+                    device_name: p.beacon.device_name,
+                    os: p.beacon.os,
+                    role: p.beacon.role,
+                    ip: p.ip.to_string(),
+                    port: p.beacon.port,
+                    fingerprint: p.beacon.fingerprint,
+                    screen_width: p.beacon.screen_width,
+                    screen_height: p.beacon.screen_height,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let g = self.inner.read();
+        let (active_id, active_name) = match g.role {
+            DeviceRole::Host => match &g.active_target {
+                ActiveTarget::Local => (g.config.device_id.clone(), g.config.device_name.clone()),
+                ActiveTarget::Remote {
+                    device_id,
+                    device_name,
+                    ..
+                } => (device_id.clone(), device_name.clone()),
+            },
+            DeviceRole::Client => {
+                if g.client_is_focused {
+                    (g.config.device_id.clone(), g.config.device_name.clone())
+                } else {
+                    (
+                        g.client_host_device_id
+                            .clone()
+                            .unwrap_or_else(|| "host".into()),
+                        g.client_connected_host
+                            .clone()
+                            .unwrap_or_else(|| "主控端".into()),
+                    )
+                }
+            }
+            DeviceRole::Stopped => (g.config.device_id.clone(), g.config.device_name.clone()),
+        };
+
+        let mut peers: Vec<ConnectedPeerInfo> = g
+            .peers
+            .values()
+            .map(|p| {
+                let grid_pos = g
+                    .topology
+                    .get(&p.identity.device_id)
+                    .map(|n| n.pos)
+                    .unwrap_or(GridPos { x: 1, y: 0 });
+                let is_focused = matches!(
+                    &g.active_target,
+                    ActiveTarget::Remote { device_id, .. } if device_id == &p.identity.device_id
+                );
+                ConnectedPeerInfo {
+                    device_id: p.identity.device_id.clone(),
+                    device_name: p.identity.device_name.clone(),
+                    os: p.identity.os,
+                    ip: p.ip.clone(),
+                    fingerprint: p.identity.fingerprint.clone(),
+                    screen: p.screen.clone(),
+                    grid_pos,
+                    rtt_ms: p.rtt_ms,
+                    has_bulk_channel: p.bulk_tx.is_some(),
+                    is_focused,
+                }
+            })
+            .collect();
+        peers.sort_by(|a, b| a.device_name.cmp(&b.device_name));
+
+        let mut transfers: Vec<TransferProgress> = g.transfers.values().cloned().collect();
+        transfers.reverse();
+
+        EngineSnapshot {
+            role: g.role,
+            paused: g.paused,
+            local_device_id: g.config.device_id.clone(),
+            local_device_name: g.config.device_name.clone(),
+            local_os: OsKind::current(),
+            local_ip: local_lan_ipv4(),
+            local_fingerprint: g.local_fingerprint.clone(),
+            local_screen: g.local_screen.clone(),
+            active_focus_device_id: active_id,
+            active_focus_device_name: active_name,
+            client_connected_host: g.client_connected_host.clone(),
+            client_status_message: g.client_status_message.clone(),
+            peers,
+            discovered,
+            transfers,
+            clipboard_history: g.clipboard_history.iter().cloned().collect(),
+            logs: g.logs.iter().cloned().collect(),
+            diagnostics: check_platform_diagnostics(),
+            config: g.config.clone(),
+        }
+    }
+
+    pub async fn emit_snapshot(self: &Arc<Self>) {
+        let snap = self.snapshot().await;
+        let _ = self.events_tx.send(EngineEvent::Snapshot(snap));
+    }
+
+    fn push_log(&self, level: &str, msg: impl Into<String>) {
+        let message = msg.into();
+        match level {
+            "error" => warn!("[engine] {message}"),
+            "warn" => warn!("[engine] {message}"),
+            _ => info!("[engine] {message}"),
+        }
+        let mut g = self.inner.write();
+        if g.logs.len() >= 100 {
+            g.logs.pop_front();
+        }
+        g.logs.push_back(LogEntry {
+            timestamp: now_hms(),
+            level: level.to_string(),
+            message,
+        });
+    }
+
+    fn push_clipboard_history(&self, entry: ClipboardHistoryEntry) {
+        let mut g = self.inner.write();
+        if g.clipboard_history.len() >= 25 {
+            g.clipboard_history.pop_back();
+        }
+        g.clipboard_history.push_front(entry);
+    }
+
+    fn refresh_beacon(&self) {
+        let beacon = {
+            let g = self.inner.read();
+            DiscoveryBeacon {
+                protocol_version: PROTOCOL_VERSION,
+                device_id: g.config.device_id.clone(),
+                device_name: g.config.device_name.clone(),
+                os: OsKind::current(),
+                role: g.role,
+                port: g.config.port,
+                fingerprint: g.local_fingerprint.clone(),
+                screen_width: g.local_screen.virtual_width,
+                screen_height: g.local_screen.virtual_height,
+            }
+        };
+        if let Some(d) = self.discovery.read().as_ref() {
+            d.update_beacon(beacon);
+        }
+    }
+
+    fn local_identity(&self) -> (DeviceIdentity, ScreenInfo, String) {
+        let g = self.inner.read();
+        (
+            DeviceIdentity {
+                device_id: g.config.device_id.clone(),
+                device_name: g.config.device_name.clone(),
+                os: OsKind::current(),
+                fingerprint: g.local_fingerprint.clone(),
+            },
+            g.local_screen.clone(),
+            g.config.pin.clone(),
+        )
+    }
+
+    /// Stop active Host or Client session cleanly.
+    pub async fn stop(self: &Arc<Self>) {
+        {
+            let mut g = self.inner.write();
+            if let Some(tx) = g.session_shutdown.take() {
+                let _ = tx.send(true);
+            }
+            if let Some(cap) = g.capture_handle.take() {
+                cap.stop();
+            }
+            for (_, peer) in g.peers.drain() {
+                let _ = peer.shutdown_tx.send(true);
+            }
+            let host_screen = g.local_screen.clone();
+            g.topology = TopologyMap::new(host_screen);
+            g.active_target = ActiveTarget::Local;
+            g.client_connected_host = None;
+            g.client_host_device_id = None;
+            g.client_is_focused = false;
+            g.client_control_tx = None;
+            g.client_bulk_tx = None;
+            g.client_status_message = "已停止".to_string();
+            g.role = DeviceRole::Stopped;
+            g.paused = false;
+        }
+        self.refresh_beacon();
+        self.push_log("info", "已停止共享会话");
+        self.emit_snapshot().await;
+    }
+
+    /// Start Host (主控端) mode: listen for encrypted client connections & capture local input edges.
+    pub async fn start_host(self: &Arc<Self>) -> Result<(), String> {
+        self.stop().await;
+
+        let port = self.inner.read().config.port;
+        let listener = TcpListener::bind(("0.0.0.0", port))
+            .await
+            .map_err(|e| format!("无法监听端口 {port}: {e}"))?;
+
+        let (capture_handle, event_rx) =
+            start_capture().map_err(|e| format!("无法启动本机输入捕获: {e}"))?;
+        let capture_arc = Arc::new(capture_handle);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let local_screen = get_screen_info();
+
+        {
+            let mut g = self.inner.write();
+            g.role = DeviceRole::Host;
+            g.paused = false;
+            g.local_screen = local_screen.clone();
+            g.topology = TopologyMap::new(local_screen);
+            g.active_target = ActiveTarget::Local;
+            g.capture_handle = Some(capture_arc.clone());
+            g.session_shutdown = Some(shutdown_tx);
+            g.config.preferred_role = DeviceRole::Host;
+            let _ = g.config.save();
+        }
+        self.refresh_beacon();
+        self.push_log(
+            "info",
+            format!("已启动主控模式（端口 {port}），等待局域网设备连接"),
+        );
+        self.emit_snapshot().await;
+
+        // 1. Spawn TCP listener loop
+        let engine_net = self.clone();
+        let mut net_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = net_shutdown.changed() => {
+                        if *net_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, peer_addr)) => {
+                                let eng = engine_net.clone();
+                                tokio::spawn(async move {
+                                    eng.handle_incoming_connection(stream, peer_addr).await;
+                                });
+                            }
+                            Err(err) => {
+                                engine_net.push_log("error", format!("TCP accept 错误: {err}"));
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // 2. Spawn native capture consumer & edge-crossing router thread
+        let engine_cap = self.clone();
+        let cap_shutdown = shutdown_rx;
+        let rt_handle = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("crosslink-host-router".to_string())
+            .spawn(move || {
+                let mut edge_dwell: Option<(Edge, Instant)> = None;
+                let mut last_switch_time = Instant::now() - Duration::from_secs(5);
+
+                loop {
+                    if *cap_shutdown.borrow() {
+                        break;
+                    }
+                    match event_rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(evt) => {
+                            engine_cap.process_host_captured_event(
+                                evt,
+                                &capture_arc,
+                                &mut edge_dwell,
+                                &mut last_switch_time,
+                                &rt_handle,
+                            );
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("无法启动事件路由线程: {e}"))?;
+
+        Ok(())
+    }
+
+    async fn handle_incoming_connection(
+        self: Arc<Self>,
+        stream: tokio::net::TcpStream,
+        peer_addr: std::net::SocketAddr,
+    ) {
+        let (server_id, server_screen, pin) = self.local_identity();
+        let conn = match accept_handshake(stream, peer_addr, server_id, server_screen, &pin).await {
+            Ok(c) => c,
+            Err(err) => {
+                self.push_log("warn", format!("来自 {peer_addr} 的连接握手失败: {err}"));
+                self.emit_snapshot().await;
+                return;
+            }
+        };
+
+        let peer_id = conn.peer_identity.device_id.clone();
+        let peer_name = conn.peer_identity.device_name.clone();
+
+        match conn.channel {
+            ChannelKind::ControlInput => {
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(1024);
+                let (peer_shutdown_tx, mut peer_shutdown_rx) = watch::channel(false);
+
+                {
+                    let mut g = self.inner.write();
+                    if g.role != DeviceRole::Host {
+                        return;
+                    }
+                    let saved = g.config.peer_positions.get(&peer_id).copied();
+                    let assigned =
+                        g.topology
+                            .upsert_client(peer_id.clone(), conn.peer_screen.clone(), saved);
+                    g.config.peer_positions.insert(peer_id.clone(), assigned);
+                    let _ = g.config.save();
+
+                    if let Some(old) = g.peers.remove(&peer_id) {
+                        let _ = old.shutdown_tx.send(true);
+                    }
+                    g.peers.insert(
+                        peer_id.clone(),
+                        PeerHandle {
+                            identity: conn.peer_identity.clone(),
+                            ip: peer_addr.ip().to_string(),
+                            screen: conn.peer_screen.clone(),
+                            rtt_ms: None,
+                            control_tx: ctrl_tx.clone(),
+                            bulk_tx: None,
+                            shutdown_tx: peer_shutdown_tx,
+                        },
+                    );
+                }
+
+                self.push_log(
+                    "info",
+                    format!(
+                        "被控设备已连接: {} ({}, {}x{})",
+                        peer_name,
+                        peer_addr.ip(),
+                        conn.peer_screen.virtual_width,
+                        conn.peer_screen.virtual_height
+                    ),
+                );
+                self.emit_snapshot().await;
+
+                // Writer task
+                let mut writer = conn.writer;
+                let mut w_shutdown = peer_shutdown_rx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = w_shutdown.changed() => {
+                                if *w_shutdown.borrow() { break; }
+                            }
+                            msg = ctrl_rx.recv() => {
+                                match msg {
+                                    Some(m) => {
+                                        if writer.send(&m).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Ping keepalive task
+                let ping_tx = ctrl_tx.clone();
+                let mut p_shutdown = peer_shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                    loop {
+                        tokio::select! {
+                            _ = p_shutdown.changed() => {
+                                if *p_shutdown.borrow() { break; }
+                            }
+                            _ = ticker.tick() => {
+                                if ping_tx.send(ControlMessage::Ping { timestamp_ms: now_epoch_ms() }).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Reader loop
+                let mut reader = conn.reader;
+                loop {
+                    tokio::select! {
+                        _ = peer_shutdown_rx.changed() => {
+                            if *peer_shutdown_rx.borrow() { break; }
+                        }
+                        res = reader.recv::<ControlMessage>() => {
+                            match res {
+                                Ok(msg) => {
+                                    self.handle_host_incoming_control(&peer_id, &peer_name, msg).await;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+
+                // Cleanup on disconnect
+                self.remove_peer_and_recover_focus(&peer_id, &peer_name)
+                    .await;
+            }
+            ChannelKind::BulkTransfer => {
+                let (bulk_tx, mut bulk_rx) = mpsc::channel::<BulkSendJob>(32);
+                {
+                    let mut g = self.inner.write();
+                    if let Some(peer) = g.peers.get_mut(&peer_id) {
+                        peer.bulk_tx = Some(bulk_tx);
+                    }
+                }
+                self.push_log("info", format!("文件传输通道已就绪: {peer_name}"));
+                self.emit_snapshot().await;
+
+                // Bulk sender task (Host -> Client)
+                let eng_send = self.clone();
+                let mut bulk_writer = conn.writer;
+                let peer_name_send = peer_name.clone();
+                tokio::spawn(async move {
+                    while let Some(job) = bulk_rx.recv().await {
+                        let eng_prog = eng_send.clone();
+                        let res = send_files(
+                            &mut bulk_writer,
+                            job.transfer_id.clone(),
+                            peer_name_send.clone(),
+                            &job.entries,
+                            job.set_clipboard_on_complete,
+                            move |progress| {
+                                eng_prog.record_transfer_progress(progress);
+                            },
+                        )
+                        .await;
+                        if let Err(err) = res {
+                            eng_send.push_log("error", format!("向 {peer_name_send} 发送文件失败: {err}"));
+                            break;
+                        }
+                    }
+                });
+
+                // Bulk receiver task (Client -> Host)
+                let mut bulk_reader = conn.reader;
+                loop {
+                    let dest_dir = PathBuf::from(self.inner.read().config.receive_dir.clone());
+                    let eng_prog = self.clone();
+                    match receive_files(
+                        &mut bulk_reader,
+                        peer_name.clone(),
+                        &dest_dir,
+                        move |progress| {
+                            eng_prog.record_transfer_progress(progress);
+                        },
+                    )
+                    .await
+                    {
+                        Ok((saved_paths, set_cb)) => {
+                            self.push_log(
+                                "info",
+                                format!("已接收来自 {peer_name} 的 {} 个文件", saved_paths.len()),
+                            );
+                            if set_cb && !saved_paths.is_empty() {
+                                let _ = self.clipboard.write_remote_files(&saved_paths);
+                            }
+                            self.emit_snapshot().await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_host_incoming_control(
+        self: &Arc<Self>,
+        peer_id: &str,
+        peer_name: &str,
+        msg: ControlMessage,
+    ) {
+        match msg {
+            ControlMessage::ScreenUpdate(screen) => {
+                {
+                    let mut g = self.inner.write();
+                    if let Some(p) = g.peers.get_mut(peer_id) {
+                        p.screen = screen.clone();
+                    }
+                    g.topology.update_client_screen(peer_id, screen);
+                }
+                self.emit_snapshot().await;
+            }
+            ControlMessage::Pong { timestamp_ms } => {
+                let rtt = now_epoch_ms().saturating_sub(timestamp_ms);
+                {
+                    let mut g = self.inner.write();
+                    if let Some(p) = g.peers.get_mut(peer_id) {
+                        p.rtt_ms = Some(rtt);
+                    }
+                }
+                self.emit_snapshot().await;
+            }
+            ControlMessage::ClipboardSync {
+                seq,
+                origin_device_id,
+                content_hash,
+                payload,
+            } => {
+                self.apply_incoming_clipboard(
+                    peer_id,
+                    peer_name,
+                    content_hash,
+                    payload.clone(),
+                    true,
+                )
+                .await;
+
+                // Relay clipboard to all OTHER connected clients.
+                let other_senders: Vec<mpsc::Sender<ControlMessage>> = {
+                    let g = self.inner.read();
+                    g.peers
+                        .iter()
+                        .filter(|(id, _)| id.as_str() != peer_id)
+                        .map(|(_, p)| p.control_tx.clone())
+                        .collect()
+                };
+                for tx in other_senders {
+                    let _ = tx
+                        .send(ControlMessage::ClipboardSync {
+                            seq,
+                            origin_device_id: origin_device_id.clone(),
+                            content_hash,
+                            payload: payload.clone(),
+                        })
+                        .await;
+                }
+            }
+            ControlMessage::RequestFileTransfer { transfer_id } => {
+                let entries = self.inner.read().pending_offers.get(&transfer_id).cloned();
+                let bulk_tx = self
+                    .inner
+                    .read()
+                    .peers
+                    .get(peer_id)
+                    .and_then(|p| p.bulk_tx.clone());
+                if let (Some(entries), Some(tx)) = (entries, bulk_tx) {
+                    let _ = tx
+                        .send(BulkSendJob {
+                            transfer_id,
+                            entries,
+                            set_clipboard_on_complete: true,
+                        })
+                        .await;
+                }
+            }
+            ControlMessage::Disconnect { reason } => {
+                self.push_log("info", format!("{peer_name} 主动断开: {reason}"));
+            }
+            _ => {}
+        }
+    }
+
+    async fn remove_peer_and_recover_focus(self: &Arc<Self>, peer_id: &str, peer_name: &str) {
+        let mut need_recover = false;
+        let (cap_opt, screen) = {
+            let mut g = self.inner.write();
+            if let Some(peer) = g.peers.remove(peer_id) {
+                let _ = peer.shutdown_tx.send(true);
+            }
+            g.topology.remove_client(peer_id);
+            if matches!(&g.active_target, ActiveTarget::Remote { device_id, .. } if device_id == peer_id)
+            {
+                g.active_target = ActiveTarget::Local;
+                need_recover = true;
+            }
+            (g.capture_handle.clone(), g.local_screen.clone())
+        };
+
+        if need_recover {
+            if let Some(cap) = cap_opt {
+                let cx = screen.virtual_x + screen.virtual_width / 2;
+                let cy = screen.virtual_y + screen.virtual_height / 2;
+                cap.exit_remote_mode(cx, cy);
+            }
+            self.push_log("warn", format!("{peer_name} 断开，焦点已自动安全切回本机"));
+        } else {
+            self.push_log("info", format!("设备已断开: {peer_name}"));
+        }
+        self.emit_snapshot().await;
+    }
+
+    fn process_host_captured_event(
+        self: &Arc<Self>,
+        evt: CapturedEvent,
+        capture: &Arc<Box<dyn InputCaptureHandle>>,
+        edge_dwell: &mut Option<(Edge, Instant)>,
+        last_switch_time: &mut Instant,
+        rt: &tokio::runtime::Handle,
+    ) {
+        match evt {
+            CapturedEvent::EmergencyRelease => {
+                let prev_tx = {
+                    let mut g = self.inner.write();
+                    let tx = match &g.active_target {
+                        ActiveTarget::Remote { device_id, .. } => {
+                            g.peers.get(device_id).map(|p| p.control_tx.clone())
+                        }
+                        ActiveTarget::Local => None,
+                    };
+                    g.active_target = ActiveTarget::Local;
+                    tx
+                };
+                let screen = self.inner.read().local_screen.clone();
+                capture.exit_remote_mode(
+                    screen.virtual_x + screen.virtual_width / 2,
+                    screen.virtual_y + screen.virtual_height / 2,
+                );
+                if let Some(tx) = prev_tx {
+                    let _ = tx.try_send(ControlMessage::Input(InputEvent::ReleaseAll));
+                    let _ = tx.try_send(ControlMessage::Leave);
+                }
+                self.push_log("warn", "触发紧急解锁快捷键 (Ctrl+Alt+Esc)，焦点已返回本机");
+                rt.spawn({
+                    let eng = self.clone();
+                    async move {
+                        eng.emit_snapshot().await;
+                    }
+                });
+            }
+            CapturedEvent::LocalMouseMove { x, y } => {
+                let (paused, host_screen, delay_ms, dead_zone) = {
+                    let g = self.inner.read();
+                    if g.paused || !matches!(g.active_target, ActiveTarget::Local) {
+                        *edge_dwell = None;
+                        return;
+                    }
+                    (
+                        g.paused,
+                        g.local_screen.clone(),
+                        g.config.edge_switch_delay_ms,
+                        g.config.corner_dead_zone_px,
+                    )
+                };
+                if paused || last_switch_time.elapsed() < Duration::from_millis(120) {
+                    return;
+                }
+
+                let Some((edge, norm_pos)) = detect_edge_hit(&host_screen, x, y, dead_zone) else {
+                    *edge_dwell = None;
+                    return;
+                };
+
+                // Check dwell timer
+                match *edge_dwell {
+                    Some((e, since)) if e == edge => {
+                        if since.elapsed() < Duration::from_millis(delay_ms) {
+                            return;
+                        }
+                    }
+                    _ => {
+                        *edge_dwell = Some((edge, Instant::now()));
+                        if delay_ms > 0 {
+                            return;
+                        }
+                    }
+                }
+
+                // Look up neighbor across `edge`
+                let target = {
+                    let mut g = self.inner.write();
+                    let Some(neighbor) = g.topology.neighbor_of(HOST_NODE_ID, edge) else {
+                        return;
+                    };
+                    let target_id = neighbor.device_id.clone();
+                    let Some(peer) = g.peers.get(&target_id) else {
+                        return;
+                    };
+                    let peer_screen = peer.screen.clone();
+                    let peer_name = peer.identity.device_name.clone();
+                    let peer_os = peer.identity.os;
+                    let tx = peer.control_tx.clone();
+                    let (cx, cy) = edge_entry_coords(&peer_screen, edge.opposite(), norm_pos);
+
+                    g.active_target = ActiveTarget::Remote {
+                        device_id: target_id.clone(),
+                        device_name: peer_name.clone(),
+                        os: peer_os,
+                        screen: peer_screen,
+                        cursor_x: cx,
+                        cursor_y: cy,
+                    };
+                    (target_id, peer_name, tx)
+                };
+
+                *edge_dwell = None;
+                *last_switch_time = Instant::now();
+
+                let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
+                let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
+                let _ = target.2.try_send(ControlMessage::Enter {
+                    edge: edge.opposite(),
+                    normalized_pos: norm_pos,
+                });
+                capture.enter_remote_mode(anchor_x, anchor_y);
+                debug!("Switched cursor focus to remote peer {}", target.1);
+
+                rt.spawn({
+                    let eng = self.clone();
+                    async move {
+                        eng.emit_snapshot().await;
+                    }
+                });
+            }
+            CapturedEvent::RemoteInput(input_ev) => {
+                let mut switch_action: Option<(
+                    Option<mpsc::Sender<ControlMessage>>,
+                    Option<(mpsc::Sender<ControlMessage>, Edge, f32)>,
+                    Option<(i32, i32)>,
+                )> = None;
+                let mut forward_packet: Option<(mpsc::Sender<ControlMessage>, InputEvent)> = None;
+
+                {
+                    let mut g = self.inner.write();
+                    if g.paused {
+                        return;
+                    }
+                    let dead_zone = g.config.corner_dead_zone_px;
+                    let swap_macos = g.config.swap_ctrl_meta_for_macos;
+                    let host_screen = g.local_screen.clone();
+
+                    let ActiveTarget::Remote {
+                        device_id,
+                        os,
+                        screen,
+                        cursor_x,
+                        cursor_y,
+                        ..
+                    } = g.active_target.clone()
+                    else {
+                        return;
+                    };
+
+                    let Some(cur_tx) = g.peers.get(&device_id).map(|p| p.control_tx.clone()) else {
+                        return;
+                    };
+
+                    match input_ev {
+                        InputEvent::MouseMoveRel { dx, dy } => {
+                            let nx = cursor_x + dx;
+                            let ny = cursor_y + dy;
+                            let min_x = screen.virtual_x;
+                            let min_y = screen.virtual_y;
+                            let max_x = screen.virtual_x + (screen.virtual_width - 1).max(1);
+                            let max_y = screen.virtual_y + (screen.virtual_height - 1).max(1);
+
+                            let crossed = if nx < min_x
+                                && ny >= min_y + dead_zone
+                                && ny <= max_y - dead_zone
+                            {
+                                let t = ((ny - min_y) as f32 / screen.virtual_height.max(1) as f32)
+                                    .clamp(0.0, 1.0);
+                                Some((Edge::Left, t))
+                            } else if nx > max_x
+                                && ny >= min_y + dead_zone
+                                && ny <= max_y - dead_zone
+                            {
+                                let t = ((ny - min_y) as f32 / screen.virtual_height.max(1) as f32)
+                                    .clamp(0.0, 1.0);
+                                Some((Edge::Right, t))
+                            } else if ny < min_y
+                                && nx >= min_x + dead_zone
+                                && nx <= max_x - dead_zone
+                            {
+                                let t = ((nx - min_x) as f32 / screen.virtual_width.max(1) as f32)
+                                    .clamp(0.0, 1.0);
+                                Some((Edge::Top, t))
+                            } else if ny > max_y
+                                && nx >= min_x + dead_zone
+                                && nx <= max_x - dead_zone
+                            {
+                                let t = ((nx - min_x) as f32 / screen.virtual_width.max(1) as f32)
+                                    .clamp(0.0, 1.0);
+                                Some((Edge::Bottom, t))
+                            } else {
+                                None
+                            };
+
+                            if let Some((out_edge, norm_pos)) = crossed {
+                                if let Some(neighbor) = g.topology.neighbor_of(&device_id, out_edge)
+                                {
+                                    let next_id = neighbor.device_id.clone();
+                                    if next_id == HOST_NODE_ID {
+                                        let ret = reentry_coords(
+                                            &host_screen,
+                                            out_edge.opposite(),
+                                            norm_pos,
+                                        );
+                                        g.active_target = ActiveTarget::Local;
+                                        switch_action = Some((Some(cur_tx.clone()), None, Some(ret)));
+                                    } else if let Some(next_peer) = g.peers.get(&next_id) {
+                                        let next_screen = next_peer.screen.clone();
+                                        let next_name = next_peer.identity.device_name.clone();
+                                        let next_os = next_peer.identity.os;
+                                        let next_tx = next_peer.control_tx.clone();
+                                        let (ecx, ecy) = edge_entry_coords(
+                                            &next_screen,
+                                            out_edge.opposite(),
+                                            norm_pos,
+                                        );
+                                        g.active_target = ActiveTarget::Remote {
+                                            device_id: next_id,
+                                            device_name: next_name,
+                                            os: next_os,
+                                            screen: next_screen,
+                                            cursor_x: ecx,
+                                            cursor_y: ecy,
+                                        };
+                                        switch_action = Some((
+                                            Some(cur_tx.clone()),
+                                            Some((next_tx, out_edge.opposite(), norm_pos)),
+                                            None,
+                                        ));
+                                    }
+                                }
+                            }
+
+                            if switch_action.is_none() {
+                                let clamped_x = nx.clamp(min_x, max_x);
+                                let clamped_y = ny.clamp(min_y, max_y);
+                                if let ActiveTarget::Remote {
+                                    cursor_x: cx,
+                                    cursor_y: cy,
+                                    ..
+                                } = &mut g.active_target
+                                {
+                                    *cx = clamped_x;
+                                    *cy = clamped_y;
+                                }
+                                forward_packet =
+                                    Some((cur_tx, InputEvent::MouseMoveRel { dx, dy }));
+                            }
+                        }
+                        InputEvent::Key { code, pressed } => {
+                            let should_swap = swap_macos
+                                && ((OsKind::current() == OsKind::MacOS) != (os == OsKind::MacOS));
+                            let final_code = if should_swap {
+                                code.swap_ctrl_meta()
+                            } else {
+                                code
+                            };
+                            forward_packet = Some((
+                                cur_tx,
+                                InputEvent::Key {
+                                    code: final_code,
+                                    pressed,
+                                },
+                            ));
+                        }
+                        other => {
+                            forward_packet = Some((cur_tx, other));
+                        }
+                    }
+                }
+
+                if let Some((leave_tx, enter_next, return_local)) = switch_action {
+                    *last_switch_time = Instant::now();
+                    if let Some(tx) = leave_tx {
+                        let _ = tx.try_send(ControlMessage::Leave);
+                    }
+                    if let Some((rx, ry)) = return_local {
+                        capture.exit_remote_mode(rx, ry);
+                    }
+                    if let Some((next_tx, edge, norm_pos)) = enter_next {
+                        let _ = next_tx.try_send(ControlMessage::Enter {
+                            edge,
+                            normalized_pos: norm_pos,
+                        });
+                    }
+                    rt.spawn({
+                        let eng = self.clone();
+                        async move {
+                            eng.emit_snapshot().await;
+                        }
+                    });
+                } else if let Some((tx, ev)) = forward_packet {
+                    let _ = tx.try_send(ControlMessage::Input(ev));
+                }
+            }
+        }
+    }
+
+    /// Start Client (被控端) mode: connect to a remote Host and inject received input events.
+    pub async fn start_client(
+        self: &Arc<Self>,
+        host_addr: String,
+        pin: String,
+    ) -> Result<(), String> {
+        self.stop().await;
+
+        let trimmed_addr = host_addr.trim();
+        let host_addr = if trimmed_addr.contains(':') {
+            trimmed_addr.to_string()
+        } else {
+            format!("{trimmed_addr}:{}", self.inner.read().config.port)
+        };
+
+        let injector =
+            create_injector().map_err(|e| format!("无法初始化本机输入注入器: {e}"))?;
+        let injector_arc: Arc<Box<dyn crosslink_input::InputInjector>> = Arc::new(injector);
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let local_screen = get_screen_info();
+
+        {
+            let mut g = self.inner.write();
+            g.role = DeviceRole::Client;
+            g.paused = false;
+            g.local_screen = local_screen;
+            g.client_status_message = format!("正在连接 {host_addr} ...");
+            g.session_shutdown = Some(shutdown_tx);
+            g.config.last_host_addr = host_addr.clone();
+            g.config.pin = pin.clone();
+            g.config.preferred_role = DeviceRole::Client;
+            let _ = g.config.save();
+        }
+        self.refresh_beacon();
+        self.push_log("info", format!("启动被控模式，目标主控端: {host_addr}"));
+        self.emit_snapshot().await;
+
+        let eng = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+
+                let (client_id, client_screen, _) = eng.local_identity();
+                match connect_handshake(
+                    &host_addr,
+                    ChannelKind::ControlInput,
+                    client_id.clone(),
+                    client_screen.clone(),
+                    &pin,
+                )
+                .await
+                {
+                    Ok(conn) => {
+                        let host_name = conn.peer_identity.device_name.clone();
+                        let host_id = conn.peer_identity.device_id.clone();
+
+                        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(512);
+                        let (bulk_tx, mut bulk_rx) = mpsc::channel::<BulkSendJob>(32);
+                        let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
+
+                        {
+                            let mut g = eng.inner.write();
+                            g.client_connected_host = Some(host_name.clone());
+                            g.client_host_device_id = Some(host_id.clone());
+                            g.client_status_message = format!("已连接到 {host_name}");
+                            g.client_control_tx = Some(ctrl_tx.clone());
+                            g.client_bulk_tx = Some(bulk_tx);
+                        }
+                        eng.push_log("info", format!("已加密连接主控端: {host_name} ({host_addr})"));
+                        eng.emit_snapshot().await;
+
+                        // Open paired BulkTransfer channel to Host (enables bidirectional file transfer)
+                        let eng_bulk = eng.clone();
+                        let bulk_host_addr = host_addr.clone();
+                        let bulk_pin = pin.clone();
+                        let bulk_host_name = host_name.clone();
+                        let mut bulk_stop = conn_stop_rx.clone();
+                        tokio::spawn(async move {
+                            match connect_handshake(
+                                &bulk_host_addr,
+                                ChannelKind::BulkTransfer,
+                                client_id,
+                                client_screen,
+                                &bulk_pin,
+                            )
+                            .await
+                            {
+                                Ok(bulk_conn) => {
+                                    let mut b_writer = bulk_conn.writer;
+                                    let mut b_reader = bulk_conn.reader;
+                                    let eng_tx = eng_bulk.clone();
+                                    let name_tx = bulk_host_name.clone();
+                                    let mut stop_tx = bulk_stop.clone();
+
+                                    tokio::spawn(async move {
+                                        loop {
+                                            tokio::select! {
+                                                _ = stop_tx.changed() => {
+                                                    if *stop_tx.borrow() { break; }
+                                                }
+                                                job = bulk_rx.recv() => {
+                                                    let Some(job) = job else { break; };
+                                                    let prog_eng = eng_tx.clone();
+                                                    if send_files(
+                                                        &mut b_writer,
+                                                        job.transfer_id,
+                                                        name_tx.clone(),
+                                                        &job.entries,
+                                                        job.set_clipboard_on_complete,
+                                                        move |p| prog_eng.record_transfer_progress(p),
+                                                    ).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+
+                                    loop {
+                                        let dest_dir = PathBuf::from(
+                                            eng_bulk.inner.read().config.receive_dir.clone(),
+                                        );
+                                        let prog_eng = eng_bulk.clone();
+                                        let recv_fut = receive_files(
+                                            &mut b_reader,
+                                            bulk_host_name.clone(),
+                                            &dest_dir,
+                                            move |p| prog_eng.record_transfer_progress(p),
+                                        );
+                                        tokio::select! {
+                                            _ = bulk_stop.changed() => {
+                                                if *bulk_stop.borrow() { break; }
+                                            }
+                                            res = recv_fut => {
+                                                match res {
+                                                    Ok((saved, set_cb)) => {
+                                                        eng_bulk.push_log(
+                                                            "info",
+                                                            format!("已接收来自 {bulk_host_name} 的 {} 个文件", saved.len()),
+                                                        );
+                                                        if set_cb && !saved.is_empty() {
+                                                            let _ = eng_bulk.clipboard.write_remote_files(&saved);
+                                                        }
+                                                        eng_bulk.emit_snapshot().await;
+                                                    }
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    eng_bulk.push_log(
+                                        "warn",
+                                        format!("文件传输通道连接失败: {err}"),
+                                    );
+                                }
+                            }
+                        });
+
+                        // Control writer task
+                        let mut writer = conn.writer;
+                        let mut w_stop = conn_stop_rx.clone();
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    _ = w_stop.changed() => {
+                                        if *w_stop.borrow() { break; }
+                                    }
+                                    msg = ctrl_rx.recv() => {
+                                        match msg {
+                                            Some(m) => {
+                                                if writer.send(&m).await.is_err() { break; }
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        // Control reader loop
+                        let mut reader = conn.reader;
+                        loop {
+                            tokio::select! {
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() { break; }
+                                }
+                                res = reader.recv::<ControlMessage>() => {
+                                    match res {
+                                        Ok(msg) => {
+                                            eng.handle_client_incoming_control(
+                                                &host_id,
+                                                &host_name,
+                                                msg,
+                                                &ctrl_tx,
+                                                &injector_arc,
+                                            ).await;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+
+                        let _ = conn_stop_tx.send(true);
+                        let _ = injector_arc.release_all();
+                        {
+                            let mut g = eng.inner.write();
+                            g.client_connected_host = None;
+                            g.client_is_focused = false;
+                            g.client_control_tx = None;
+                            g.client_bulk_tx = None;
+                            if g.role == DeviceRole::Client {
+                                g.client_status_message = "连接已断开，3 秒后重试...".to_string();
+                            }
+                        }
+                        eng.push_log("warn", "与主控端断开连接");
+                        eng.emit_snapshot().await;
+                    }
+                    Err(err) => {
+                        {
+                            let mut g = eng.inner.write();
+                            if g.role != DeviceRole::Client {
+                                break;
+                            }
+                            g.client_status_message = format!("连接失败: {err}（3 秒后重试）");
+                        }
+                        eng.push_log("warn", format!("连接 {host_addr} 失败: {err}"));
+                        eng.emit_snapshot().await;
+                    }
+                }
+
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() { break; }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn handle_client_incoming_control(
+        self: &Arc<Self>,
+        host_id: &str,
+        host_name: &str,
+        msg: ControlMessage,
+        reply_tx: &mpsc::Sender<ControlMessage>,
+        injector: &Arc<Box<dyn crosslink_input::InputInjector>>,
+    ) {
+        match msg {
+            ControlMessage::Enter {
+                edge,
+                normalized_pos,
+            } => {
+                if self.inner.read().paused {
+                    return;
+                }
+                let _ = injector.warp_to_edge(edge, normalized_pos);
+                self.inner.write().client_is_focused = true;
+                self.emit_snapshot().await;
+            }
+            ControlMessage::Leave => {
+                let _ = injector.release_all();
+                self.inner.write().client_is_focused = false;
+                self.emit_snapshot().await;
+            }
+            ControlMessage::Input(ev) => {
+                if self.inner.read().paused {
+                    return;
+                }
+                let _ = injector.inject(ev, false);
+            }
+            ControlMessage::Ping { timestamp_ms } => {
+                let _ = reply_tx
+                    .try_send(ControlMessage::Pong { timestamp_ms });
+            }
+            ControlMessage::ClipboardSync {
+                content_hash,
+                payload,
+                ..
+            } => {
+                self.apply_incoming_clipboard(host_id, host_name, content_hash, payload, false)
+                    .await;
+            }
+            ControlMessage::RequestFileTransfer { transfer_id } => {
+                let entries = self.inner.read().pending_offers.get(&transfer_id).cloned();
+                let bulk_tx = self.inner.read().client_bulk_tx.clone();
+                if let (Some(entries), Some(tx)) = (entries, bulk_tx) {
+                    let _ = tx
+                        .send(BulkSendJob {
+                            transfer_id,
+                            entries,
+                            set_clipboard_on_complete: true,
+                        })
+                        .await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn apply_incoming_clipboard(
+        self: &Arc<Self>,
+        sender_id: &str,
+        sender_name: &str,
+        content_hash: [u8; 32],
+        payload: ClipboardPayload,
+        is_host_side: bool,
+    ) {
+        let cfg = self.inner.read().config.clone();
+        match payload {
+            ClipboardPayload::Text(text) => {
+                if !cfg.clipboard_sync_text {
+                    return;
+                }
+                let size_bytes = text.len() as u64;
+                let preview: String = text.chars().take(80).collect();
+                if let Err(err) = self.clipboard.write_remote_text(&text, content_hash) {
+                    self.push_log("warn", format!("写入剪贴板文本失败: {err}"));
+                } else {
+                    self.push_clipboard_history(ClipboardHistoryEntry {
+                        id: Uuid::new_v4().to_string(),
+                        timestamp: now_hms(),
+                        source_device: sender_name.to_string(),
+                        kind: ClipboardEntryKind::Text,
+                        summary: preview,
+                        size_bytes,
+                        transfer_id: None,
+                    });
+                    self.emit_snapshot().await;
+                }
+            }
+            ClipboardPayload::ImagePng {
+                width,
+                height,
+                data,
+            } => {
+                if !cfg.clipboard_sync_image {
+                    return;
+                }
+                let size_bytes = data.len() as u64;
+                if let Err(err) = self.clipboard.write_remote_image_png(&data, content_hash) {
+                    self.push_log("warn", format!("写入剪贴板图片失败: {err}"));
+                } else {
+                    self.push_clipboard_history(ClipboardHistoryEntry {
+                        id: Uuid::new_v4().to_string(),
+                        timestamp: now_hms(),
+                        source_device: sender_name.to_string(),
+                        kind: ClipboardEntryKind::Image,
+                        summary: format!("图片 {width}×{height}"),
+                        size_bytes,
+                        transfer_id: None,
+                    });
+                    self.emit_snapshot().await;
+                }
+            }
+            ClipboardPayload::FileOffer {
+                transfer_id,
+                files,
+                total_bytes,
+            } => {
+                if !cfg.clipboard_sync_files {
+                    return;
+                }
+                let names = files
+                    .iter()
+                    .take(3)
+                    .map(|f| f.relative_path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let summary = if files.len() > 3 {
+                    format!("{names} 等 {} 个文件", files.len())
+                } else {
+                    names
+                };
+                self.push_clipboard_history(ClipboardHistoryEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: now_hms(),
+                    source_device: sender_name.to_string(),
+                    kind: ClipboardEntryKind::Files,
+                    summary,
+                    size_bytes: total_bytes,
+                    transfer_id: Some(transfer_id.clone()),
+                });
+
+                let max_bytes = cfg.max_auto_file_mb.saturating_mul(1024 * 1024);
+                if cfg.auto_accept_clipboard_files && total_bytes <= max_bytes {
+                    let req = ControlMessage::RequestFileTransfer { transfer_id };
+                    let tx_opt = if is_host_side {
+                        self.inner
+                            .read()
+                            .peers
+                            .get(sender_id)
+                            .map(|p| p.control_tx.clone())
+                    } else {
+                        self.inner.read().client_control_tx.clone()
+                    };
+                    if let Some(tx) = tx_opt {
+                        let _ = tx.send(req).await;
+                    }
+                }
+                self.emit_snapshot().await;
+            }
+        }
+    }
+
+    fn start_clipboard_watcher(self: &Arc<Self>) {
+        let engine = self.clone();
+        let rt = tokio::runtime::Handle::current();
+
+        self.clipboard.start_watching(move |item| {
+            let (role, paused, local_id, local_name, targets) = {
+                let g = engine.inner.read();
+                if g.paused || g.role == DeviceRole::Stopped {
+                    return;
+                }
+                let targets: Vec<mpsc::Sender<ControlMessage>> = match g.role {
+                    DeviceRole::Host => g.peers.values().map(|p| p.control_tx.clone()).collect(),
+                    DeviceRole::Client => g.client_control_tx.iter().cloned().collect(),
+                    DeviceRole::Stopped => Vec::new(),
+                };
+                (
+                    g.role,
+                    g.paused,
+                    g.config.device_id.clone(),
+                    g.config.device_name.clone(),
+                    targets,
+                )
+            };
+
+            if paused || role == DeviceRole::Stopped || targets.is_empty() {
+                return;
+            }
+
+            let seq = engine.clipboard_seq.fetch_add(1, Ordering::Relaxed);
+            let (hash, payload, history_entry) = match item {
+                LocalClipboardItem::Text { text, hash } => {
+                    let preview: String = text.chars().take(80).collect();
+                    let sz = text.len() as u64;
+                    (
+                        hash,
+                        ClipboardPayload::Text(text),
+                        ClipboardHistoryEntry {
+                            id: Uuid::new_v4().to_string(),
+                            timestamp: now_hms(),
+                            source_device: format!("{local_name} (本机)"),
+                            kind: ClipboardEntryKind::Text,
+                            summary: preview,
+                            size_bytes: sz,
+                            transfer_id: None,
+                        },
+                    )
+                }
+                LocalClipboardItem::ImagePng {
+                    width,
+                    height,
+                    png_bytes,
+                    hash,
+                } => {
+                    let sz = png_bytes.len() as u64;
+                    (
+                        hash,
+                        ClipboardPayload::ImagePng {
+                            width,
+                            height,
+                            data: png_bytes,
+                        },
+                        ClipboardHistoryEntry {
+                            id: Uuid::new_v4().to_string(),
+                            timestamp: now_hms(),
+                            source_device: format!("{local_name} (本机)"),
+                            kind: ClipboardEntryKind::Image,
+                            summary: format!("图片 {width}×{height}"),
+                            size_bytes: sz,
+                            transfer_id: None,
+                        },
+                    )
+                }
+                LocalClipboardItem::Files { paths, hash } => {
+                    let Ok(entries) = collect_transfer_entries(&paths) else {
+                        return;
+                    };
+                    if entries.is_empty() {
+                        return;
+                    }
+                    let (offer_entries, total_bytes) = build_file_offers(&entries);
+                    let transfer_id = Uuid::new_v4().to_string();
+                    engine
+                        .inner
+                        .write()
+                        .pending_offers
+                        .insert(transfer_id.clone(), entries);
+                    let summary = format!("{} 个文件", offer_entries.len());
+                    (
+                        hash,
+                        ClipboardPayload::FileOffer {
+                            transfer_id: transfer_id.clone(),
+                            files: offer_entries,
+                            total_bytes,
+                        },
+                        ClipboardHistoryEntry {
+                            id: Uuid::new_v4().to_string(),
+                            timestamp: now_hms(),
+                            source_device: format!("{local_name} (本机)"),
+                            kind: ClipboardEntryKind::Files,
+                            summary,
+                            size_bytes: total_bytes,
+                            transfer_id: Some(transfer_id),
+                        },
+                    )
+                }
+            };
+
+            engine.push_clipboard_history(history_entry);
+            let msg = ControlMessage::ClipboardSync {
+                seq,
+                origin_device_id: local_id,
+                content_hash: hash,
+                payload,
+            };
+
+            let eng_emit = engine.clone();
+            rt.spawn(async move {
+                for tx in targets {
+                    let _ = tx.send(msg.clone()).await;
+                }
+                eng_emit.emit_snapshot().await;
+            });
+        });
+    }
+
+    fn record_transfer_progress(&self, progress: TransferProgress) {
+        self.inner
+            .write()
+            .transfers
+            .insert(progress.transfer_id.clone(), progress.clone());
+        let _ = self
+            .events_tx
+            .send(EngineEvent::TransferProgress(progress));
+    }
+
+    /// Manually send files/folders to a connected peer (or to Host when in Client mode).
+    pub async fn send_files_to_peer(
+        self: &Arc<Self>,
+        target_device_id: Option<String>,
+        paths: Vec<String>,
+    ) -> Result<String, String> {
+        let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let entries =
+            collect_transfer_entries(&path_bufs).map_err(|e| format!("读取文件失败: {e}"))?;
+        if entries.is_empty() {
+            return Err("未选择有效文件".to_string());
+        }
+
+        let transfer_id = Uuid::new_v4().to_string();
+        let (bulk_tx, peer_name) = {
+            let g = self.inner.read();
+            match g.role {
+                DeviceRole::Host => {
+                    let peer = if let Some(id) = target_device_id.as_deref() {
+                        g.peers.get(id)
+                    } else {
+                        g.peers.values().next()
+                    }
+                    .ok_or_else(|| "未找到目标已连接设备".to_string())?;
+                    let tx = peer
+                        .bulk_tx
+                        .clone()
+                        .ok_or_else(|| "该设备的文件传输通道尚未就绪".to_string())?;
+                    (tx, peer.identity.device_name.clone())
+                }
+                DeviceRole::Client => {
+                    let tx = g
+                        .client_bulk_tx
+                        .clone()
+                        .ok_or_else(|| "尚未连接到主控端的文件传输通道".to_string())?;
+                    let name = g
+                        .client_connected_host
+                        .clone()
+                        .unwrap_or_else(|| "主控端".to_string());
+                    (tx, name)
+                }
+                DeviceRole::Stopped => return Err("请先启动主控或被控模式".to_string()),
+            }
+        };
+
+        let total_bytes: u64 = entries.iter().map(|(_, _, sz)| *sz).sum();
+        let total_files = entries.len() as u32;
+        self.record_transfer_progress(TransferProgress {
+            transfer_id: transfer_id.clone(),
+            peer_name: peer_name.clone(),
+            direction: TransferDirection::Send,
+            status: TransferStatus::InProgress,
+            current_file: entries[0].0.clone(),
+            completed_files: 0,
+            total_files,
+            transferred_bytes: 0,
+            total_bytes,
+            saved_paths: Vec::new(),
+            error: None,
+        });
+
+        bulk_tx
+            .send(BulkSendJob {
+                transfer_id: transfer_id.clone(),
+                entries,
+                set_clipboard_on_complete: false,
+            })
+            .await
+            .map_err(|_| "文件发送队列已关闭".to_string())?;
+
+        self.push_log(
+            "info",
+            format!("开始向 {peer_name} 发送 {total_files} 个文件"),
+        );
+        self.emit_snapshot().await;
+        Ok(transfer_id)
+    }
+
+    pub async fn set_paused(self: &Arc<Self>, paused: bool) {
+        let mut release_tx = None;
+        let cap_screen = {
+            let mut g = self.inner.write();
+            g.paused = paused;
+            if paused {
+                if let ActiveTarget::Remote { device_id, .. } = &g.active_target {
+                    release_tx = g.peers.get(device_id).map(|p| p.control_tx.clone());
+                }
+                g.active_target = ActiveTarget::Local;
+            }
+            (g.capture_handle.clone(), g.local_screen.clone())
+        };
+        if paused {
+            if let Some(cap) = cap_screen.0 {
+                cap.exit_remote_mode(
+                    cap_screen.1.virtual_x + cap_screen.1.virtual_width / 2,
+                    cap_screen.1.virtual_y + cap_screen.1.virtual_height / 2,
+                );
+            }
+            if let Some(tx) = release_tx {
+                let _ = tx.send(ControlMessage::Input(InputEvent::ReleaseAll)).await;
+                let _ = tx.send(ControlMessage::Leave).await;
+            }
+            self.push_log("info", "已暂停键鼠与剪贴板共享");
+        } else {
+            self.push_log("info", "已恢复键鼠与剪贴板共享");
+        }
+        self.emit_snapshot().await;
+    }
+
+    pub async fn force_release_focus(self: &Arc<Self>) {
+        let (release_tx, cap, screen) = {
+            let mut g = self.inner.write();
+            let tx = match &g.active_target {
+                ActiveTarget::Remote { device_id, .. } => {
+                    g.peers.get(device_id).map(|p| p.control_tx.clone())
+                }
+                ActiveTarget::Local => None,
+            };
+            g.active_target = ActiveTarget::Local;
+            (tx, g.capture_handle.clone(), g.local_screen.clone())
+        };
+        if let Some(cap) = cap {
+            cap.exit_remote_mode(
+                screen.virtual_x + screen.virtual_width / 2,
+                screen.virtual_y + screen.virtual_height / 2,
+            );
+        }
+        if let Some(tx) = release_tx {
+            let _ = tx.send(ControlMessage::Input(InputEvent::ReleaseAll)).await;
+            let _ = tx.send(ControlMessage::Leave).await;
+        }
+        self.push_log("info", "已手动将焦点释放回本机");
+        self.emit_snapshot().await;
+    }
+
+    pub async fn set_peer_position(
+        self: &Arc<Self>,
+        device_id: String,
+        pos: GridPos,
+    ) -> Result<(), String> {
+        {
+            let mut g = self.inner.write();
+            if g.topology.set_client_position(&device_id, pos).is_none() {
+                return Err("无法移动到该位置（不能覆盖本机中心格）".to_string());
+            }
+            g.config.peer_positions = g.topology.all_positions();
+            let _ = g.config.save();
+        }
+        self.push_log("info", format!("已调整设备屏幕位置至 ({}, {})", pos.x, pos.y));
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn disconnect_peer(self: &Arc<Self>, device_id: String) {
+        let name = self
+            .inner
+            .read()
+            .peers
+            .get(&device_id)
+            .map(|p| p.identity.device_name.clone())
+            .unwrap_or_else(|| device_id.clone());
+        self.remove_peer_and_recover_focus(&device_id, &name).await;
+    }
+
+    pub async fn update_config(self: &Arc<Self>, mut new_cfg: AppConfig) -> Result<(), String> {
+        {
+            let mut g = self.inner.write();
+            // Preserve immutable identity & remembered positions if empty.
+            new_cfg.device_id = g.config.device_id.clone();
+            if new_cfg.peer_positions.is_empty() {
+                new_cfg.peer_positions = g.config.peer_positions.clone();
+            }
+            new_cfg
+                .save()
+                .map_err(|e| format!("保存配置失败: {e}"))?;
+            g.config = new_cfg.clone();
+        }
+        self.clipboard.update_options(ClipboardOptions {
+            sync_text: new_cfg.clipboard_sync_text,
+            sync_image: new_cfg.clipboard_sync_image,
+            sync_files: new_cfg.clipboard_sync_files,
+            ..Default::default()
+        });
+        self.refresh_beacon();
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub fn minimize_to_tray_on_close(&self) -> bool {
+        self.inner.read().config.minimize_to_tray_on_close
+    }
+
+    pub fn saved_theme(&self) -> String {
+        self.inner.read().config.theme.clone()
+    }
+
+    pub async fn regenerate_pin(self: &Arc<Self>) -> String {
+        let pin = generate_pin();
+        {
+            let mut g = self.inner.write();
+            g.config.pin = pin.clone();
+            let _ = g.config.save();
+        }
+        self.push_log("info", "已重新生成 6 位配对 PIN 码");
+        self.emit_snapshot().await;
+        pin
+    }
+}

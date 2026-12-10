@@ -1,0 +1,23 @@
+[package]
+name = "crosslink-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crosslink-protocol.workspace = true
+crosslink-net.workspace = true
+crosslink-input.workspace = true
+crosslink-clipboard.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+dirs.workspace = true
+hostname.workspace = true
+rand.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+hex.workspace = true
