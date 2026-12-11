@@ -88,7 +88,7 @@ fn encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<V
     Ok(out)
 }
 
-/// Fast lossless RGB PNG encoder from strided 32-bit BGRA pixels (30-50ms for 1080p/Retina).
+/// Fast lossless RGB PNG encoder from strided 32-bit BGRA pixels (vectorized BGRA->RGB + NoFilter fast deflate).
 #[allow(dead_code)]
 fn encode_bgra_strided_fast_png(
     bgra: &[u8],
@@ -100,22 +100,23 @@ fn encode_bgra_strided_fast_png(
         return Err(CaptureError::Failed("Empty capture dimensions".into()));
     }
     let stride = bytes_per_row.max(width * 4);
-    let mut rgb = vec![0u8; width * height * 3];
+    let row_bytes_src = width * 4;
+    let row_bytes_dst = width * 3;
+    let mut rgb = vec![0u8; height * row_bytes_dst];
     for y in 0..height {
-        let src_row = y * stride;
-        let dst_row = y * width * 3;
-        for x in 0..width {
-            let sp = src_row + x * 4;
-            let dp = dst_row + x * 3;
-            if sp + 2 < bgra.len() {
-                rgb[dp] = bgra[sp + 2];
-                rgb[dp + 1] = bgra[sp + 1];
-                rgb[dp + 2] = bgra[sp];
-            }
+        let src_start = y * stride;
+        let Some(src_row) = bgra.get(src_start..src_start + row_bytes_src) else {
+            break;
+        };
+        let dst_row = &mut rgb[y * row_bytes_dst..(y + 1) * row_bytes_dst];
+        for (px, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+            dst[0] = px[2];
+            dst[1] = px[1];
+            dst[2] = px[0];
         }
     }
     let mut out = Vec::with_capacity((width * height / 3).max(16384));
-    let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Sub);
+    let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::NoFilter);
     enc.write_image(&rgb, width as u32, height as u32, ColorType::Rgb8.into())
         .map_err(|e| CaptureError::Failed(format!("PNG encode failed: {e}")))?;
     Ok(out)

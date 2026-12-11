@@ -43,6 +43,7 @@ export const PinWindow: React.FC = () => {
   const [peerPopover, setPeerPopover] = useState<boolean>(false);
 
   const hudTimerRef = useRef<number | null>(null);
+  const wheelRafRef = useRef<number | null>(null);
   const scaleRef = useRef(scale);
   const opacityRef = useRef(opacity);
   scaleRef.current = scale;
@@ -84,6 +85,9 @@ export const PinWindow: React.FC = () => {
       unlistenPromise.then((u) => u()).catch(() => {});
       if (hudTimerRef.current !== null) {
         window.clearTimeout(hudTimerRef.current);
+      }
+      if (wheelRafRef.current !== null) {
+        window.cancelAnimationFrame(wheelRafRef.current);
       }
     };
   }, [pinId]);
@@ -270,36 +274,45 @@ export const PinWindow: React.FC = () => {
     invoke("end_pin_drag", { pinId }).catch(() => {});
   };
 
+  const scheduleTransformSync = useCallback(() => {
+    if (!pinId || wheelRafRef.current !== null) return;
+    wheelRafRef.current = window.requestAnimationFrame(() => {
+      wheelRafRef.current = null;
+      invoke("update_pin_transform", {
+        pinId,
+        scale: scaleRef.current,
+        opacity: opacityRef.current,
+        logicalWidth: null,
+        logicalHeight: null,
+        pngBase64: null,
+      }).catch(() => {});
+    });
+  }, [pinId]);
+
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     e.preventDefault();
     if (!pinId) return;
     const dir = e.deltaY < 0 ? 1 : -1;
 
     if (e.ctrlKey || e.metaKey || e.shiftKey) {
-      const nextOp = Math.max(0.2, Math.min(1.0, Number((opacityRef.current + dir * 0.08).toFixed(2))));
+      const nextOp = Math.max(
+        0.2,
+        Math.min(1.0, Number((opacityRef.current + dir * 0.08).toFixed(2)))
+      );
+      opacityRef.current = nextOp;
       setOpacity(nextOp);
       flashHud(`透明度 ${Math.round(nextOp * 100)}%`);
-      invoke("update_pin_transform", {
-        pinId,
-        scale: scaleRef.current,
-        opacity: nextOp,
-        logicalWidth: null,
-        logicalHeight: null,
-        pngBase64: null,
-      }).catch(() => {});
+      scheduleTransformSync();
     } else {
       const factor = dir > 0 ? 1.1 : 1 / 1.1;
-      const nextScale = Math.max(0.25, Math.min(4.0, Number((scaleRef.current * factor).toFixed(3))));
+      const nextScale = Math.max(
+        0.25,
+        Math.min(4.0, Number((scaleRef.current * factor).toFixed(3)))
+      );
+      scaleRef.current = nextScale;
       setScale(nextScale);
       flashHud(`${Math.round(nextScale * 100)}%`);
-      invoke("update_pin_transform", {
-        pinId,
-        scale: nextScale,
-        opacity: opacityRef.current,
-        logicalWidth: null,
-        logicalHeight: null,
-        pngBase64: null,
-      }).catch(() => {});
+      scheduleTransformSync();
     }
   };
 

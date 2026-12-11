@@ -2008,6 +2008,23 @@ html[data-transparent-window="true"] #root {
   user-select: none;
 }
 
+.snip-bg-img {
+  position: fixed;
+  pointer-events: none;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+  will-change: transform;
+}
+
+.snip-layer-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
 .snip-canvas {
   display: block;
   width: 100%;

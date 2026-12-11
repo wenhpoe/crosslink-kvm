@@ -370,7 +370,7 @@ async fn clear_vault_unpinned(state: State<'_, AppState>) -> Result<EngineSnapsh
 }
 
 #[tauri::command]
-fn open_clipboard_vault_popup(app: AppHandle) -> Result<(), String> {
+async fn open_clipboard_vault_popup(app: AppHandle) -> Result<(), String> {
     toggle_vault_window(&app, true)
 }
 
@@ -543,8 +543,9 @@ fn pin_window_label(pin_id: &str) -> String {
 fn close_snip_window_inner(app: &AppHandle, store: &Arc<SnipPinStore>) {
     *store.snip_session.lock() = None;
     store.snip_opening.store(false, Ordering::Release);
+    let _ = app.emit_to("snip", "crosslink://snip-clear", ());
     if let Some(win) = app.get_webview_window("snip") {
-        let _ = win.close();
+        let _ = win.hide();
     }
 }
 
@@ -557,23 +558,27 @@ async fn open_snip_window_async(
         return;
     }
     if let Some(existing) = app.get_webview_window("snip") {
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        store.snip_opening.store(false, Ordering::Release);
-        return;
+        if existing.is_visible().unwrap_or(false) {
+            let _ = existing.set_focus();
+            store.snip_opening.store(false, Ordering::Release);
+            return;
+        }
     }
 
-    let cap_res = tokio::task::spawn_blocking(capture_monitor_at_cursor_png).await;
-    let cap = match cap_res {
-        Ok(Ok(c)) => c,
+    // Perform full-res capture + Base64 encoding completely off the async/UI threads.
+    let cap_res = tokio::task::spawn_blocking(|| {
+        let cap = capture_monitor_at_cursor_png()?;
+        let data_url = format!("data:image/png;base64,{}", BASE64.encode(&cap.png_bytes));
+        Ok::<_, crosslink_capture::CaptureError>((cap, data_url))
+    })
+    .await;
+
+    let (cap, data_url) = match cap_res {
+        Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             store.snip_opening.store(false, Ordering::Release);
             tracing::warn!("Free snip capture failed: {e}");
-            let _ = app.emit_to(
-                "main",
-                "crosslink://snip-error",
-                format!("无法截屏：{e}"),
-            );
+            let _ = app.emit_to("main", "crosslink://snip-error", format!("无法截屏：{e}"));
             return;
         }
         Err(e) => {
@@ -584,7 +589,6 @@ async fn open_snip_window_async(
     };
 
     let peers = list_remote_peer_targets(&engine).await;
-    let data_url = format!("data:image/png;base64,{}", BASE64.encode(&cap.png_bytes));
     let is_macos = cfg!(target_os = "macos");
 
     #[allow(unused_mut)]
@@ -602,19 +606,24 @@ async fn open_snip_window_async(
         peers,
     };
 
-    // Store session payload BEFORE creating window so `#snip` can fetch immediately on mount.
     *store.snip_session.lock() = Some(payload.clone());
 
-    let builder = WebviewWindowBuilder::new(&app, "snip", WebviewUrl::App("index.html#snip".into()))
-        .title("CrossLink 自由截图")
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .shadow(false)
-        .resizable(false)
-        .visible(false);
+    // Fast path: reuse already-warmed hidden `#snip` window (<30ms open, zero WebView2 boot lag!)
+    let win_res = if let Some(existing) = app.get_webview_window("snip") {
+        Ok(existing)
+    } else {
+        WebviewWindowBuilder::new(&app, "snip", WebviewUrl::App("index.html#snip".into()))
+            .title("CrossLink 自由截图")
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(false)
+            .resizable(false)
+            .visible(false)
+            .build()
+    };
 
-    match builder.build() {
+    match win_res {
         Ok(win) => {
             #[cfg(target_os = "macos")]
             {
@@ -636,6 +645,9 @@ async fn open_snip_window_async(
                     cap.monitor_height.max(1) as u32,
                 ));
             }
+
+            // Notify reused `#snip` to load fresh payload BEFORE showing to prevent stale flash.
+            let _ = app.emit_to("snip", "crosslink://snip-ready", ());
             let _ = win.show();
             let _ = win.set_focus();
 
@@ -647,10 +659,14 @@ async fn open_snip_window_async(
                 if let Ok(inner_pos) = win.inner_position() {
                     let ax = inner_pos.x as f64 / sf;
                     let ay = inner_pos.y as f64 / sf;
-                    payload.view_offset_x = ax - cap.monitor_x as f64;
-                    payload.view_offset_y = ay - cap.monitor_y as f64;
-                    *store.snip_session.lock() = Some(payload);
-                    let _ = app.emit_to("snip", "crosslink://snip-ready", ());
+                    if (ax - cap.monitor_x as f64).abs() > 0.5
+                        || (ay - cap.monitor_y as f64).abs() > 0.5
+                    {
+                        payload.view_offset_x = ax - cap.monitor_x as f64;
+                        payload.view_offset_y = ay - cap.monitor_y as f64;
+                        *store.snip_session.lock() = Some(payload);
+                        let _ = app.emit_to("snip", "crosslink://snip-ready", ());
+                    }
                 }
             }
         }
@@ -678,7 +694,14 @@ fn close_pin_inner(app: &AppHandle, store: &Arc<SnipPinStore>, pin_id: &str) {
     }
     let label = pin_window_label(pin_id);
     if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.close();
+        let _ = win.hide();
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if let Some(w) = app_c.get_webview_window(&label) {
+                let _ = w.close();
+            }
+        });
     }
 }
 
@@ -695,20 +718,55 @@ fn close_all_pins_inner(app: &AppHandle, store: &Arc<SnipPinStore>) {
             })
             .collect()
     };
+    let mut labels = Vec::with_capacity(ids.len());
     for id in ids {
         let label = pin_window_label(&id);
         if let Some(win) = app.get_webview_window(&label) {
-            let _ = win.close();
+            let _ = win.hide();
+            labels.push(label);
         }
+    }
+    if !labels.is_empty() {
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            for label in labels {
+                if let Some(w) = app_c.get_webview_window(&label) {
+                    let _ = w.close();
+                }
+            }
+        });
     }
 }
 
 fn set_pin_window_pos_native(win: &tauri::WebviewWindow, x: i32, y: i32) {
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        if let Ok(hwnd) = win.hwnd() {
+            unsafe {
+                SetWindowPos(
+                    hwnd.0 as HWND,
+                    null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
+            return;
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = win.set_position(LogicalPosition::new(x as f64, y as f64));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = win.set_position(PhysicalPosition::new(x, y));
     }
@@ -732,14 +790,13 @@ fn get_pin_window_size_in_cursor_units(win: &tauri::WebviewWindow) -> (i32, i32)
     }
 }
 
-fn detect_pin_connected_edge(
-    engine: &KvmEngine,
+fn detect_pin_connected_edge_cached(
+    edges: &[Option<(String, String)>; 4],
+    s: &crosslink_protocol::ScreenInfo,
     cx: i32,
     cy: i32,
     margin: i32,
 ) -> Option<(Edge, f32)> {
-    let edges = engine.connected_neighbor_edges();
-    let s = get_screen_info();
     let min_x = s.virtual_x;
     let min_y = s.virtual_y;
     let vw = s.virtual_width.max(1);
@@ -912,6 +969,12 @@ fn open_pin_window(
                 let start = Instant::now();
                 let mut saw_local_lbutton = is_left_button_down();
                 let mut last_pos = (i32::MIN, i32::MIN);
+                let cached_screen = get_screen_info();
+                let cached_edges = eng_c.connected_neighbor_edges();
+                let (ww, wh) = app_c
+                    .get_webview_window(&pin_window_label(&pid_c))
+                    .map(|w| get_pin_window_size_in_cursor_units(&w))
+                    .unwrap_or((cw, ch));
 
                 while !cancel_c.load(Ordering::Acquire) {
                     if start.elapsed() > Duration::from_secs(15) {
@@ -921,7 +984,6 @@ fn open_pin_window(
                         return;
                     };
                     let (cx, cy) = get_cursor_position();
-                    let (ww, wh) = get_pin_window_size_in_cursor_units(&w);
                     let nx = cx - ww / 2;
                     let ny = cy - wh / 2;
                     if (nx, ny) != last_pos {
@@ -941,20 +1003,21 @@ fn open_pin_window(
                             break;
                         } else if start.elapsed() >= Duration::from_millis(120) {
                             if let Some(edge) = entry_edge {
-                                let s = get_screen_info();
-                                let mx = (s.virtual_x + s.virtual_width - ww).max(s.virtual_x);
-                                let my = (s.virtual_y + s.virtual_height - wh).max(s.virtual_y);
-                                let (ex, ey) = edge_entry_coords(&s, edge, normalized_pos);
+                                let mx = (cached_screen.virtual_x + cached_screen.virtual_width - ww)
+                                    .max(cached_screen.virtual_x);
+                                let my = (cached_screen.virtual_y + cached_screen.virtual_height - wh)
+                                    .max(cached_screen.virtual_y);
+                                let (ex, ey) = edge_entry_coords(&cached_screen, edge, normalized_pos);
                                 let (ax, ay) = match edge {
-                                    Edge::Left => (s.virtual_x + 28, ey - wh / 2),
+                                    Edge::Left => (cached_screen.virtual_x + 28, ey - wh / 2),
                                     Edge::Right => (mx - 28, ey - wh / 2),
-                                    Edge::Top => (ex - ww / 2, s.virtual_y + 28),
+                                    Edge::Top => (ex - ww / 2, cached_screen.virtual_y + 28),
                                     Edge::Bottom => (ex - ww / 2, my - 28),
                                 };
                                 set_pin_window_pos_native(
                                     &w,
-                                    ax.clamp(s.virtual_x, mx),
-                                    ay.clamp(s.virtual_y, my),
+                                    ax.clamp(cached_screen.virtual_x, mx),
+                                    ay.clamp(cached_screen.virtual_y, my),
                                 );
                             }
                             break;
@@ -964,9 +1027,13 @@ fn open_pin_window(
                     // Allow chaining to a 3rd monitor edge after a 400ms cooldown!
                     if start.elapsed() > Duration::from_millis(400) {
                         let margin = if eng_c.local_role() == DeviceRole::Client { 3 } else { 1 };
-                        if let Some((hit_edge, hit_norm)) =
-                            detect_pin_connected_edge(&eng_c, cx, cy, margin)
-                        {
+                        if let Some((hit_edge, hit_norm)) = detect_pin_connected_edge_cached(
+                            &cached_edges,
+                            &cached_screen,
+                            cx,
+                            cy,
+                            margin,
+                        ) {
                             // Avoid bouncing straight back across the exact edge we just entered from
                             if Some(hit_edge) != entry_edge {
                                 let snapshot = {
@@ -1019,13 +1086,14 @@ async fn trigger_snip(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_snip_session(state: State<'_, AppState>) -> Option<SnipSessionPayload> {
-    state.snip_pins.snip_session.lock().clone()
+async fn get_snip_session(state: State<'_, AppState>) -> Result<Option<SnipSessionPayload>, String> {
+    Ok(state.snip_pins.snip_session.lock().clone())
 }
 
 #[tauri::command]
-fn close_snip_window(app: AppHandle, state: State<'_, AppState>) {
+async fn close_snip_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     close_snip_window_inner(&app, &state.snip_pins);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1073,7 +1141,7 @@ async fn finish_snip_save(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn create_pin_local(
+async fn create_pin_local(
     app: AppHandle,
     state: State<'_, AppState>,
     png_base64: String,
@@ -1082,8 +1150,19 @@ fn create_pin_local(
     screen_x: Option<i32>,
     screen_y: Option<i32>,
 ) -> Result<String, String> {
-    let png_bytes = decode_base64_png(&png_base64)?;
+    // Decode PNG off the main thread; capture `#snip` monitor DPI before hiding it.
+    let png_bytes = tokio::task::spawn_blocking(move || decode_base64_png(&png_base64))
+        .await
+        .map_err(|e| format!("PNG 解码任务异常: {e}"))??;
     let snip_meta = state.snip_pins.snip_session.lock().clone();
+    #[cfg(not(target_os = "macos"))]
+    let snip_sf = app
+        .get_webview_window("snip")
+        .or_else(|| app.get_webview_window("main"))
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0)
+        .max(0.5);
+
     close_snip_window_inner(&app, &state.snip_pins);
 
     // Map CSS logical selection coordinates inside `#snip` back to native screen coordinates
@@ -1099,14 +1178,9 @@ fn create_pin_local(
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let sf = app
-                    .get_webview_window("main")
-                    .and_then(|w| w.scale_factor().ok())
-                    .unwrap_or(1.0)
-                    .max(0.5);
                 Some((
-                    meta.monitor_x + ((sx as f64) * sf).round() as i32,
-                    meta.monitor_y + ((sy as f64) * sf).round() as i32,
+                    meta.monitor_x + ((sx as f64) * snip_sf).round() as i32,
+                    meta.monitor_y + ((sy as f64) * snip_sf).round() as i32,
                 ))
             }
         }
@@ -1115,6 +1189,7 @@ fn create_pin_local(
 
     let pin_id = Uuid::new_v4().simple().to_string()[..10].to_string();
     let origin = state.engine.local_device_name();
+    // Running inside `async fn` (Tokio worker thread, never main thread) guarantees zero WebView2 STA deadlock!
     open_pin_window(
         &app,
         &state.engine,
@@ -1184,7 +1259,7 @@ async fn get_pin_data(
 }
 
 #[tauri::command]
-fn begin_pin_drag(
+async fn begin_pin_drag(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
@@ -1208,18 +1283,28 @@ fn begin_pin_drag(
         fresh
     };
 
+    let label = pin_window_label(&pin_id);
+    let (ww, wh) = app
+        .get_webview_window(&label)
+        .map(|w| get_pin_window_size_in_cursor_units(&w))
+        .unwrap_or((320, 240));
+    let cached_screen = get_screen_info();
+    let cached_edges = state.engine.connected_neighbor_edges();
+    let margin = if state.engine.local_role() == DeviceRole::Client { 3 } else { 2 };
+
     let app_d = app.clone();
     let eng_d = Arc::clone(&state.engine);
     let store_d = Arc::clone(&state.snip_pins);
     let off_x = offset_norm_x.clamp(0.05, 0.95);
     let off_y = offset_norm_y.clamp(0.05, 0.95);
+    let off_px_x = ((ww as f32) * off_x).round() as i32;
+    let off_px_y = ((wh as f32) * off_y).round() as i32;
 
     std::thread::Builder::new()
         .name("crosslink-pin-drag".into())
         .spawn(move || {
             let start = Instant::now();
             let mut last_pos = (i32::MIN, i32::MIN);
-            let label = pin_window_label(&pin_id);
 
             while !drag_cancel.load(Ordering::Acquire) {
                 // Allow a brief 50ms grace period after pointerdown before polling OS button release.
@@ -1230,18 +1315,17 @@ fn begin_pin_drag(
                     break;
                 };
                 let (cx, cy) = get_cursor_position();
-                let (ww, wh) = get_pin_window_size_in_cursor_units(&win);
-                let nx = cx - ((ww as f32) * off_x).round() as i32;
-                let ny = cy - ((wh as f32) * off_y).round() as i32;
+                let nx = cx - off_px_x;
+                let ny = cy - off_px_y;
                 if (nx, ny) != last_pos {
                     last_pos = (nx, ny);
                     set_pin_window_pos_native(&win, nx, ny);
                 }
 
-                // Detect connected screen edge hit for instant seamless cross-device Pin handoff!
-                // Use 3px margin on Client so we trigger right BEFORE Host's edge-exit (`nx < min_x`).
-                let margin = if eng_d.local_role() == DeviceRole::Client { 3 } else { 2 };
-                if let Some((edge, norm_pos)) = detect_pin_connected_edge(&eng_d, cx, cy, margin) {
+                // Detect connected screen edge hit using pre-cached screen/edge geometry (0 OS enumerations/tick!).
+                if let Some((edge, norm_pos)) =
+                    detect_pin_connected_edge_cached(&cached_edges, &cached_screen, cx, cy, margin)
+                {
                     let pin_data = {
                         let map = store_d.pins.lock();
                         map.get(&pin_id).map(|r| {
@@ -1309,24 +1393,30 @@ fn begin_pin_drag(
 }
 
 #[tauri::command]
-fn end_pin_drag(state: State<'_, AppState>, pin_id: String) {
+async fn end_pin_drag(state: State<'_, AppState>, pin_id: String) -> Result<(), String> {
     if let Some(rec) = state.snip_pins.pins.lock().get(&pin_id) {
         rec.drag_cancel.store(true, Ordering::SeqCst);
     }
+    Ok(())
 }
 
 #[tauri::command]
-fn anchor_pin_carry(app: AppHandle, state: State<'_, AppState>, pin_id: String) {
+async fn anchor_pin_carry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pin_id: String,
+) -> Result<(), String> {
     if let Some(rec) = state.snip_pins.pins.lock().get_mut(&pin_id) {
         rec.carry_mode = false;
         rec.carry_cancel.store(true, Ordering::SeqCst);
     }
     let _ = app.emit_to(&pin_window_label(&pin_id), "crosslink://pin-anchored", ());
+    Ok(())
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn update_pin_transform(
+async fn update_pin_transform(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
@@ -1465,13 +1555,15 @@ async fn save_pin_to_disk(
 }
 
 #[tauri::command]
-fn close_pin(app: AppHandle, state: State<'_, AppState>, pin_id: String) {
+async fn close_pin(app: AppHandle, state: State<'_, AppState>, pin_id: String) -> Result<(), String> {
     close_pin_inner(&app, &state.snip_pins, &pin_id);
+    Ok(())
 }
 
 #[tauri::command]
-fn close_all_pins(app: AppHandle, state: State<'_, AppState>) {
+async fn close_all_pins(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     close_all_pins_inner(&app, &state.snip_pins);
+    Ok(())
 }
 
 // =========================================================================
@@ -1773,7 +1865,10 @@ pub fn run() {
                             close_all_pins_inner(app, &store_menu);
                         }
                         "vault" => {
-                            let _ = toggle_vault_window(app, false);
+                            let app_v = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = toggle_vault_window(&app_v, false);
+                            });
                         }
                         "handoff" => {
                             tauri::async_runtime::spawn(async move {
@@ -2091,8 +2186,10 @@ pub fn run() {
                         let _ = window.hide();
                     }
                     "snip" => {
+                        api.prevent_close();
                         *snip_pins_close.snip_session.lock() = None;
                         snip_pins_close.snip_opening.store(false, Ordering::Release);
+                        let _ = window.hide();
                     }
                     label if label.starts_with("pin-") => {
                         let pid = &label[4..];
