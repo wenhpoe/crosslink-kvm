@@ -70,17 +70,19 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 全链路性能深度优化与零内存泄漏稳定性架构
+            ## CrossLink KVM v__VERSION__ — Wi-Fi 超低延迟内核级优化（根治 200ms+ 延迟毛刺）
 
-            ### 1. 根治「OLED 预览 / 音频聚合 / Handoff / 时光机」四大核心功能卡顿
-            - **OLED 预览 & 画中画 & Sidecar 10 倍提速**：macOS 改用原生内存级 `CGDisplayCreateImage` 零盘读写采集（彻底告别每帧拉起 `screencapture` 子进程写临时文件与二次编解码）；Windows 复用持久像素缓冲消除每帧 8–33MB 堆分配抖动；新增发送背压丢帧门控，弱网下绝不堆积延迟旧帧
-            - **音频聚合零卡顿 & 零杂音**：彻底消除实时音频采集/播放中断回调中的高频堆内存分配与嵌套锁竞争；48kHz 立体声零拷贝直通；网络抖动欠载自动指数平滑淡出消除爆音；音频驱动启动全部迁入后台线程（含 4 秒超时保护）并新增 60fps 独立无阻塞滑块调音通道
-            - **剪贴板 & 时光机告别高 CPU 与内存溢出 (OOM)**：接入 Windows `GetClipboardSequenceNumber` 与 macOS `NSPasteboard.changeCount` 系统原生变更计数，空闲轮询 **0% CPU、0 拷贝、0 重复 PNG 编码**；为时光机原始 PNG 内存加上 **24MB / 6 张硬上限**（旧条目自动释放原图仅保留 ~4KB 缩略图），单条文本截断保护，快照列表彻底杜绝克隆原图字节，异步落盘不阻塞引擎锁
-            - **Handoff 接力防卡死**：前台浏览器 URL 捕获加入 2.5 秒超时熔断与防连点状态反馈
+            ### 1. 内核级 QoS 与 Apple Silicon Wi-Fi 抗休眠（根治 100–200ms DTIM 抖动）
+            - **WMM `AC_VO` 最高优先级标记**：为所有交互控制通道（ControlInput TCP & UDP Fast-Lane）注入 IPv4 `IP_TOS = 0xB8`（DSCP 46 EF）与 macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VO`，在 Wi-Fi 路由器空口竞争中优先于视频流/文件传输调度；大文件/画面 Bulk 通道保持默认优先级绝不抢占键鼠
+            - **90ms 主动 UDP 抗休眠保活与真实链路 RTT 测速**：切入被控设备时自动以 90ms 节拍发送 41 字节加密 UDP 微探针，阻止 macOS Wi-Fi 进入 802.11 DTIM 省电休眠（切回本机后自动降频至 1.2s 省电）；实时延迟直接由独立 OS 线程单调微秒时钟 + EWMA 计算，不再被 TCP 重传超时 (RTO) 污染
 
-            ### 2. 全局引擎与前端 IPC 零空转优化（长期挂机内存恒定）
-            - **定向 IPC 窗口路由与事件合并**：快照合并防抖（≤ 9Hz），空闲发现周期与 RTT 稳定时停止无意义广播；画面帧、快照与传输进度按窗口可见性精准投递（最小化到托盘时前端 0 渲染空转），彻底不唤醒隐藏 WebView
-            - **全集合严格有界防泄漏**：传输历史（≤ 24 条）、待发送文件表（≤ 16 条）、时光机条目（硬上限 80 条）、Overlay 定时器 `Set` 自动回收与断连缩略图清理，确保 7×24 小时挂机内存平稳无泄漏
+            ### 2. 250Hz 零首帧微聚合 & 零队头阻塞（HoL）调度架构
+            - **自适应 4ms（250Hz）零首帧延迟微聚合**：静默后的首帧鼠标移动保持 **0.0ms 零额外延迟** 直发；1000Hz 高回报率鼠标连续滑动自动聚合成 ≤ 250 pkt/s，降低 4 倍 Wi-Fi 空口风暴与 macOS WindowServer 负载；任意点击/按键/滚轮事件到达前瞬时冲刷待发位移，保证像素级精准与零点击延迟；Windows 主控自动启用 1ms 高精度多媒体定时器（RAII 退出自动恢复）
+            - **双向控制通道零队头阻塞**：主控端与被控端控制帧读取循环全面异步拆分——`Input / Enter / Leave / Ping / SonarPing` 同步零 `.await` 立即执行，剪贴板同步、跨屏文件拖放探测、音频初始化与快照广播全部移至独立后台任务，彻底杜绝点击/按键卡在重消息后排队
+            - **RFC 6479 64 包抗乱序滑动窗口 & 加密帧缓冲复用**：UDP 接收端升级为 WireGuard 风格 64 包抗重放滑动窗口，彻底解决 Wi-Fi A-MPDU 或音频/探针并发乱序丢包；TCP 加密读写器复用内存缓冲消除高频小包堆分配
+
+            ### 3. 前端通道状态可视化诊断
+            - OLED 拓扑设备卡片现直接区分显示 **`UDP Xms`** 与 **`TCP Xms`** 并按延迟区间（≤25ms 绿 / 25–80ms 琥珀 / >80ms 红）着色；若防火墙阻断 UDP 24800 端口导致回退 TCP，顶部自动亮起 **`TCP 回退`** 诊断提示徽章
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

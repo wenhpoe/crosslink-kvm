@@ -16,6 +16,7 @@ use crosslink_protocol::{
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
+use socket2::SockRef;
 use std::net::SocketAddr;
 use std::time::Duration;
 use thiserror::Error;
@@ -77,9 +78,65 @@ async fn read_plain_frame<T: for<'de> Deserialize<'de>>(
     Ok(decode_message(&payload)?)
 }
 
+/// Tag interactive low-latency sockets (ControlInput TCP & UDP Fast-Lane) with:
+/// - IPv4 `IP_TOS = 0xB8` (DSCP 46 EF / Wi-Fi WMM `AC_VO` highest-priority voice/real-time queue)
+/// - macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VO` (keeps Apple Silicon Wi-Fi out of 200ms DTIM sleep!)
+/// - Low-jitter 256 KiB kernel buffers (while keeping BulkTransfer unmarked so file copies never starve input).
+pub(crate) fn tune_low_latency_tcp(stream: &TcpStream, is_control: bool) {
+    let _ = stream.set_nodelay(true);
+    if !is_control {
+        return;
+    }
+    let sock = SockRef::from(stream);
+    let _ = sock.set_tos(0xB8);
+    let _ = sock.set_send_buffer_size(256 * 1024);
+    let _ = sock.set_recv_buffer_size(256 * 1024);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SO_NET_SERVICE_TYPE = 0x1116, NET_SERVICE_TYPE_VO = 4 (interactive low-latency voice/HID)
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_VO: libc::c_int = 4;
+        let val = NET_SERVICE_TYPE_VO;
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&val as *const libc::c_int) as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+pub(crate) fn tune_low_latency_udp(socket: &std::net::UdpSocket) {
+    let sock = SockRef::from(socket);
+    let _ = sock.set_tos(0xB8);
+    let _ = sock.set_send_buffer_size(256 * 1024);
+    let _ = sock.set_recv_buffer_size(256 * 1024);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_VO: libc::c_int = 4;
+        let val = NET_SERVICE_TYPE_VO;
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&val as *const libc::c_int) as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 pub struct EncryptedReader {
     reader: OwnedReadHalf,
     cipher: CipherHalf,
+    buf: Vec<u8>,
 }
 
 impl EncryptedReader {
@@ -90,9 +147,13 @@ impl EncryptedReader {
         if len > MAX_FRAME_SIZE + 64 {
             return Err(ProtocolError::FrameTooLarge(len).into());
         }
-        let mut ciphertext = vec![0u8; len];
-        self.reader.read_exact(&mut ciphertext).await?;
-        let plaintext = self.cipher.decrypt(&ciphertext)?;
+        self.buf.resize(len, 0);
+        self.reader.read_exact(&mut self.buf).await?;
+        let plaintext = self.cipher.decrypt(&self.buf)?;
+        // Shrink scratch buffer back down if a large clipboard/file frame temporarily grew it.
+        if self.buf.capacity() > 64 * 1024 {
+            self.buf = Vec::with_capacity(4096);
+        }
         Ok(decode_message(&plaintext)?)
     }
 }
@@ -100,6 +161,7 @@ impl EncryptedReader {
 pub struct EncryptedWriter {
     writer: OwnedWriteHalf,
     cipher: CipherHalf,
+    frame_buf: Vec<u8>,
 }
 
 impl EncryptedWriter {
@@ -107,10 +169,14 @@ impl EncryptedWriter {
         let plaintext = encode_message(msg)?;
         let ciphertext = self.cipher.encrypt(&plaintext)?;
         let len = ciphertext.len() as u32;
-        let mut frame = Vec::with_capacity(4 + ciphertext.len());
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(&ciphertext);
-        self.writer.write_all(&frame).await?;
+        self.frame_buf.clear();
+        self.frame_buf.reserve(4 + ciphertext.len());
+        self.frame_buf.extend_from_slice(&len.to_be_bytes());
+        self.frame_buf.extend_from_slice(&ciphertext);
+        self.writer.write_all(&self.frame_buf).await?;
+        if self.frame_buf.capacity() > 64 * 1024 {
+            self.frame_buf = Vec::with_capacity(4096);
+        }
         Ok(())
     }
 }
@@ -212,6 +278,7 @@ pub async fn accept_handshake(
             tx_prefix: ciphers.udp_tx_prefix,
             rx_prefix: ciphers.udp_rx_prefix,
         };
+        tune_low_latency_tcp(&stream, client_hello.channel == ChannelKind::ControlInput);
         let (read_half, write_half) = stream.into_split();
         Ok(HandshakedConnection {
             channel: client_hello.channel,
@@ -221,10 +288,12 @@ pub async fn accept_handshake(
             reader: EncryptedReader {
                 reader: read_half,
                 cipher: ciphers.rx,
+                buf: Vec::with_capacity(4096),
             },
             writer: EncryptedWriter {
                 writer: write_half,
                 cipher: ciphers.tx,
+                frame_buf: Vec::with_capacity(4096),
             },
             udp_keys,
         })
@@ -306,6 +375,7 @@ pub async fn connect_handshake(
             tx_prefix: ciphers.udp_tx_prefix,
             rx_prefix: ciphers.udp_rx_prefix,
         };
+        tune_low_latency_tcp(&stream, channel == ChannelKind::ControlInput);
         let (read_half, write_half) = stream.into_split();
         Ok(HandshakedConnection {
             channel,
@@ -315,10 +385,12 @@ pub async fn connect_handshake(
             reader: EncryptedReader {
                 reader: read_half,
                 cipher: ciphers.rx,
+                buf: Vec::with_capacity(4096),
             },
             writer: EncryptedWriter {
                 writer: write_half,
                 cipher: ciphers.tx,
+                frame_buf: Vec::with_capacity(4096),
             },
             udp_keys,
         })

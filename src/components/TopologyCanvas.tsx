@@ -393,14 +393,21 @@ export const TopologyCanvas: React.FC<Props> = ({
               <MonitorUp size={11} /> SIDECAR
             </span>
           )}
-          {snapshot.udp_fast_lane_active && (
+          {snapshot.udp_fast_lane_active ? (
             <span
               className="tag-chip ok"
-              title="加密 UDP Fast-Lane 已激活：鼠标位移零队头阻塞直传"
+              title="加密 UDP Fast-Lane 已激活：250Hz 零首帧微聚合 + WMM 高优队列 + 90ms Wi-Fi 抗休眠保活"
             >
               <Zap size={11} /> UDP
             </span>
-          )}
+          ) : hasRealPeers ? (
+            <span
+              className="tag-chip orange"
+              title="UDP 24800 快车道未打通（当前走 TCP 回退，Wi-Fi 丢包时易出现 200ms 延迟毛刺）。请在主控端防火墙放行 UDP 24800 端口"
+            >
+              <Wifi size={11} /> TCP 回退
+            </span>
+          ) : null}
           <span className="tag-chip ok">FOCUS · {activeFocusLabel}</span>
         </div>
       </div>
@@ -583,12 +590,40 @@ export const TopologyCanvas: React.FC<Props> = ({
                               {osLabel(dev.os)} · {dev.screen.virtual_width}×
                               {dev.screen.virtual_height}
                             </span>
-                            {!dev.is_host && dev.rtt_ms != null && (
-                              <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-                                <Wifi size={10} color="#22c55e" />
-                                {dev.rtt_ms}ms
-                              </span>
-                            )}
+                            {!dev.is_host && dev.rtt_ms != null && (() => {
+                              const isUdp = peerInfo
+                                ? peerInfo.udp_fast_lane_active
+                                : snapshot.udp_fast_lane_active;
+                              const rttColor =
+                                dev.rtt_ms <= 25
+                                  ? "#22c55e"
+                                  : dev.rtt_ms <= 80
+                                  ? "#f59e0b"
+                                  : "#ef4444";
+                              return (
+                                <span
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 3,
+                                    color: rttColor,
+                                    fontWeight: 600,
+                                  }}
+                                  title={
+                                    isUdp
+                                      ? `加密 UDP 快车道实时往返延迟 ${dev.rtt_ms}ms`
+                                      : `当前走 TCP 回退通道（延迟 ${dev.rtt_ms}ms），请检查主控端防火墙是否放行 UDP ${snapshot.config.port}`
+                                  }
+                                >
+                                  {isUdp ? (
+                                    <Zap size={9.5} color={rttColor} />
+                                  ) : (
+                                    <Wifi size={10} color={rttColor} />
+                                  )}
+                                  {isUdp ? "UDP" : "TCP"} {dev.rtt_ms}ms
+                                </span>
+                              );
+                            })()}
                           </div>
 
                           <div className="unit-row" style={{ position: "relative", zIndex: 1 }}>

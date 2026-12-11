@@ -4,8 +4,58 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+/// RFC 6479 / WireGuard-style 64-packet sliding anti-replay window.
+/// Prevents replay attacks while tolerating minor UDP reordering between concurrent senders
+/// (e.g., mouse router + anti-DTIM ping task, or audio capture thread + pong echo thread)
+/// and Wi-Fi 802.11 A-MPDU reordering.
+#[derive(Debug, Default)]
+struct ReplayWindow {
+    max_seq: u64,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    /// Fast pre-decrypt check: returns `true` if `seq` is definitely a replay or too old.
+    #[inline]
+    fn is_replay(&self, seq: u64) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if seq > self.max_seq {
+            return false;
+        }
+        let diff = self.max_seq - seq;
+        if diff >= 64 {
+            return true;
+        }
+        (self.bitmap & (1u64 << diff)) != 0
+    }
+
+    /// Post-AEAD-authentication commit: updates the window only for authentic packets.
+    #[inline]
+    fn record(&mut self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        if seq > self.max_seq {
+            let shift = seq - self.max_seq;
+            if shift >= 64 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.max_seq = seq;
+        } else {
+            let diff = self.max_seq - seq;
+            if diff < 64 {
+                self.bitmap |= 1u64 << diff;
+            }
+        }
+    }
+}
 
 const HEADER_LEN: usize = 16; // 8-byte session_token + 8-byte BE seq
 const AEAD_TAG_LEN: usize = 16;
@@ -16,6 +66,8 @@ const TAG_REGISTER: u8 = 0x01;
 const TAG_REGISTER_ACK: u8 = 0x02;
 const TAG_MOUSE_REL: u8 = 0x03;
 const TAG_AUDIO_PCM: u8 = 0x04;
+const TAG_UDP_PING: u8 = 0x05;
+const TAG_UDP_PONG: u8 = 0x06;
 
 /// Session-derived keys for the encrypted UDP Fast-Lane (mouse + LAN audio bridge).
 #[derive(Debug, Clone, Copy)]
@@ -35,9 +87,13 @@ pub struct UdpPeerHandle {
     tx_cipher: UdpDatagramCipher,
     rx_cipher: UdpDatagramCipher,
     tx_seq: AtomicU64,
-    last_rx_seq: AtomicU64,
+    rx_window: Mutex<ReplayWindow>,
     remote_addr: RwLock<Option<SocketAddr>>,
     active: AtomicBool,
+    focused: AtomicBool,
+    epoch: Instant,
+    /// EWMA-smoothed RTT in 0.1 ms units (0 = no UDP pong received yet; >= 1 = valid sample).
+    rtt_tenths_ms: AtomicU64,
 }
 
 impl UdpPeerHandle {
@@ -45,6 +101,84 @@ impl UdpPeerHandle {
     #[inline]
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// Track whether the Host cursor currently resides on this peer so the anti-DTIM Wi-Fi
+    /// keepalive switches to 90ms active cadence only while controlling the peer.
+    #[inline]
+    pub fn set_focused(&self, focused: bool) {
+        self.focused.store(focused, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_focused(&self) -> bool {
+        self.focused.load(Ordering::Acquire)
+    }
+
+    /// Returns the EWMA-smoothed wire-level UDP RTT in milliseconds (unaffected by TCP HoL/RTO).
+    #[inline]
+    pub fn rtt_ms(&self) -> Option<u64> {
+        let tenths = self.rtt_tenths_ms.load(Ordering::Acquire);
+        if tenths == 0 {
+            None
+        } else {
+            Some((tenths + 5) / 10)
+        }
+    }
+
+    /// Send an encrypted 41-byte UDP micro-ping to measure true wire RTT and prevent
+    /// macOS Apple Silicon Wi-Fi 802.11 DTIM power-save sleep (100-200ms stalls).
+    #[inline]
+    pub fn send_ping(&self) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let addr = match self.remote_addr.read().ok().and_then(|g| *g) {
+            Some(a) => a,
+            None => return false,
+        };
+        let sent_us = self.epoch.elapsed().as_micros() as u64;
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut plaintext = [0u8; 9];
+        plaintext[0] = TAG_UDP_PING;
+        plaintext[1..9].copy_from_slice(&sent_us.to_be_bytes());
+
+        let mut packet = [0u8; HEADER_LEN + 9 + AEAD_TAG_LEN];
+        packet[..8].copy_from_slice(&self.token);
+        packet[8..16].copy_from_slice(&seq.to_be_bytes());
+
+        if self
+            .tx_cipher
+            .encrypt_seq_into(seq, &plaintext, &mut packet[HEADER_LEN..])
+            .is_err()
+        {
+            return false;
+        }
+        self.socket.send_to(&packet, addr).is_ok()
+    }
+
+    fn record_pong(&self, sent_us: u64) {
+        let now_us = self.epoch.elapsed().as_micros() as u64;
+        if now_us < sent_us {
+            return;
+        }
+        let rtt_us = now_us - sent_us;
+        // Ignore bogus samples from OS sleep/wake (> 10s).
+        if rtt_us > 10_000_000 {
+            return;
+        }
+        let sample_tenths = ((rtt_us + 50) / 100).max(1);
+        let prev = self.rtt_tenths_ms.load(Ordering::Acquire);
+        let smoothed = if prev == 0 {
+            sample_tenths
+        } else if sample_tenths < prev {
+            // Fast recovery when Wi-Fi wakes up from a spike.
+            ((prev + sample_tenths) / 2).max(1)
+        } else {
+            // Smooth EWMA (75% history, 25% new sample) to absorb isolated Wi-Fi jitter.
+            ((prev * 3 + sample_tenths + 2) / 4).max(1)
+        };
+        self.rtt_tenths_ms.store(smoothed, Ordering::Release);
     }
 
     /// Zero-allocation, synchronous encrypted UDP transmission of relative mouse movement.
@@ -122,6 +256,7 @@ impl UdpFastHost {
         FAudio: Fn(&str, u32, u8, &[i16]) + Send + Sync + 'static,
     {
         let socket = UdpSocket::bind(format!("0.0.0.0:{port}"))?;
+        crate::tune_low_latency_udp(&socket);
         let local_port = socket.local_addr()?.port();
         let _ = socket.set_read_timeout(Some(Duration::from_millis(120)));
 
@@ -180,8 +315,12 @@ impl UdpFastHost {
                         continue;
                     };
 
-                    let last = peer.last_rx_seq.load(Ordering::Relaxed);
-                    if seq <= last {
+                    if peer
+                        .rx_window
+                        .lock()
+                        .map(|w| w.is_replay(seq))
+                        .unwrap_or(true)
+                    {
                         continue;
                     }
 
@@ -191,7 +330,12 @@ impl UdpFastHost {
                     if pt_len == 0 {
                         continue;
                     }
-                    peer.last_rx_seq.store(seq, Ordering::Relaxed);
+                    if let Ok(mut w) = peer.rx_window.lock() {
+                        if w.is_replay(seq) {
+                            continue;
+                        }
+                        w.record(seq);
+                    }
 
                     match pt[0] {
                         TAG_REGISTER => {
@@ -228,6 +372,10 @@ impl UdpFastHost {
                                 );
                             }
                         }
+                        TAG_UDP_PONG if pt_len == 9 => {
+                            let sent_us = u64::from_be_bytes(pt[1..9].try_into().unwrap());
+                            peer.record_pong(sent_us);
+                        }
                         _ => {}
                     }
                 }
@@ -254,9 +402,12 @@ impl UdpFastHost {
             tx_cipher: UdpDatagramCipher::new(keys.tx_key, keys.tx_prefix),
             rx_cipher: UdpDatagramCipher::new(keys.rx_key, keys.rx_prefix),
             tx_seq: AtomicU64::new(0),
-            last_rx_seq: AtomicU64::new(0),
+            rx_window: Mutex::new(ReplayWindow::default()),
             remote_addr: RwLock::new(None),
             active: AtomicBool::new(false),
+            focused: AtomicBool::new(false),
+            epoch: Instant::now(),
+            rtt_tenths_ms: AtomicU64::new(0),
         });
         if let Ok(mut map) = self.peers.write() {
             map.insert(keys.session_token, Arc::clone(&handle));
@@ -309,6 +460,7 @@ impl UdpFastClient {
             "0.0.0.0:0"
         };
         let socket = UdpSocket::bind(bind_addr)?;
+        crate::tune_low_latency_udp(&socket);
         socket.connect(host_udp_addr)?;
         let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
 
@@ -328,7 +480,7 @@ impl UdpFastClient {
             .name("crosslink-udp-fast-client".into())
             .spawn(move || {
                 let rx_cipher = UdpDatagramCipher::new(keys.rx_key, keys.rx_prefix);
-                let mut last_rx_seq: u64 = 0;
+                let mut rx_window = ReplayWindow::default();
 
                 let send_register = || {
                     let seq = rx_tx_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -390,7 +542,7 @@ impl UdpFastClient {
                         continue;
                     }
                     let seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
-                    if seq <= last_rx_seq {
+                    if rx_window.is_replay(seq) {
                         continue;
                     }
 
@@ -400,7 +552,7 @@ impl UdpFastClient {
                     if pt_len == 0 {
                         continue;
                     }
-                    last_rx_seq = seq;
+                    rx_window.record(seq);
 
                     match pt[0] {
                         TAG_REGISTER_ACK => {
@@ -416,6 +568,25 @@ impl UdpFastClient {
                             let dx = i32::from_be_bytes(pt[1..5].try_into().unwrap());
                             let dy = i32::from_be_bytes(pt[5..9].try_into().unwrap());
                             on_mouse_rel(dx, dy);
+                        }
+                        TAG_UDP_PING if pt_len == 9 => {
+                            if !rx_active.swap(true, Ordering::Release) {
+                                on_ready();
+                            }
+                            // Echo TAG_UDP_PONG immediately inside this real-time OS thread (0 Tokio hops).
+                            let pong_seq = rx_tx_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            let mut pong_pt = [0u8; 9];
+                            pong_pt[0] = TAG_UDP_PONG;
+                            pong_pt[1..9].copy_from_slice(&pt[1..9]);
+                            let mut pong_pkt = [0u8; HEADER_LEN + 9 + AEAD_TAG_LEN];
+                            pong_pkt[..8].copy_from_slice(&keys.session_token);
+                            pong_pkt[8..16].copy_from_slice(&pong_seq.to_be_bytes());
+                            if rx_tx_cipher
+                                .encrypt_seq_into(pong_seq, &pong_pt, &mut pong_pkt[HEADER_LEN..])
+                                .is_ok()
+                            {
+                                let _ = rx_socket.send(&pong_pkt);
+                            }
                         }
                         _ => {}
                     }
@@ -495,7 +666,6 @@ mod tests {
     use crate::crypto::{
         derive_session_ciphers, generate_ephemeral_keypair, handshake_transcript, random_nonce32,
     };
-    use std::sync::Mutex;
     use x25519_dalek::PublicKey;
 
     #[test]
@@ -576,20 +746,48 @@ mod tests {
         assert!(peer_handle.send_mouse_rel(12, -5));
         assert!(peer_handle.send_mouse_rel(-3, 27));
 
+        // UDP micro-ping / anti-DTIM RTT measurement
+        peer_handle.set_focused(true);
+        assert!(peer_handle.is_focused());
+        assert!(peer_handle.send_ping());
+
         // Audio Client -> Host
         let pcm: Vec<i16> = (0..480).map(|i| ((i as i32 * 37) - 8000) as i16).collect();
         assert!(client.send_audio_pcm(48000, 2, &pcm));
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline
-            && (received.lock().unwrap().len() < 2 || received_audio.lock().unwrap().len() < 480)
+            && (received.lock().unwrap().len() < 2
+                || received_audio.lock().unwrap().len() < 480
+                || peer_handle.rtt_ms().is_none())
         {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(*received.lock().unwrap(), vec![(12, -5), (-3, 27)]);
         assert_eq!(*received_audio.lock().unwrap(), pcm);
+        assert!(peer_handle.rtt_ms().unwrap() < 100);
 
         client.stop();
         host.stop();
+    }
+
+    #[test]
+    fn replay_window_tolerates_reordering_and_blocks_duplicates() {
+        let mut w = ReplayWindow::default();
+        assert!(w.is_replay(0));
+        assert!(!w.is_replay(3));
+        w.record(3);
+        assert!(w.is_replay(3));
+        // Out-of-order seq 2 arrives right after seq 3 (e.g. concurrent audio + pong)
+        assert!(!w.is_replay(2));
+        w.record(2);
+        assert!(w.is_replay(2));
+        // Advance far ahead and verify old packets outside 64-packet window are rejected
+        assert!(!w.is_replay(100));
+        w.record(100);
+        assert!(w.is_replay(36)); // diff = 64 -> expired
+        assert!(!w.is_replay(37)); // diff = 63 -> still inside window
+        w.record(37);
+        assert!(w.is_replay(37));
     }
 }
