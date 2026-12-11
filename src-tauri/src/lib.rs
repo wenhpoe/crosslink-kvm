@@ -52,6 +52,7 @@ struct SnipSessionPayload {
 
 struct PinRecord {
     pin_id: String,
+    window_label: String,
     origin_device_name: String,
     logical_width: u32,
     logical_height: u32,
@@ -88,10 +89,16 @@ struct SnipPinStore {
     snip_opening: AtomicBool,
     pins: Mutex<HashMap<String, PinRecord>>,
     pin_order: Mutex<VecDeque<String>>,
+    /// Monotonic sequence for globally unique Pin window labels (`pin-<id>-<seq>`) so reusing a
+    /// `pin_id` across Host <-> Client roundtrips NEVER collides with an async-closing WebView2!
+    next_window_seq: AtomicU64,
     /// Tracks `PinCarryDrop` control events that arrive milliseconds before the Bulk PNG finishes.
     recently_dropped: Mutex<VecDeque<(String, Instant)>>,
-    /// Currently dragged floating Pin ID (enables instant Client -> Host handoff on `PinEdgeProbe`).
-    dragging_pin_id: Mutex<Option<String>>,
+    /// Currently dragged floating Pin `(pin_id, window_label)` for instant `PinEdgeProbe` handoff.
+    dragging_pin_id: Mutex<Option<(String, String)>>,
+    /// Currently carried floating Pin `(pin_id, window_label, started_at)` so a Pin carried onto
+    /// Client can be dragged straight back to Host without releasing the mouse button first.
+    carrying_pin_id: Mutex<Option<(String, String, Instant)>>,
     /// Keeps the latest native OS popup menu alive (required for async GTK popup menus on Linux).
     active_context_menu: Mutex<Option<Menu<tauri::Wry>>>,
 }
@@ -103,10 +110,45 @@ impl SnipPinStore {
             snip_opening: AtomicBool::new(false),
             pins: Mutex::new(HashMap::new()),
             pin_order: Mutex::new(VecDeque::with_capacity(16)),
+            next_window_seq: AtomicU64::new(1),
             recently_dropped: Mutex::new(VecDeque::with_capacity(16)),
             dragging_pin_id: Mutex::new(None),
+            carrying_pin_id: Mutex::new(None),
             active_context_menu: Mutex::new(None),
         })
+    }
+
+    fn alloc_pin_window_label(&self, pin_id: &str) -> String {
+        let seq = self.next_window_seq.fetch_add(1, Ordering::Relaxed);
+        format!("pin-{pin_id}-{seq}")
+    }
+
+    fn label_for_pin(&self, pin_id: &str) -> Option<String> {
+        self.pins.lock().get(pin_id).map(|r| r.window_label.clone())
+    }
+
+    fn clear_drag_if_matches(&self, pin_id: &str, label: Option<&str>) {
+        let mut d = self.dragging_pin_id.lock();
+        let should_clear = match (d.as_ref(), label) {
+            (Some((pid, lbl)), Some(expected)) => pid == pin_id && lbl == expected,
+            (Some((pid, _)), None) => pid == pin_id,
+            _ => false,
+        };
+        if should_clear {
+            *d = None;
+        }
+    }
+
+    fn clear_carry_if_matches(&self, pin_id: &str, label: Option<&str>) {
+        let mut c = self.carrying_pin_id.lock();
+        let should_clear = match (c.as_ref(), label) {
+            (Some((pid, lbl, _)), Some(expected)) => pid == pin_id && lbl == expected,
+            (Some((pid, _, _)), None) => pid == pin_id,
+            _ => false,
+        };
+        if should_clear {
+            *c = None;
+        }
     }
 
     fn record_carry_dropped(&self, pin_id: &str) {
@@ -553,8 +595,19 @@ async fn list_remote_peer_targets(engine: &Arc<KvmEngine>) -> Vec<SnipPeerTarget
     out
 }
 
-fn pin_window_label(pin_id: &str) -> String {
-    format!("pin-{pin_id}")
+/// Hide a Pin window immediately and destroy its WebView asynchronously after 45ms so the
+/// caller's thread never stalls on WebView2/WKWebView teardown and never deadlocks window rebuilds.
+fn hide_and_close_label(app: &AppHandle, label: String) {
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.hide();
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            if let Some(w) = app_c.get_webview_window(&label) {
+                let _ = w.close();
+            }
+        });
+    }
 }
 
 fn close_snip_window_inner(app: &AppHandle, store: &Arc<SnipPinStore>) {
@@ -705,49 +758,42 @@ fn close_pin_inner(app: &AppHandle, store: &Arc<SnipPinStore>, pin_id: &str) {
         }
         rec
     };
+    store.clear_drag_if_matches(pin_id, None);
+    store.clear_carry_if_matches(pin_id, None);
     if let Some(rec) = removed {
         rec.carry_cancel.store(true, Ordering::SeqCst);
         rec.drag_cancel.store(true, Ordering::SeqCst);
-    }
-    let label = pin_window_label(pin_id);
-    if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.hide();
-        let app_c = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            if let Some(w) = app_c.get_webview_window(&label) {
-                let _ = w.close();
-            }
-        });
+        hide_and_close_label(app, rec.window_label);
     }
 }
 
 fn close_all_pins_inner(app: &AppHandle, store: &Arc<SnipPinStore>) {
-    let ids: Vec<String> = {
+    let win_labels: Vec<String> = {
         let mut map = store.pins.lock();
         let mut order = store.pin_order.lock();
         order.clear();
         map.drain()
-            .map(|(id, rec)| {
+            .map(|(_, rec)| {
                 rec.carry_cancel.store(true, Ordering::SeqCst);
                 rec.drag_cancel.store(true, Ordering::SeqCst);
-                id
+                rec.window_label
             })
             .collect()
     };
-    let mut labels = Vec::with_capacity(ids.len());
-    for id in ids {
-        let label = pin_window_label(&id);
+    *store.dragging_pin_id.lock() = None;
+    *store.carrying_pin_id.lock() = None;
+    let mut to_close = Vec::with_capacity(win_labels.len());
+    for label in win_labels {
         if let Some(win) = app.get_webview_window(&label) {
             let _ = win.hide();
-            labels.push(label);
+            to_close.push(label);
         }
     }
-    if !labels.is_empty() {
+    if !to_close.is_empty() {
         let app_c = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            for label in labels {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            for label in to_close {
                 if let Some(w) = app_c.get_webview_window(&label) {
                     let _ = w.close();
                 }
@@ -878,13 +924,17 @@ fn open_pin_window(
 
     let carry_cancel = Arc::new(AtomicBool::new(!effective_carry));
     let drag_cancel = Arc::new(AtomicBool::new(true));
+    // Always allocate a globally unique window label (`pin-<id>-<seq>`) so dragging a Pin back
+    // and forth across Host <-> Client NEVER calls `build()` on an async-closing WebView2 label!
+    let label = store.alloc_pin_window_label(&pin_id);
 
-    {
+    let prev_label = {
         let mut map = store.pins.lock();
-        if let Some(prev) = map.insert(
+        let prev = map.insert(
             pin_id.clone(),
             PinRecord {
                 pin_id: pin_id.clone(),
+                window_label: label.clone(),
                 origin_device_name,
                 logical_width: clamped_w,
                 logical_height: clamped_h,
@@ -896,19 +946,19 @@ fn open_pin_window(
                 carry_cancel: Arc::clone(&carry_cancel),
                 drag_cancel: Arc::clone(&drag_cancel),
             },
-        ) {
-            prev.carry_cancel.store(true, Ordering::SeqCst);
-            prev.drag_cancel.store(true, Ordering::SeqCst);
-        }
+        );
         let mut order = store.pin_order.lock();
         if !order.contains(&pin_id) {
             order.push_back(pin_id.clone());
         }
-    }
-
-    let label = pin_window_label(&pin_id);
-    if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.close();
+        prev.map(|p| {
+            p.carry_cancel.store(true, Ordering::SeqCst);
+            p.drag_cancel.store(true, Ordering::SeqCst);
+            p.window_label
+        })
+    };
+    if let Some(old_lbl) = prev_label {
+        hide_and_close_label(app, old_lbl);
     }
 
     let win_w = ((clamped_w as f64) * (clamped_scale as f64)).clamp(64.0, 2400.0);
@@ -936,6 +986,18 @@ fn open_pin_window(
         .visible(false)
         .build()
         .map_err(|e| format!("无法创建悬浮贴图窗口: {e}"))?;
+
+    // Guard against races where this Pin was closed or superseded while WebView2 was booting.
+    let still_owner = store
+        .pins
+        .lock()
+        .get(&pin_id)
+        .map(|r| r.window_label == label)
+        .unwrap_or(false);
+    if !still_owner {
+        hide_and_close_label(app, label);
+        return Ok(());
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -980,10 +1042,12 @@ fn open_pin_window(
 
     // Spawn 60Hz carry-mode tracker when a Pin arrives via cross-screen edge drag!
     if effective_carry {
+        *store.carrying_pin_id.lock() = Some((pin_id.clone(), label.clone(), Instant::now()));
         let app_c = app.clone();
         let eng_c = Arc::clone(engine);
         let store_c = Arc::clone(store);
         let pid_c = pin_id;
+        let label_c = label;
         let cancel_c = carry_cancel;
         let role_at_open = engine.local_role();
 
@@ -993,10 +1057,11 @@ fn open_pin_window(
                 let start = Instant::now();
                 let mut saw_local_lbutton = is_left_button_down();
                 let mut last_pos = (i32::MIN, i32::MIN);
+                let mut left_entry_edge = entry_edge.is_none();
                 let cached_screen = get_screen_info();
                 let cached_edges = eng_c.connected_neighbor_edges();
                 let (ww, wh) = app_c
-                    .get_webview_window(&pin_window_label(&pid_c))
+                    .get_webview_window(&label_c)
                     .map(|w| get_pin_window_size_in_cursor_units(&w))
                     .unwrap_or((cw, ch));
 
@@ -1004,7 +1069,8 @@ fn open_pin_window(
                     if start.elapsed() > Duration::from_secs(15) {
                         break;
                     }
-                    let Some(w) = app_c.get_webview_window(&pin_window_label(&pid_c)) else {
+                    let Some(w) = app_c.get_webview_window(&label_c) else {
+                        store_c.clear_carry_if_matches(&pid_c, Some(&label_c));
                         return;
                     };
                     let (cx, cy) = get_cursor_position();
@@ -1013,6 +1079,26 @@ fn open_pin_window(
                     if (nx, ny) != last_pos {
                         last_pos = (nx, ny);
                         set_pin_window_pos_native(&w, nx, ny);
+                    }
+
+                    // Once the user moves >50px away from the entry edge, allow dragging the
+                    // carried Pin straight back across that same edge without releasing LButton!
+                    if !left_entry_edge {
+                        if let Some(edge) = entry_edge {
+                            let far_enough = match edge {
+                                Edge::Left => cx >= cached_screen.virtual_x + 50,
+                                Edge::Right => {
+                                    cx <= cached_screen.virtual_x + cached_screen.virtual_width - 51
+                                }
+                                Edge::Top => cy >= cached_screen.virtual_y + 50,
+                                Edge::Bottom => {
+                                    cy <= cached_screen.virtual_y + cached_screen.virtual_height - 51
+                                }
+                            };
+                            if far_enough {
+                                left_entry_edge = true;
+                            }
+                        }
                     }
 
                     // On Host (or Standalone), monitor the physical OS left mouse button:
@@ -1048,8 +1134,8 @@ fn open_pin_window(
                         }
                     }
 
-                    // Allow chaining to a 3rd monitor edge after a 400ms cooldown!
-                    if start.elapsed() > Duration::from_millis(400) {
+                    // Allow continuous back-and-forth or 3rd-monitor chaining after 320ms cooldown.
+                    if start.elapsed() > Duration::from_millis(320) {
                         let margin = if eng_c.local_role() == DeviceRole::Client { 3 } else { 1 };
                         if let Some((hit_edge, hit_norm)) = detect_pin_connected_edge_cached(
                             &cached_edges,
@@ -1058,32 +1144,15 @@ fn open_pin_window(
                             cy,
                             margin,
                         ) {
-                            // Avoid bouncing straight back across the exact edge we just entered from
-                            if Some(hit_edge) != entry_edge {
-                                let snapshot = {
-                                    let map = store_c.pins.lock();
-                                    map.get(&pid_c).map(|r| {
-                                        (
-                                            r.logical_width,
-                                            r.logical_height,
-                                            r.scale,
-                                            r.opacity,
-                                            r.png_bytes.clone(),
-                                        )
-                                    })
-                                };
-                                if let Some((lw, lh, sc, op, png)) = snapshot {
-                                    cancel_c.store(true, Ordering::SeqCst);
-                                    close_pin_inner(&app_c, &store_c, &pid_c);
-                                    let eng_ho = Arc::clone(&eng_c);
-                                    let pid_ho = pid_c.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        let _ = eng_ho
-                                            .handoff_pin_across_edge(
-                                                pid_ho, hit_edge, hit_norm, lw, lh, sc, op, png,
-                                            )
-                                            .await;
-                                    });
+                            if Some(hit_edge) != entry_edge || left_entry_edge {
+                                if trigger_pin_edge_handoff(
+                                    &app_c,
+                                    &eng_c,
+                                    &store_c,
+                                    &pid_c,
+                                    hit_edge,
+                                    hit_norm,
+                                ) {
                                     return;
                                 }
                             }
@@ -1093,10 +1162,13 @@ fn open_pin_window(
                     std::thread::sleep(Duration::from_millis(16));
                 }
 
+                store_c.clear_carry_if_matches(&pid_c, Some(&label_c));
                 if let Some(rec) = store_c.pins.lock().get_mut(&pid_c) {
-                    rec.carry_mode = false;
+                    if rec.window_label == label_c {
+                        rec.carry_mode = false;
+                    }
                 }
-                let _ = app_c.emit_to(&pin_window_label(&pid_c), "crosslink://pin-anchored", ());
+                let _ = app_c.emit_to(&label_c, "crosslink://pin-anchored", ());
             });
     }
 
@@ -1290,32 +1362,35 @@ fn trigger_pin_edge_handoff(
     edge: Edge,
     norm_pos: f32,
 ) -> bool {
-    let pin_data = {
-        let map = store.pins.lock();
-        map.get(pin_id).map(|r| {
-            r.drag_cancel.store(true, Ordering::SeqCst);
-            r.carry_cancel.store(true, Ordering::SeqCst);
-            (
-                r.origin_device_name.clone(),
-                r.logical_width,
-                r.logical_height,
-                r.scale,
-                r.opacity,
-                r.png_bytes.clone(),
-            )
-        })
+    // Atomically REMOVE `pin_id` inside the lock so concurrent callers (8ms drag thread +
+    // Host `PinEdgeProbe` + 60Hz carry thread) can NEVER race and send duplicate `PinImage`s!
+    let removed = {
+        let mut map = store.pins.lock();
+        let rec = map.remove(pin_id);
+        if rec.is_some() {
+            let mut order = store.pin_order.lock();
+            if let Some(pos) = order.iter().position(|id| id == pin_id) {
+                order.remove(pos);
+            }
+        }
+        rec
     };
-    let Some((origin_name, lw, lh, sc, op, png)) = pin_data else {
+    let Some(rec) = removed else {
         return false;
     };
-    {
-        let mut d = store.dragging_pin_id.lock();
-        if d.as_deref() == Some(pin_id) {
-            *d = None;
-        }
-    }
+    rec.drag_cancel.store(true, Ordering::SeqCst);
+    rec.carry_cancel.store(true, Ordering::SeqCst);
+    store.clear_drag_if_matches(pin_id, None);
+    store.clear_carry_if_matches(pin_id, None);
     engine.set_client_file_drag_suppressed(false);
-    close_pin_inner(app, store, pin_id);
+    hide_and_close_label(app, rec.window_label);
+
+    let origin_name = rec.origin_device_name;
+    let lw = rec.logical_width;
+    let lh = rec.logical_height;
+    let sc = rec.scale;
+    let op = rec.opacity;
+    let png = rec.png_bytes;
 
     let eng_ho = Arc::clone(engine);
     let app_ho = app.clone();
@@ -1336,23 +1411,26 @@ fn trigger_pin_edge_handoff(
             .await
         {
             tracing::warn!("Cross-device Pin handoff failed: {err}");
-            // Safe fallback: restore Pin locally so the user never loses their image!
-            let _ = open_pin_window(
-                &app_ho,
-                &eng_ho,
-                &store_ho,
-                pid_ho,
-                origin_name,
-                lw,
-                lh,
-                sc,
-                op,
-                None,
-                0.5,
-                None,
-                false,
-                png,
-            );
+            // Safe fallback on blocking pool so we never stall Tokio workers or lose the Pin!
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = open_pin_window(
+                    &app_ho,
+                    &eng_ho,
+                    &store_ho,
+                    pid_ho,
+                    origin_name,
+                    lw,
+                    lh,
+                    sc,
+                    op,
+                    None,
+                    0.5,
+                    None,
+                    false,
+                    png,
+                );
+            })
+            .await;
         }
     });
     true
@@ -1368,7 +1446,7 @@ async fn begin_pin_drag(
     scale: f32,
     opacity: f32,
 ) -> Result<(), String> {
-    let drag_cancel = {
+    let (drag_cancel, label) = {
         let mut map = state.snip_pins.pins.lock();
         let rec = map
             .get_mut(&pin_id)
@@ -1380,13 +1458,13 @@ async fn begin_pin_drag(
         rec.drag_cancel.store(true, Ordering::SeqCst);
         let fresh = Arc::new(AtomicBool::new(false));
         rec.drag_cancel = Arc::clone(&fresh);
-        fresh
+        (fresh, rec.window_label.clone())
     };
 
-    *state.snip_pins.dragging_pin_id.lock() = Some(pin_id.clone());
+    state.snip_pins.clear_carry_if_matches(&pin_id, None);
+    *state.snip_pins.dragging_pin_id.lock() = Some((pin_id.clone(), label.clone()));
     state.engine.set_client_file_drag_suppressed(true);
 
-    let label = pin_window_label(&pin_id);
     let (ww, wh) = app
         .get_webview_window(&label)
         .map(|w| get_pin_window_size_in_cursor_units(&w))
@@ -1402,6 +1480,7 @@ async fn begin_pin_drag(
     let off_y = offset_norm_y.clamp(0.05, 0.95);
     let off_px_x = ((ww as f32) * off_x).round() as i32;
     let off_px_y = ((wh as f32) * off_y).round() as i32;
+    let poll_ms: u64 = if cfg!(target_os = "macos") { 14 } else { 8 };
 
     std::thread::Builder::new()
         .name("crosslink-pin-drag".into())
@@ -1434,15 +1513,10 @@ async fn begin_pin_drag(
                     }
                 }
 
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(poll_ms));
             }
 
-            {
-                let mut d = store_d.dragging_pin_id.lock();
-                if d.as_deref() == Some(pin_id.as_str()) {
-                    *d = None;
-                }
-            }
+            store_d.clear_drag_if_matches(&pin_id, Some(&label));
             eng_d.set_client_file_drag_suppressed(false);
         })
         .map_err(|e| format!("无法启动贴图拖动线程: {e}"))?;
@@ -1455,12 +1529,7 @@ async fn end_pin_drag(state: State<'_, AppState>, pin_id: String) -> Result<(), 
     if let Some(rec) = state.snip_pins.pins.lock().get(&pin_id) {
         rec.drag_cancel.store(true, Ordering::SeqCst);
     }
-    {
-        let mut d = state.snip_pins.dragging_pin_id.lock();
-        if d.as_deref() == Some(pin_id.as_str()) {
-            *d = None;
-        }
-    }
+    state.snip_pins.clear_drag_if_matches(&pin_id, None);
     state.engine.set_client_file_drag_suppressed(false);
     Ok(())
 }
@@ -1471,11 +1540,18 @@ async fn anchor_pin_carry(
     state: State<'_, AppState>,
     pin_id: String,
 ) -> Result<(), String> {
-    if let Some(rec) = state.snip_pins.pins.lock().get_mut(&pin_id) {
-        rec.carry_mode = false;
-        rec.carry_cancel.store(true, Ordering::SeqCst);
+    let label = {
+        let mut map = state.snip_pins.pins.lock();
+        map.get_mut(&pin_id).map(|rec| {
+            rec.carry_mode = false;
+            rec.carry_cancel.store(true, Ordering::SeqCst);
+            rec.window_label.clone()
+        })
+    };
+    state.snip_pins.clear_carry_if_matches(&pin_id, None);
+    if let Some(lbl) = label {
+        let _ = app.emit_to(&lbl, "crosslink://pin-anchored", ());
     }
-    let _ = app.emit_to(&pin_window_label(&pin_id), "crosslink://pin-anchored", ());
     Ok(())
 }
 
@@ -1498,7 +1574,7 @@ async fn update_pin_transform(
         None => None,
     };
 
-    let (target_w, target_h) = {
+    let (target_w, target_h, label) = {
         let mut map = state.snip_pins.pins.lock();
         let rec = map
             .get_mut(&pin_id)
@@ -1518,10 +1594,11 @@ async fn update_pin_transform(
         (
             ((rec.logical_width as f64) * (rec.scale as f64)).clamp(64.0, 2400.0),
             ((rec.logical_height as f64) * (rec.scale as f64)).clamp(64.0, 1600.0),
+            rec.window_label.clone(),
         )
     };
 
-    if let Some(win) = app.get_webview_window(&pin_window_label(&pin_id)) {
+    if let Some(win) = app.get_webview_window(&label) {
         // Resize around window center so scroll-wheel zooming feels natural & rock-steady!
         let old_pos = win.outer_position().ok();
         let old_size = win.outer_size().ok();
@@ -1639,7 +1716,9 @@ async fn show_pin_context_menu(
     state: State<'_, AppState>,
     pin_id: String,
 ) -> Result<(), String> {
-    let label = pin_window_label(&pin_id);
+    let Some(label) = state.snip_pins.label_for_pin(&pin_id) else {
+        return Ok(());
+    };
     let Some(win) = app.get_webview_window(&label) else {
         return Ok(());
     };
@@ -1744,7 +1823,9 @@ async fn show_pin_peer_menu(
     state: State<'_, AppState>,
     pin_id: String,
 ) -> Result<(), String> {
-    let label = pin_window_label(&pin_id);
+    let Some(label) = state.snip_pins.label_for_pin(&pin_id) else {
+        return Ok(());
+    };
     let Some(win) = app.get_webview_window(&label) else {
         return Ok(());
     };
@@ -2154,14 +2235,16 @@ pub fn run() {
                         "close" => close_pin_inner(app_h, &store_pinctx, pin_id),
                         "close_all" => close_all_pins_inner(app_h, &store_pinctx),
                         "copy" | "save" | "rotate" | "reset" | "move" | "mirror" => {
-                            let _ = app_h.emit_to(
-                                &pin_window_label(pin_id),
-                                "crosslink://pin-action",
-                                PinMenuActionPayload {
-                                    action: action.to_string(),
-                                    device_id,
-                                },
-                            );
+                            if let Some(label) = store_pinctx.label_for_pin(pin_id) {
+                                let _ = app_h.emit_to(
+                                    &label,
+                                    "crosslink://pin-action",
+                                    PinMenuActionPayload {
+                                        action: action.to_string(),
+                                        device_id,
+                                    },
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -2382,43 +2465,72 @@ pub fn run() {
                                 carry_mode,
                                 png_bytes,
                             } => {
-                                if let Err(e) = open_pin_window(
-                                    &app_handle,
-                                    &eng_bg,
-                                    &store_bg,
-                                    pin_id,
-                                    origin_device_name,
-                                    logical_width,
-                                    logical_height,
-                                    scale,
-                                    opacity,
-                                    entry_edge,
-                                    normalized_pos,
-                                    None,
-                                    carry_mode,
-                                    png_bytes,
-                                ) {
-                                    tracing::warn!("open_pin_window failed: {e}");
-                                }
+                                // Spawn off the EngineEvent broadcast loop on a blocking pool thread
+                                // so WebView2/WKWebView boot NEVER stalls overlay/snapshot/probe events!
+                                let app_p = app_handle.clone();
+                                let eng_p = eng_bg.clone();
+                                let st_p = store_bg.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    if let Err(e) = open_pin_window(
+                                        &app_p,
+                                        &eng_p,
+                                        &st_p,
+                                        pin_id,
+                                        origin_device_name,
+                                        logical_width,
+                                        logical_height,
+                                        scale,
+                                        opacity,
+                                        entry_edge,
+                                        normalized_pos,
+                                        None,
+                                        carry_mode,
+                                        png_bytes,
+                                    ) {
+                                        tracing::warn!("open_pin_window failed: {e}");
+                                    }
+                                });
                             }
                             UiActionEvent::PinCarryDropped { pin_id } => {
                                 store_bg.record_carry_dropped(&pin_id);
-                                if let Some(rec) = store_bg.pins.lock().get_mut(&pin_id) {
-                                    rec.carry_mode = false;
-                                    rec.carry_cancel.store(true, Ordering::SeqCst);
+                                store_bg.clear_carry_if_matches(&pin_id, None);
+                                let label = {
+                                    let mut map = store_bg.pins.lock();
+                                    map.get_mut(&pin_id).map(|rec| {
+                                        rec.carry_mode = false;
+                                        rec.carry_cancel.store(true, Ordering::SeqCst);
+                                        rec.window_label.clone()
+                                    })
+                                };
+                                if let Some(lbl) = label {
+                                    let _ = app_handle.emit_to(
+                                        &lbl,
+                                        "crosslink://pin-anchored",
+                                        (),
+                                    );
                                 }
-                                let _ = app_handle.emit_to(
-                                    &pin_window_label(&pin_id),
-                                    "crosslink://pin-anchored",
-                                    (),
-                                );
                             }
                             UiActionEvent::PinEdgeProbe {
                                 edge,
                                 normalized_pos,
                             } => {
-                                if let Some(active_pin_id) = store_bg.dragging_pin_id.lock().clone()
-                                {
+                                let probe_pin_id = store_bg
+                                    .dragging_pin_id
+                                    .lock()
+                                    .as_ref()
+                                    .map(|(pid, _)| pid.clone())
+                                    .or_else(|| {
+                                        store_bg.carrying_pin_id.lock().as_ref().and_then(
+                                            |(pid, _, started)| {
+                                                if started.elapsed() >= Duration::from_millis(320) {
+                                                    Some(pid.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            },
+                                        )
+                                    });
+                                if let Some(active_pin_id) = probe_pin_id {
                                     let _ = trigger_pin_edge_handoff(
                                         &app_handle,
                                         &eng_bg,
@@ -2458,14 +2570,30 @@ pub fn run() {
                         let _ = window.hide();
                     }
                     label if label.starts_with("pin-") => {
-                        let pid = &label[4..];
-                        if let Some(rec) = snip_pins_close.pins.lock().remove(pid) {
-                            rec.carry_cancel.store(true, Ordering::SeqCst);
-                            rec.drag_cancel.store(true, Ordering::SeqCst);
-                        }
-                        let mut order = snip_pins_close.pin_order.lock();
-                        if let Some(pos) = order.iter().position(|id| id == pid) {
-                            order.remove(pos);
+                        // Only remove the Pin record whose active `window_label` matches this
+                        // exact closing window (prevents a deferred old window from deleting a
+                        // newly reopened Pin with the same `pin_id`!).
+                        let matching_pid = {
+                            let mut map = snip_pins_close.pins.lock();
+                            let found = map
+                                .iter()
+                                .find(|(_, rec)| rec.window_label == label)
+                                .map(|(pid, _)| pid.clone());
+                            if let Some(ref pid) = found {
+                                if let Some(rec) = map.remove(pid) {
+                                    rec.carry_cancel.store(true, Ordering::SeqCst);
+                                    rec.drag_cancel.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            found
+                        };
+                        if let Some(pid) = matching_pid {
+                            let mut order = snip_pins_close.pin_order.lock();
+                            if let Some(pos) = order.iter().position(|id| id == &pid) {
+                                order.remove(pos);
+                            }
+                            snip_pins_close.clear_drag_if_matches(&pid, Some(label));
+                            snip_pins_close.clear_carry_if_matches(&pid, Some(label));
                         }
                     }
                     _ => {}

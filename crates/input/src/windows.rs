@@ -1702,11 +1702,19 @@ impl InputCaptureHandle for WindowsCaptureHandle {
 
     fn exit_remote_mode(&self, return_x: i32, return_y: i32) {
         let state = shared_hook_state();
+        let phys_left_down = is_left_button_down();
         state.return_x.store(return_x, Ordering::Relaxed);
         state.return_y.store(return_y, Ordering::Relaxed);
         state.captured.store(false, Ordering::SeqCst);
         state.remote_file_dragging.store(false, Ordering::Release);
-        state.local_left_down.store(false, Ordering::Release);
+        // Preserve actual physical LButton state! When returning to Host while carrying a Pin or
+        // File from Client -> Host, keeping `local_left_down = true` prevents `LocalMouseMove`
+        // from bouncing focus back to Client, and suppressing the Host OLE catcher prevents
+        // re-catching the incoming drag until the user releases the mouse button.
+        state.local_left_down.store(phys_left_down, Ordering::Release);
+        state
+            .drag_catch_suppressed
+            .store(phys_left_down, Ordering::Release);
         post_hide_catcher(state);
         unsafe {
             SetCursorPos(return_x, return_y);

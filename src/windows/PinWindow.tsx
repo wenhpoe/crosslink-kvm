@@ -73,44 +73,61 @@ export const PinWindow: React.FC = () => {
     }, 1100);
   }, []);
 
-  // Load Pin data from Tauri backend
+  // Subscribe to backend Pin events FIRST, then load Pin data so an early `pin-anchored` event
+  // arriving during WebView mount can never be missed.
   useEffect(() => {
     if (!pinId) return;
     let active = true;
-    invoke<PinClientData>("get_pin_data", { pinId })
-      .then((res) => {
+    let unlistenAnchorFn: (() => void) | null = null;
+    let unlistenActionFn: (() => void) | null = null;
+
+    const init = async () => {
+      try {
+        const [uAnchor, uAction] = await Promise.all([
+          listen("crosslink://pin-anchored", () => {
+            if (!active) return;
+            setCarryMode(false);
+            setAnchorFlash(true);
+            window.setTimeout(() => setAnchorFlash(false), 550);
+          }),
+          listen<PinMenuActionPayload>("crosslink://pin-action", (event) => {
+            const a = actionsRef.current;
+            if (!a) return;
+            const { action, device_id } = event.payload;
+            if (action === "copy") void a.copy();
+            else if (action === "save") void a.save();
+            else if (action === "rotate") void a.rotate();
+            else if (action === "reset") void a.reset();
+            else if (action === "move") void a.beam(device_id ?? null, true);
+            else if (action === "mirror") void a.beam(device_id ?? null, false);
+            else if (action === "close") a.close();
+            else if (action === "close_all") a.closeAll();
+          }),
+        ]);
+        if (!active) {
+          uAnchor();
+          uAction();
+          return;
+        }
+        unlistenAnchorFn = uAnchor;
+        unlistenActionFn = uAction;
+
+        const res = await invoke<PinClientData>("get_pin_data", { pinId });
         if (!active) return;
         setData(res);
         setScale(res.scale);
         setOpacity(res.opacity);
         setCarryMode(res.carry_mode);
-      })
-      .catch(() => {});
-
-    const unlistenAnchor = listen("crosslink://pin-anchored", () => {
-      setCarryMode(false);
-      setAnchorFlash(true);
-      window.setTimeout(() => setAnchorFlash(false), 550);
-    });
-
-    const unlistenAction = listen<PinMenuActionPayload>("crosslink://pin-action", (event) => {
-      const a = actionsRef.current;
-      if (!a) return;
-      const { action, device_id } = event.payload;
-      if (action === "copy") void a.copy();
-      else if (action === "save") void a.save();
-      else if (action === "rotate") void a.rotate();
-      else if (action === "reset") void a.reset();
-      else if (action === "move") void a.beam(device_id ?? null, true);
-      else if (action === "mirror") void a.beam(device_id ?? null, false);
-      else if (action === "close") a.close();
-      else if (action === "close_all") a.closeAll();
-    });
+      } catch {
+        // Ignore if window was closed or handed off mid-mount
+      }
+    };
+    void init();
 
     return () => {
       active = false;
-      unlistenAnchor.then((u) => u()).catch(() => {});
-      unlistenAction.then((u) => u()).catch(() => {});
+      if (unlistenAnchorFn) unlistenAnchorFn();
+      if (unlistenActionFn) unlistenActionFn();
       if (hudTimerRef.current !== null) {
         window.clearTimeout(hudTimerRef.current);
       }

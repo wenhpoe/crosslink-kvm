@@ -2002,6 +2002,9 @@ impl InputCaptureHandle for MacCaptureHandle {
         self.state
             .remote_file_dragging
             .store(false, Ordering::Release);
+        self.state
+            .pb_modified_this_hold
+            .store(false, Ordering::Release);
         *self.state.sub_rem.lock() = (0.0, 0.0);
         unsafe {
             let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE);
@@ -2924,6 +2927,7 @@ impl MacClientFileDragWatcher {
                 let mut drag_armed = false;
                 let mut last_trigger_ms = 0u64;
                 let mut last_bounds = Instant::now();
+                let mut last_idle_sync = Instant::now();
 
                 while !st.stopped.load(Ordering::Acquire) {
                     if st.edges_mask.load(Ordering::Relaxed) == 0 {
@@ -2943,17 +2947,25 @@ impl MacClientFileDragWatcher {
                     }
 
                     let down = is_left_button_down();
-                    if down && !was_down {
-                        // Establish fresh baseline on mouse down so past drags never misfire.
-                        let _ = PasteboardSynchronize(pb);
-                        pb_modified_this_hold = false;
-                    } else if !down && was_down {
-                        pb_modified_this_hold = false;
-                        *st.pending_probe.lock() = None;
-                        if drag_armed {
-                            drag_armed = false;
-                            on_event(ClientDragEvent::LocalLeftButtonUp);
+                    if !down {
+                        if was_down {
+                            // Clear baseline right when button releases so next drag is fresh.
+                            let _ = PasteboardSynchronize(pb);
+                            last_idle_sync = Instant::now();
+                            pb_modified_this_hold = false;
+                            *st.pending_probe.lock() = None;
+                            if drag_armed {
+                                drag_armed = false;
+                                on_event(ClientDragEvent::LocalLeftButtonUp);
+                            }
+                        } else if last_idle_sync.elapsed() >= Duration::from_millis(250) {
+                            // Keep pasteboard baseline synced while idle so fast Finder drags
+                            // (<25ms after mouse down) NEVER have their MODIFIED flag swallowed!
+                            let _ = PasteboardSynchronize(pb);
+                            last_idle_sync = Instant::now();
                         }
+                    } else if !was_down {
+                        pb_modified_this_hold = false;
                     }
                     was_down = down;
 

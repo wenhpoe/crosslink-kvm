@@ -181,6 +181,9 @@ struct IncomingFileDrag {
     drop_norm_pos: Option<(f32, f32)>,
     reply_tx: Option<mpsc::Sender<ControlMessage>>,
     saved_paths: Option<(PathBuf, Vec<PathBuf>)>,
+    /// True when Host pulled focus back from Client during a Client -> Host drag and is
+    /// watching Host's own physical LButton (so synthetic Client release from `Leave` is ignored).
+    watch_local_lbutton: bool,
 }
 
 /// Apply the configured cross-OS modifier mapping between Host and Client.
@@ -297,6 +300,7 @@ pub struct KvmEngine {
     remote_left_down: AtomicBool,
     last_edge_probe_ms: AtomicU64,
     last_fs_guard_log_ms: AtomicU64,
+    last_switch_ms: AtomicU64,
     last_snip_trigger_ms: AtomicU64,
     hot_state_version: Arc<AtomicU64>,
     services_started: AtomicBool,
@@ -386,6 +390,7 @@ impl KvmEngine {
             remote_left_down: AtomicBool::new(false),
             last_edge_probe_ms: AtomicU64::new(0),
             last_fs_guard_log_ms: AtomicU64::new(0),
+            last_switch_ms: AtomicU64::new(0),
             last_snip_trigger_ms: AtomicU64::new(0),
             hot_state_version: Arc::new(AtomicU64::new(1)),
             services_started: AtomicBool::new(false),
@@ -2109,8 +2114,22 @@ impl KvmEngine {
                 self.handle_incoming_handoff(kind, content, from_device).await;
             }
             ControlMessage::FileDragDrop { transfer_id } => {
-                let inj = self.host_injector.read().clone();
-                self.handle_incoming_file_drag_drop(transfer_id, inj).await;
+                // When Host took over focus during a Client -> Host drag, `ControlMessage::Leave`
+                // releases Client's synthetic LButton and causes Client's watcher to send a
+                // synthetic `FileDragDrop`. Ignore it while Host's physical LButton is still down
+                // so Host drops at the exact target folder when the user actually releases!
+                let ignore_synthetic = {
+                    let g = self.inner.read();
+                    g.incoming_file_drag
+                        .as_ref()
+                        .map(|d| d.transfer_id == transfer_id && d.watch_local_lbutton)
+                        .unwrap_or(false)
+                        && is_left_button_down()
+                };
+                if !ignore_synthetic {
+                    let inj = self.host_injector.read().clone();
+                    self.handle_incoming_file_drag_drop(transfer_id, inj).await;
+                }
             }
             ControlMessage::FileDragCancel { transfer_id } => {
                 self.handle_incoming_file_drag_cancel(transfer_id).await;
@@ -2487,6 +2506,7 @@ impl KvmEngine {
                 *edge_dwell = None;
                 *edge_push_px = 0;
                 *last_switch_time = Instant::now();
+                self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
 
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
                 let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
@@ -2636,6 +2656,8 @@ impl KvmEngine {
                 *last_local_pos = (x, y);
                 if self.paused_atomic.load(Ordering::Relaxed)
                     || last_switch_time.elapsed() < Duration::from_millis(120)
+                    || now_epoch_ms().saturating_sub(self.last_switch_ms.load(Ordering::Relaxed))
+                        < 220
                 {
                     return;
                 }
@@ -2777,6 +2799,7 @@ impl KvmEngine {
                     *edge_push_px = 0;
                     if last_switch_time.elapsed() >= Duration::from_secs(3) {
                         *last_switch_time = Instant::now();
+                    self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
                         self.emit_overlay(OverlayEffectEvent::HandoffToast {
                             from_device: name.clone(),
                             kind: "未授权保护".to_string(),
@@ -2815,6 +2838,7 @@ impl KvmEngine {
                 *edge_dwell = None;
                 *edge_push_px = 0;
                 *last_switch_time = Instant::now();
+                self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
 
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
                 let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
@@ -3084,11 +3108,17 @@ impl KvmEngine {
                             if let Some((out_edge, norm_pos)) = crossed {
                                 if let Some(neighbor) = g.topology.neighbor_of(&device_id, out_edge)
                                 {
-                                    if self.remote_left_down.load(Ordering::Acquire) {
+                                    let holding_drag = self.remote_left_down.load(Ordering::Acquire)
+                                        || self.carrying_pin_active.load(Ordering::Acquire);
+                                    let in_switch_cooldown = now_epoch_ms()
+                                        .saturating_sub(self.last_switch_ms.load(Ordering::Relaxed))
+                                        < 180;
+                                    if holding_drag {
                                         // User is holding Left Mouse Button on Client while pushing
-                                        // against a connected edge (dragging a floating Pin, OS files,
-                                        // or snapping a window!). Keep focus on Client, clamp cursor
-                                        // right onto the boundary, and probe Client for Pin/File handoff!
+                                        // against a connected edge (dragging a floating Pin, carrying
+                                        // a cross-screen Pin, dragging OS files, or snapping a window!).
+                                        // Keep focus on Client, clamp cursor onto the boundary, and
+                                        // probe Client for Pin/File handoff!
                                         let now = now_epoch_ms();
                                         let prev = self.last_edge_probe_ms.load(Ordering::Relaxed);
                                         if now.saturating_sub(prev) >= 90 {
@@ -3098,7 +3128,7 @@ impl KvmEngine {
                                                 normalized_pos: norm_pos,
                                             });
                                         }
-                                    } else {
+                                    } else if !in_switch_cooldown {
                                         let next_id = neighbor.device_id.clone();
                                         let cancelled_drag =
                                             g.outgoing_file_drag.take().map(|d| d.transfer_id);
@@ -3304,6 +3334,7 @@ impl KvmEngine {
                         *hot_remote = None;
                     }
                     *last_switch_time = Instant::now();
+                    self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
                     if let Some(tx) = leave_tx {
                         if let Some(transfer_id) = cancelled_drag {
                             capture.set_remote_file_dragging(false);
@@ -4060,6 +4091,7 @@ impl KvmEngine {
                         drop_norm_pos: None,
                         reply_tx: Some(reply_tx.clone()),
                         saved_paths: None,
+                        watch_local_lbutton: false,
                     });
                     g.config.device_name.clone()
                 };
@@ -4629,6 +4661,7 @@ impl KvmEngine {
                 drop_norm_pos: None,
                 reply_tx: Some(peer_tx.clone()),
                 saved_paths: None,
+                watch_local_lbutton: ret.is_some(),
             });
             (peer_tx, g.config.device_name.clone(), ret)
         };
@@ -4636,6 +4669,7 @@ impl KvmEngine {
         let watch_local_lbutton = if let Some((cap_opt, rx, ry)) = return_focus {
             self.carrying_pin_active.store(false, Ordering::Release);
             self.remote_left_down.store(false, Ordering::Release);
+            self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
             self.bump_hot_version();
             let _ = reply_tx.try_send(ControlMessage::Leave);
             if let Some(cap) = cap_opt {
@@ -6927,6 +6961,7 @@ impl KvmEngine {
             if let Some((leave_tx, cap_opt, rx, ry, edge_in, local_name)) = return_info {
                 self.carrying_pin_active.store(false, Ordering::Release);
                 self.remote_left_down.store(false, Ordering::Release);
+                self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 self.bump_hot_version();
                 if let Some(ltx) = leave_tx {
                     let _ = ltx.try_send(ControlMessage::Leave);
@@ -7108,6 +7143,8 @@ impl KvmEngine {
 
                 let (peer_name, local_name, ctrl_tx, bulk_tx, host_screen, cap_opt) = setup;
                 self.carrying_pin_active.store(true, Ordering::Release);
+                self.remote_left_down.store(false, Ordering::Release);
+                self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 self.bump_hot_version();
 
                 // Enter remote cursor capture immediately and beam the Pin over BulkTransfer.

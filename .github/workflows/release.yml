@@ -70,15 +70,16 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — macOS 主控端穿越彻底修复 + 双向跨屏拖贴图与拖文件（被控 ⇄ 主控）
+            ## CrossLink KVM v__VERSION__ — 彻底根治跨屏拖贴图卡死与来回连续拖放稳定性修复
 
-            ### 1. 彻底修复 macOS 作为主控端无法过渡到 Windows
-            - **切换为标准会话级事件钩子 + 零漏检守护线程**：macOS 主控输入捕获改为优先创建 `kCGSessionEventTap`（非 root 桌面应用官方通道），并新增 30ms 边缘与钩子自愈守护线程——即使 macOS Sequoia/Sonoma 临时暂停事件钩子或触控板惯性停在缩放屏边缘，也会自动重启用并瞬时触发穿越；缩放 Retina 边缘容差提升至 2px，同时双路读取浮点/整数相对位移
-            - **精准修复 macOS 全屏防误触误拦**：改用 Accessibility `AXFullScreen` 精准识别真正全屏空间，彻底解决开启「自动隐藏菜单栏」或窗口最大化时被误判全屏而拦截切屏的问题；一键授权修复同步申请「输入监控」权限并在状态面板给出明确提示
+            ### 1. 彻底根治「被控端 → 主控端」拖贴图卡死（Windows WebView2 / macOS 零死锁）
+            - **单调唯一贴图窗口标签 + 原子化边缘交接**：每张悬浮贴图窗口改用全局唯一标签（`pin-<id>-<seq>`），并将 `trigger_pin_edge_handoff` 改为锁内原子 `.remove(pin_id)`——彻底杜绝拖动线程与 `PinEdgeProbe` 并发双发导致同一标签连续 `close()` + `build()` 触发 Windows WebView2 硬死锁的问题；旧窗口延迟关闭回调改为按精确 `window_label` 校验，永不误删新回传的贴图
+            - **异步非阻塞创建贴图窗口**：`UiActionEvent::OpenPin` 改为 `spawn_blocking` 异步创建，彻底释放 `EngineEvent` 主事件分发循环，确保跨屏动画、状态快照与落点锚定事件零积压、零丢帧；前端 `PinWindow` 改为先完成事件订阅再拉取贴图数据，杜绝早期锚定事件丢失
 
-            ### 2. 全双向跨屏拖「贴图」与拖「文件」（主控 ⇄ 被控完全对称）
-            - **彻底打通被控端 → 主控端跨屏拖贴图**：修复 macOS `is_left_button_down()` 未识别主控注入点击（`COMBINED_SESSION_STATE`）导致拖动 50ms 自动断开的问题；主控端在按住左键抵近被控边缘时不再提前切回丢掉拖拽，而是发送 `EdgeDragProbe` 瞬时触发被控贴图交接，并将焦点与悬浮贴图丝滑带回主控屏幕
-            - **新增被控端 → 主控端跨屏拖文件**：为 Windows（独立 OLE `IDropTarget` 边缘捕获条）与 macOS（`Apple CFPasteboard drag` 拖拽剪贴板监听）新增轻量级被控端边缘文件拖拽监听，主控端完整接入目标文件夹/桌面/应用窗口实时探测与落盘确认，无论用主控共享鼠标还是被控本机鼠标/触控板，均支持双向丝滑跨屏拖文件
+            ### 2. 全面修复双向连续来回拖放贴图与文件
+            - **跨屏返回主控端防误反弹 & 保留按住状态**：Windows `exit_remote_mode` 改为保留真实物理左键按下状态并临时抑制主控 OLE 边缘误重捕；引擎新增全局共享 `last_switch_ms` 跨屏冷却（220ms/180ms）与 20px 回入边距，彻底消除刚拖回主控端瞬间又被弹回被控端的问题
+            - **支持按住左键连续来回折返拖贴图**：主控端 `RemoteInput` 边缘保活逻辑同步纳入 `carrying_pin_active`，被控端 `carry` 线程在光标离边超过 50px 后解除原入边锁并支持 `PinEdgeProbe` 连续折返交接，不松手即可「主控 → 被控 → 主控」丝滑来回拖放
+            - **修复被控 → 主控跨屏拖文件提前落盘与 macOS 快速拖拽漏检**：主控端在接管焦点并持有物理左键期间自动忽略被控端因 `Leave` 释放虚拟左键产生的合成 `FileDragDrop`，精准在用户实际松手时落入目标文件夹/窗口；macOS 被控文件监听改为空闲定时同步基线，杜绝 Finder 快速起拖（<25ms）被吞掉变更标志
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

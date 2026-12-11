@@ -235,7 +235,7 @@ pub fn detect_edge_hit(
 /// Compute safe re-entry cursor coordinates slightly inset from `edge` so returning
 /// to Host doesn't immediately re-trigger the same edge.
 pub fn reentry_coords(screen: &ScreenInfo, edge: Edge, normalized_pos: f32) -> (i32, i32) {
-    let inset = 12;
+    let inset = 20;
     let t = normalized_pos.clamp(0.04, 0.96);
     let min_x = screen.virtual_x;
     let min_y = screen.virtual_y;
