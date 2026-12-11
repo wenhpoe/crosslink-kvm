@@ -21,6 +21,15 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700;900&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        try {
+          var s = localStorage.getItem("crosslink-site-theme");
+          var d = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          document.documentElement.setAttribute("data-theme", s || (d ? "dark" : "light"));
+        } catch (e) {}
+      })();
+    </script>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -376,6 +385,12 @@
                 将文件拖过屏幕边缘，被控端光标旁实时显示目标目录悬浮卡。松手直落 macOS 访达 / Windows 11 多标签资源管理器当前文件夹，或自动聚焦粘贴至微信、浏览器，并经 SHA-256 逐块校验与双屏成功提示。
               </p>
               <div class="mini-drop-preview mono">
+                <div class="mini-drop-head">
+                  <span class="mini-drop-badge">2</span>
+                  <span class="mini-drop-file">设计稿_v4.fig, spec.pdf</span>
+                  <span class="mini-drop-status">已就绪 ✓</span>
+                </div>
+                <div class="mini-drop-bar"><i style="width: 100%"></i></div>
                 <div class="mini-drop-row">
                   <span class="dot green"></span>
                   <span>📁 放入目录 · ~/Documents/项目素材</span>
@@ -489,13 +504,17 @@
             <article class="dl-card spotlight-card reveal" data-os-card="macos">
               <div class="dl-card-top">
                 <div class="dl-os-head">
-                  <span class="dl-os-icon"></span>
+                  <span class="dl-os-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                      <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.61.7-1.15 1.86-1.01 2.97 1.07.08 2.16-.54 2.83-1.34z"/>
+                    </svg>
+                  </span>
                   <div>
                     <h3>macOS</h3>
-                    <span class="mono dl-os-sub">Apple Silicon M1–M4 &amp; Intel 通用版</span>
+                    <span class="mono dl-os-sub">Apple Silicon &amp; Intel 通用版</span>
                   </div>
                 </div>
-                <span class="recommend-badge mono">当前系统 · 推荐</span>
+                <span class="recommend-badge mono">推荐</span>
               </div>
 
               <div class="dl-actions">
@@ -526,13 +545,17 @@
             <article class="dl-card spotlight-card reveal" data-os-card="windows">
               <div class="dl-card-top">
                 <div class="dl-os-head">
-                  <span class="dl-os-icon">⊞</span>
+                  <span class="dl-os-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                      <path d="M3 3h8.5v8.5H3V3zm9.5 0H21v8.5h-8.5V3zM3 12.5h8.5V21H3v-8.5zm9.5 0H21V21h-8.5v-8.5z"/>
+                    </svg>
+                  </span>
                   <div>
                     <h3>Windows</h3>
-                    <span class="mono dl-os-sub">Windows 10 / 11 · 64-bit (x64)</span>
+                    <span class="mono dl-os-sub">Windows 10 / 11 · x64</span>
                   </div>
                 </div>
-                <span class="recommend-badge mono">当前系统 · 推荐</span>
+                <span class="recommend-badge mono">推荐</span>
               </div>
 
               <div class="dl-actions">
@@ -563,13 +586,19 @@
             <article class="dl-card spotlight-card reveal" data-os-card="linux">
               <div class="dl-card-top">
                 <div class="dl-os-head">
-                  <span class="dl-os-icon">🐧</span>
+                  <span class="dl-os-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="4" width="18" height="16" rx="3"/>
+                      <path d="M7 9l3 3-3 3"/>
+                      <path d="M13 15h4"/>
+                    </svg>
+                  </span>
                   <div>
                     <h3>Linux</h3>
-                    <span class="mono dl-os-sub">Ubuntu · Debian · Fedora · Arch (x64)</span>
+                    <span class="mono dl-os-sub">Ubuntu · Fedora · Arch (x64)</span>
                   </div>
                 </div>
-                <span class="recommend-badge mono">当前系统 · 推荐</span>
+                <span class="recommend-badge mono">推荐</span>
               </div>
 
               <div class="dl-actions">
