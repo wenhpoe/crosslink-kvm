@@ -1,75 +1,135 @@
 # CrossLink KVM
 
-跨平台局域网键鼠共享（Software KVM）、双向剪贴板同步与独立通道文件互传工具，基于 **Rust + Tauri v2 + React/TypeScript** 构建。
+<p align="center">
+  <strong>跨平台局域网键鼠共享（Software KVM）· 双向跨屏拖放 · 跨机自由截图贴图 · 音频聚合 · 实时预览与借屏</strong><br/>
+  基于 <strong>Rust + Tauri v2 + React / TypeScript</strong> 构建，零云端依赖、端到端加密、开箱即用。
+</p>
+
+- **官方网站 / 下载页**：https://wenhpoe.github.io/crosslink-kvm/
+- **最新版本（Releases）**：https://github.com/wenhpoe/crosslink-kvm/releases/latest
+- **支持平台**：Windows 10/11 (`x64`) · macOS Universal (`Apple Silicon + Intel`) · Linux (`AppImage` / `.deb` / `.rpm`，X11 & Wayland)
+- **当前版本**：`v0.3.4`（内置签名 OTA 自动更新）
+
+---
+
+## 文档导航
+
+| 文档 | 内容说明 |
+| :--- | :--- |
+| [系统架构与多窗口设计](docs/ARCHITECTURE.md) | 8 个 Rust Crate 分层架构、三通道零队头阻塞设计、7 类 Tauri 窗口生命周期与性能/内存预算 |
+| [加密通信协议与状态机](docs/PROTOCOL.md) | X25519 + HKDF-SHA256 + ChaCha20-Poly1305 握手与双向 PIN 认证、UDP 快车道防重放、跨屏与拖放时序 |
+| [用户使用与权限排障手册](docs/USER_GUIDE.md) | Windows / macOS / Linux 安装与权限配置、键位映射、跨屏拖文件与贴图操作指南、常见问题排查 |
+| [跨平台工程踩坑与稳定性沉淀](docs/ENGINEERING_NOTES.md) | macOS 事件钩子/TCC/全屏检测、Windows Raw Input 与 WebView2 防死锁、Wi-Fi 防抖、双向拖拽边界处理 |
+| [发版与运维 SOP](docs/RELEASE.md) | 多文件版本同步清单、Tauri 签名密钥管理、三平台 CI/Release 流水线与 GitHub Pages 官网联动 |
+| [版本变更日志](CHANGELOG.md) | 从 `v0.1.0` 到 `v0.3.4` 的完整演进记录 |
+
+---
 
 ## 核心特性
 
-- **像扩展屏一样跨机移动**：2D 虚拟屏幕拓扑画布，支持拖拽排布多台电脑（上/下/左/右及多机串联），内置边缘驻留防误触与屏幕四角保护死区（避免点窗口关闭按钮误切屏）。
-- **低延迟 + 端到端加密**：
-  - `TCP_NODELAY` 低延迟控制通道，采用纯 Rust **X25519 ECDH + HKDF-SHA256 + ChaCha20-Poly1305 AEAD + 6 位 PIN 双向 HMAC 认证**。
-  - **双通道分离设计**：文件传输走独立 `BulkTransfer` 加密流，256 KiB 分块 + SHA-256 校验，传输大文件绝不卡顿鼠标移动。
-- **跨平台原生底层支持**：
-  - **Windows**：`WH_MOUSE_LL` / `WH_KEYBOARD_LL` 低级钩子 + `SendInput` 硬件扫描码注入 + 原生 `CF_HDROP` 文件剪贴板。
-  - **macOS**：`CGEventTap` + `CGEventPost` + 自动 `Cmd ↔ Ctrl` 快捷键互换 + 辅助功能权限诊断。
-  - **Linux**：X11（`x11rb` RandR / XTest / XFixes）+ Wayland 原生 `/dev/uinput` 虚拟键鼠注入。
-- **防卡死安全设计**：内置底层钩子级紧急解锁快捷键 `Ctrl + Alt + Esc`，客户端断线或暂停时自动释放所有按键并归还本机焦点。
-- **原生系统托盘**：关闭窗口自动最小化到托盘后台运行，托盘菜单支持一键暂停、紧急释放焦点与退出。
+### 1. 无缝多屏空间拓扑与超低延迟操控
+- **5×3 虚拟多屏空间拓扑仪**：支持鼠标拖拽排布本机与多台设备（左/右/上/下及多机串联），主控端与被控端双向实时同步布局与当前焦点。
+- **三通道零队头阻塞网络架构**：
+  - **加密 UDP 快车道**（与控制端口同端口复用）：承载高频相对鼠标位移与局域网音频流，内置 RFC 6479 64-bit 滑动防重放窗口与抗 Wi-Fi 802.11 DTIM 休眠微心跳，消除 100–200ms 偶发无线延迟尖峰。
+  - **TCP 控制通道（`TCP_NODELAY`）**：承载键盘事件、焦点切换、剪贴板小包、拖拽信令与贴图落点同步。
+  - **独立 `BulkTransfer` 加密流**：承载大文件分块（`256 KiB` + SHA-256 校验）、大尺寸 PNG 截图与视频帧，绝不阻塞鼠标移动。
+- **端到端强加密**：纯 Rust 实现 **X25519 临时 ECDH + HKDF-SHA256 + ChaCha20-Poly1305 AEAD + 6 位 PIN 双向 HMAC 认证**，TCP 与 UDP 使用独立派生密钥与方向前缀。
 
-## 架构概览
+### 2. 双向跨屏拖「文件」与精准落盘（主控 ⇄ 被控）
+- **真正跨屏幕拖拽文件**：无论从 **主控 → 被控** 还是 **被控 → 主控**，按住鼠标左键将任意文件或文件夹拖过共享边缘，即可把光标与文件一起丝滑带入另一台电脑。
+- **实时探测目标位置并精准落盘**：
+  - 拖到打开的 **资源管理器 / Finder 窗口** 内松手 → 直接写入该文件夹路径；
+  - 拖到 **系统桌面** 松手 → 直接写入桌面目录；
+  - 拖到 **聊天/浏览器/编辑器等应用窗口** 上松手 → 自动激活窗口、写入文件剪贴板并辅助粘贴；
+  - 兜底落入可自定义的接收目录（默认 `Downloads/CrossLink`），双屏实时显示悬浮跟随卡片与落盘结果确认。
+
+### 3. 跨机自由截图、基础标注与双向跨屏悬浮贴图
+- **120fps GPU 三层自由截图（默认 `Ctrl + Alt + A`，支持随时热修改）**：在当前鼠标所在的任意一台电脑上直接唤起截屏，内置矩形、椭圆、箭头、画笔、马赛克、文字标注与撤销，支持一键复制、保存 PNG、本地贴图或一键推至对端屏幕。
+- **可跨屏幕自由拖动的悬浮置顶贴图（Sticky Pin）**：
+  - 支持滚轮居中缩放（`25%–400%`）、`Ctrl/Shift + 滚轮` 调透明度（`20%–100%`）、90° 旋转、双击/Esc 关闭与系统原生右键菜单（不随小图裁切）；
+  - 直接按住贴图拖过屏幕边缘即可**双向无缝过渡到另一台电脑**，支持不松手「主控 → 被控 → 主控」连续折返与多机接力。
+
+### 4. 跨平台生产力工具箱
+- **剪贴板同步 & 时光机（Clipboard Vault）**：防回环同步文本、PNG 图片与文件，本地持久化历史（支持置顶、搜索与一键回贴），严格控制内存 PNG 预算（`≤ 24 MiB`）杜绝长期运行内存溢出。
+- **跨系统按键逻辑与独立手感调校**：默认「按目标系统键位」（操作 Mac 按 Mac 逻辑，操作 Windows 按 Windows 逻辑），可选「互换 Ctrl/Cmd」或「物理 Mac 键位」；每台设备独立配置灵敏度、滚轮反转（默认关闭）、侧键切换 macOS 桌面空间。
+- **局域网音频聚合（LAN Audio Bridge）**：将被控电脑系统声音通过加密 UDP 实时汇聚到主控端耳机统一混音播放，支持单机音量与静音调节。
+- **实时屏幕预览与借屏扩展**：支持卡片 OLED 实时缩略图、独立悬浮画中画（PiP）与跨系统 Sidecar 借屏扩展。
+- **效率联动**：Handoff 快捷接力（`Ctrl + Alt + B` 一键在对方浏览器打开链接或发送文本）、声呐寻标（`Ctrl + Alt + F`）、全网一键锁屏（`Ctrl + Alt + L`）、局域网 Wake-on-LAN 远程唤醒、全屏防误触、深浅双主题与系统托盘常驻。
+
+---
+
+## 全局快捷键速查
+
+| 快捷键 | 功能 | 说明 |
+| :--- | :--- | :--- |
+| `Ctrl + Alt + Esc` | **紧急释放焦点** | 底层钩子级防卡死保护，立即归还所有键鼠控制权至本机并释放卡键 |
+| `Ctrl + Alt + A` | **自由截图与贴图** | 默认快捷键，可在「精工调校」中随时自定义，对当前鼠标所在电脑生效 |
+| `Ctrl + Alt + V` | **剪贴板时光机** | 唤出 / 收起快速历史剪贴板浮窗 |
+| `Ctrl + Alt + B` | **Handoff 快捷接力** | 将当前剪贴板 URL 或文本瞬时接力到对端设备打开 |
+| `Ctrl + Alt + F` | **声呐光标寻标** | 在当前活跃光标所在屏幕触发高亮声呐波纹定位 |
+| `Ctrl + Alt + L` | **全网一键锁屏** | 同步锁定本机及所有已连接设备的桌面 |
+
+---
+
+## 仓库目录结构
 
 ```text
 crosslink/
 ├── crates/
-│   ├── protocol/    # 跨平台二进制协议 & Win/macOS/Linux 物理键码映射表
-│   ├── net/         # X25519+ChaCha20-Poly1305 加密传输、UDP 局域网发现、SHA-256 分块文件传输
-│   ├── input/       # Windows / macOS / Linux 原生输入捕获、注入与多屏几何查询
-│   ├── clipboard/   # 防回环跨平台剪贴板同步（文本 / PNG 图片 / Windows CF_HDROP 文件）
-│   └── engine/      # 核心 KVM 状态机、2D 拓扑引擎、剪贴板与文件传输协调器
-├── src-tauri/       # Tauri v2 桌面宿主、原生系统托盘与 IPC 接口
-└── src/             # React + TypeScript 图形界面
+│   ├── protocol/      # 跨平台二进制协议、Control/Bulk 消息枚举与 Win/macOS/Linux 物理键码映射
+│   ├── net/           # X25519+ChaCha20-Poly1305 加密、UDP 快车道、局域网发现、分块文件传输与 WoL
+│   ├── input/         # Win32 Raw Input/OLE、macOS CGEventTap/Drag Pasteboard、Linux X11/Wayland uinput
+│   ├── clipboard/     # 防回环剪贴板监听与读写（文本 / PNG / 文件列表）
+│   ├── audio/         # 跨平台系统回环音频采集、重采样与主控端多路混音播放
+│   ├── capture/       # 实时屏幕缩略流、Sidecar 抓屏与原分辨率区域截图捕获
+│   └── engine/        # 核心 KVM 状态机、2D 拓扑、跨屏拖放协调、剪贴板时光机与端到端集成测试
+├── src-tauri/         # Tauri v2 桌面宿主、7 类窗口管理、系统原生托盘/右键菜单与 IPC 命令
+├── src/               # React 19 + TypeScript 控制台与 6 个专用功能子窗口
+├── website/           # 产品官网源码（自动拉取最新 GitHub Release 并部署至 GitHub Pages）
+├── docs/              # 完整架构、协议、用户手册、工程踩坑与发版文档
+└── .github/workflows/ # 三平台 CI（ci.yml）、签名发版（release.yml）与官网部署（pages.yml）
 ```
 
-## 开发与打包
+---
+
+## 快速开发与构建
 
 ### 环境要求
-- Rust `stable` (`rustup`)
-- Node.js 20+ 与 `pnpm`
-- Linux 打包需安装 `libwebkit2gtk-4.1-dev`、`libappindicator3-dev`、`librsvg2-dev`
-
-### 本地开发运行
-```bash
-pnpm install
-pnpm tauri dev
-```
-
-### 构建安装包与发布新版本
-```bash
-# 本地构建当前平台安装包
-pnpm tauri build
-
-# 发布跨平台 Release 并触发桌面端自动更新（GitHub Actions 自动打包上传 Windows/macOS/Linux + latest.json）
-# 1. 更新 package.json 与 src-tauri/tauri.conf.json 中的版本号
-# 2. 推送版本 Tag：
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-### 自动更新说明
-- 桌面端内置 Tauri v2 官方更新器（`tauri-plugin-updater`），启动时后台自动检查 `https://github.com/wenhpoe/crosslink-kvm/releases/latest/download/latest.json`，也可在「精工调校」页面手动点击检查更新并一键下载安装重启。
-- GitHub 仓库需在 `Settings -> Secrets and variables -> Actions` 中配置 `TAURI_SIGNING_PRIVATE_KEY`（用于对安装包生成 `.sig` 签名与 `latest.json`）。
-
-### 运行测试
-```bash
-cargo test --workspace --exclude crosslink-app
-```
-
-## 平台权限说明
-
-- **防火墙**：主控端默认监听 `TCP 24800`（加密控制与文件流），局域网自动发现使用 `UDP 24801`。
-- **Windows**：如需操作以管理员权限运行的窗口（如任务管理器、UAC 弹窗），请右键“以管理员身份运行” CrossLink。
-- **macOS**：首次运行需在「系统设置 → 隐私与安全性 → 辅助功能」中允许 CrossLink。
-- **Linux (Wayland)**：作为被控端使用 `/dev/uinput` 注入键鼠时，需将当前用户加入 `input` 组并配置 udev 权限：
+- **Rust**：`stable` 工具链（通过 `rustup` 安装）
+- **Node.js**：`22+` 与 **pnpm** `11+`
+- **Linux 额外依赖**：
   ```bash
-  sudo usermod -aG input $USER
-  echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-crosslink-uinput.rules
+  sudo apt-get install -y \
+    libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+    patchelf libx11-dev libxtst-dev libasound2-dev
   ```
+
+### 本地开发与测试
+```bash
+# 安装前端依赖
+pnpm install
+
+# 启动桌面端热重载开发环境
+pnpm tauri dev
+
+# 前端类型检查与生产构建
+pnpm build
+
+# 运行全量 Rust 单元测试与端到端集成测试（28 项）
+cargo test --workspace --exclude crosslink-app
+
+# 构建当前平台 Release 安装包
+pnpm tauri build
+```
+
+### 网络端口与系统权限概要
+- **网络端口**：主控端默认监听 `TCP 24800`（控制流 + 文件流）与 `UDP 24800`（加密低延迟快车道），局域网自动发现广播使用 `UDP 24801`。
+- **macOS**：首次运行需在「系统设置 → 隐私与安全性」中授予 **辅助功能**（被控/主控必需）与 **输入监控**（主控捕获建议）；如遇安装包提示「已损坏」或覆盖更新后权限失效，可直接使用应用内「一键修复权限」或参考 [用户使用与权限排障手册](docs/USER_GUIDE.md)。
+- **Windows**：如需操作管理员权限窗口（任务管理器、UAC 等），请以管理员身份运行 CrossLink。
+- **Linux (Wayland)**：使用 `/dev/uinput` 注入键鼠需配置 `input` 用户组与 udev 规则，详见 [USER_GUIDE.md](docs/USER_GUIDE.md)。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](Cargo.toml) 开源。
