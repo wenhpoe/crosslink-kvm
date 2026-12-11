@@ -77,6 +77,12 @@ struct PinClientData {
     peers: Vec<SnipPeerTarget>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PinMenuActionPayload {
+    action: String,
+    device_id: Option<String>,
+}
+
 struct SnipPinStore {
     snip_session: Mutex<Option<SnipSessionPayload>>,
     snip_opening: AtomicBool,
@@ -84,6 +90,8 @@ struct SnipPinStore {
     pin_order: Mutex<VecDeque<String>>,
     /// Tracks `PinCarryDrop` control events that arrive milliseconds before the Bulk PNG finishes.
     recently_dropped: Mutex<VecDeque<(String, Instant)>>,
+    /// Keeps the latest native OS popup menu alive (required for async GTK popup menus on Linux).
+    active_context_menu: Mutex<Option<Menu<tauri::Wry>>>,
 }
 
 impl SnipPinStore {
@@ -94,6 +102,7 @@ impl SnipPinStore {
             pins: Mutex::new(HashMap::new()),
             pin_order: Mutex::new(VecDeque::with_capacity(16)),
             recently_dropped: Mutex::new(VecDeque::with_capacity(16)),
+            active_context_menu: Mutex::new(None),
         })
     }
 
@@ -240,13 +249,13 @@ async fn open_local_path(app: AppHandle, path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn set_window_theme(app: AppHandle, theme: String) {
+    let is_dark = theme == "dark";
+    let target = if is_dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    };
     if let Some(window) = app.get_webview_window("main") {
-        let is_dark = theme == "dark";
-        let target = if is_dark {
-            tauri::Theme::Dark
-        } else {
-            tauri::Theme::Light
-        };
         let bg = if is_dark {
             Color(21, 22, 26, 255)
         } else {
@@ -254,6 +263,11 @@ fn set_window_theme(app: AppHandle, theme: String) {
         };
         let _ = window.set_theme(Some(target));
         let _ = window.set_background_color(Some(bg));
+    }
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("pin-") {
+            let _ = win.set_theme(Some(target));
+        }
     }
 }
 
@@ -898,12 +912,19 @@ fn open_pin_window(
     let win_h = ((clamped_h as f64) * (clamped_scale as f64)).clamp(64.0, 1600.0);
     let url = format!("index.html#pin?id={}", url_encode(&pin_id));
 
+    let pin_theme = if engine.saved_theme() == "dark" {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    };
+
     let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
         .title("CrossLink Pin")
         .inner_size(win_w, win_h)
         .decorations(false)
         .transparent(true)
         .background_color(Color(0, 0, 0, 0))
+        .theme(Some(pin_theme))
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
@@ -1566,6 +1587,160 @@ async fn close_all_pins(app: AppHandle, state: State<'_, AppState>) -> Result<()
     Ok(())
 }
 
+/// Show a true OS-native floating context menu outside the Pin window bounds so even tiny/thin
+/// screenshot Pins display 100% of menu items without viewport clipping on Windows/macOS/Linux.
+#[tauri::command]
+async fn show_pin_context_menu(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pin_id: String,
+) -> Result<(), String> {
+    let label = pin_window_label(&pin_id);
+    let Some(win) = app.get_webview_window(&label) else {
+        return Ok(());
+    };
+    let peers = list_remote_peer_targets(&state.engine).await;
+
+    let menu = Menu::new(&app).map_err(|e| format!("无法创建右键菜单: {e}"))?;
+    let copy_item = MenuItem::with_id(
+        &app,
+        format!("pinctx::{pin_id}::copy"),
+        "复制图片",
+        true,
+        Some("CmdOrCtrl+C"),
+    )
+    .map_err(|e| e.to_string())?;
+    let save_item = MenuItem::with_id(
+        &app,
+        format!("pinctx::{pin_id}::save"),
+        "另存为 PNG...",
+        true,
+        Some("CmdOrCtrl+S"),
+    )
+    .map_err(|e| e.to_string())?;
+    let rotate_item = MenuItem::with_id(
+        &app,
+        format!("pinctx::{pin_id}::rotate"),
+        "顺时针旋转 90°",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let reset_item = MenuItem::with_id(
+        &app,
+        format!("pinctx::{pin_id}::reset"),
+        "还原 100% 尺寸与不透明",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+
+    menu.append(&copy_item).map_err(|e| e.to_string())?;
+    menu.append(&save_item).map_err(|e| e.to_string())?;
+    menu.append(&rotate_item).map_err(|e| e.to_string())?;
+    menu.append(&reset_item).map_err(|e| e.to_string())?;
+
+    if !peers.is_empty() {
+        let sep_peers = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
+        menu.append(&sep_peers).map_err(|e| e.to_string())?;
+        for peer in &peers {
+            let move_item = MenuItem::with_id(
+                &app,
+                format!("pinctx::{pin_id}::move::{}", peer.device_id),
+                format!("移至 {}", peer.device_name),
+                true,
+                None::<&str>,
+            )
+            .map_err(|e| e.to_string())?;
+            let mirror_item = MenuItem::with_id(
+                &app,
+                format!("pinctx::{pin_id}::mirror::{}", peer.device_id),
+                format!("镜像复制到 {}", peer.device_name),
+                true,
+                None::<&str>,
+            )
+            .map_err(|e| e.to_string())?;
+            menu.append(&move_item).map_err(|e| e.to_string())?;
+            menu.append(&mirror_item).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let sep_close = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
+    let close_item = MenuItem::with_id(
+        &app,
+        format!("pinctx::{pin_id}::close"),
+        "关闭此贴图",
+        true,
+        Some("Escape"),
+    )
+    .map_err(|e| e.to_string())?;
+    let close_all_item = MenuItem::with_id(
+        &app,
+        format!("pinctx::{pin_id}::close_all"),
+        "关闭全部贴图",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+
+    menu.append(&sep_close).map_err(|e| e.to_string())?;
+    menu.append(&close_item).map_err(|e| e.to_string())?;
+    menu.append(&close_all_item).map_err(|e| e.to_string())?;
+
+    *state.snip_pins.active_context_menu.lock() = Some(menu.clone());
+    win.popup_menu(&menu)
+        .map_err(|e| format!("无法弹出右键菜单: {e}"))?;
+    Ok(())
+}
+
+/// Show an OS-native peer picker popup menu when clicking the Pin hover bar Send button with 2+ peers.
+#[tauri::command]
+async fn show_pin_peer_menu(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pin_id: String,
+) -> Result<(), String> {
+    let label = pin_window_label(&pin_id);
+    let Some(win) = app.get_webview_window(&label) else {
+        return Ok(());
+    };
+    let peers = list_remote_peer_targets(&state.engine).await;
+    if peers.is_empty() {
+        return Ok(());
+    }
+
+    let menu = Menu::new(&app).map_err(|e| format!("无法创建设备菜单: {e}"))?;
+    for (idx, peer) in peers.iter().enumerate() {
+        if idx > 0 {
+            let sep = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
+            menu.append(&sep).map_err(|e| e.to_string())?;
+        }
+        let move_item = MenuItem::with_id(
+            &app,
+            format!("pinctx::{pin_id}::move::{}", peer.device_id),
+            format!("移至 {}", peer.device_name),
+            true,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        let mirror_item = MenuItem::with_id(
+            &app,
+            format!("pinctx::{pin_id}::mirror::{}", peer.device_id),
+            format!("镜像复制到 {}", peer.device_name),
+            true,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        menu.append(&move_item).map_err(|e| e.to_string())?;
+        menu.append(&mirror_item).map_err(|e| e.to_string())?;
+    }
+
+    *state.snip_pins.active_context_menu.lock() = Some(menu.clone());
+    win.popup_menu(&menu)
+        .map_err(|e| format!("无法弹出设备菜单: {e}"))?;
+    Ok(())
+}
+
 // =========================================================================
 // Auxiliary Multi-Window Helpers (Overlay HUD, Vault Spotlight, Sidecar)
 // =========================================================================
@@ -1918,6 +2093,37 @@ pub fn run() {
             let _tray = tray_builder.build(app)?;
             tracing::info!("CrossLink system tray initialized");
 
+            // Dispatch OS-native Pin context/peer popup menu actions back to the owning Pin window.
+            let store_pinctx = Arc::clone(&snip_pins_setup);
+            app.on_menu_event(move |app_h, event| {
+                let id = event.id.as_ref();
+                if let Some(rest) = id.strip_prefix("pinctx::") {
+                    let mut parts = rest.splitn(3, "::");
+                    let Some(pin_id) = parts.next() else {
+                        return;
+                    };
+                    let Some(action) = parts.next() else {
+                        return;
+                    };
+                    let device_id = parts.next().map(|s| s.to_string());
+                    match action {
+                        "close" => close_pin_inner(app_h, &store_pinctx, pin_id),
+                        "close_all" => close_all_pins_inner(app_h, &store_pinctx),
+                        "copy" | "save" | "rotate" | "reset" | "move" | "mirror" => {
+                            let _ = app_h.emit_to(
+                                &pin_window_label(pin_id),
+                                "crosslink://pin-action",
+                                PinMenuActionPayload {
+                                    action: action.to_string(),
+                                    device_id,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
             if let Some(window) = app.get_webview_window("main") {
                 let saved_theme = engine_setup.saved_theme();
                 let is_dark = saved_theme == "dark";
@@ -2259,6 +2465,8 @@ pub fn run() {
             save_pin_to_disk,
             close_pin,
             close_all_pins,
+            show_pin_context_menu,
+            show_pin_peer_menu,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CrossLink KVM application");

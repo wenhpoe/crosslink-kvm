@@ -70,15 +70,12 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 彻底解决截图卡顿与点击「贴图」无响应（GPU 120Hz 重构 + 防死锁热修）
+            ## CrossLink KVM v__VERSION__ — 悬浮贴图系统原生右键菜单（彻底解决窄图/矮图菜单截断）
 
-            ### 1. 根治点击「贴图」/关闭贴图无响应死锁
-            - **全面异步化 WebView2 窗口生命周期**：将 `create_pin_local`、`close_pin`、`close_all_pins`、`close_snip_window`、`begin_pin_drag`、`update_pin_transform` 全部改为异步命令（运行于 Tokio 工作线程池），彻底消除 Windows WebView2 在同步命令中创建/销毁窗口导致的主线程 STA 死锁
-            - **截图窗口池化复用 + 延迟销毁保护**：`#snip` 窗口改为隐藏复用（退出即清空像素缓冲，0 内存驻留），再次按 `Ctrl+Alt+A` 启动延迟从 ~500ms 降至 **<30ms**；贴图关闭采用「立即隐藏 + 异步延迟释放」，彻底杜绝自关闭卡死
-
-            ### 2. 截图框选与标注丝滑提速（从 CPU 软渲染升级为三层 GPU 120Hz）
-            - **三层 GPU 硬件加速架构**：冻结桌面改由 GPU 静态 `<img>` 单次解码承载（鼠标移动全程不再重绘整张全屏大图）；彻底移除全屏主画布的 `willReadFrequently: true`（避免 Chromium 强制回退单线程 CPU 软渲染）；选区遮罩、矢量标注与 4× 放大镜全部迁入 `requestAnimationFrame` 命令式绘制，拖动全程 **0 次 React 重渲染**，丝滑锁定 120/144 FPS
-            - **底层截屏与拖动再提速**：无损 PNG 编码采用零越界向量化 BGRA→RGB 转换 + `NoFilter` 快速压缩并移入后台线程执行 Base64 编码；Windows 贴图拖动改用 Win32 `SetWindowPos(SWP_ASYNCWINDOWPOS)` 并预缓存屏幕与边界拓扑，彻底消除拖动期间每帧枚举显示器的 CPU 开销；贴图滚轮缩放与透明度调节接入 `rAF` 合并防积压
+            ### 核心体验升级
+            - **OS 原生悬浮右键菜单**：将贴图右键菜单与多设备推送选择器升级为 Windows / macOS / Linux 系统原生弹出菜单（`popup_menu`），彻底脱离贴图窗口裁剪边界；即使截取 48px 超矮/超窄细条，菜单全部选项也能完整展示，并自动避让屏幕边缘与任务栏
+            - **实时设备列表与深浅色同步**：每次右键即时拉取当前最新在线设备，同时为所有悬浮贴图窗口自动同步应用深色 / 浅色主题
+            - **包含 `v0.3.1` 全部性能优化**：三层 GPU 120Hz 零重渲染截图架构 + WebView2 异步防死锁热修
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

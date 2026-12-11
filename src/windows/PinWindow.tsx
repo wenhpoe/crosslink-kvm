@@ -22,6 +22,11 @@ interface PinClientData {
   peers: SnipPeerTarget[];
 }
 
+interface PinMenuActionPayload {
+  action: "copy" | "save" | "rotate" | "reset" | "move" | "mirror" | "close" | "close_all";
+  device_id?: string | null;
+}
+
 function parsePinId(): string {
   const hash = window.location.hash;
   const qIdx = hash.indexOf("?");
@@ -39,8 +44,6 @@ export const PinWindow: React.FC = () => {
   const [anchorFlash, setAnchorFlash] = useState<boolean>(false);
   const [hovered, setHovered] = useState<boolean>(false);
   const [hudText, setHudText] = useState<string | null>(null);
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
-  const [peerPopover, setPeerPopover] = useState<boolean>(false);
 
   const hudTimerRef = useRef<number | null>(null);
   const wheelRafRef = useRef<number | null>(null);
@@ -48,6 +51,16 @@ export const PinWindow: React.FC = () => {
   const opacityRef = useRef(opacity);
   scaleRef.current = scale;
   opacityRef.current = opacity;
+
+  const actionsRef = useRef<{
+    copy: () => Promise<void>;
+    save: () => Promise<void>;
+    rotate: () => Promise<void>;
+    reset: () => Promise<void>;
+    beam: (deviceId: string | null, closeLocal: boolean) => Promise<void>;
+    close: () => void;
+    closeAll: () => void;
+  } | null>(null);
 
   const flashHud = useCallback((text: string) => {
     setHudText(text);
@@ -74,15 +87,30 @@ export const PinWindow: React.FC = () => {
       })
       .catch(() => {});
 
-    const unlistenPromise = listen("crosslink://pin-anchored", () => {
+    const unlistenAnchor = listen("crosslink://pin-anchored", () => {
       setCarryMode(false);
       setAnchorFlash(true);
       window.setTimeout(() => setAnchorFlash(false), 550);
     });
 
+    const unlistenAction = listen<PinMenuActionPayload>("crosslink://pin-action", (event) => {
+      const a = actionsRef.current;
+      if (!a) return;
+      const { action, device_id } = event.payload;
+      if (action === "copy") void a.copy();
+      else if (action === "save") void a.save();
+      else if (action === "rotate") void a.rotate();
+      else if (action === "reset") void a.reset();
+      else if (action === "move") void a.beam(device_id ?? null, true);
+      else if (action === "mirror") void a.beam(device_id ?? null, false);
+      else if (action === "close") a.close();
+      else if (action === "close_all") a.closeAll();
+    });
+
     return () => {
       active = false;
-      unlistenPromise.then((u) => u()).catch(() => {});
+      unlistenAnchor.then((u) => u()).catch(() => {});
+      unlistenAction.then((u) => u()).catch(() => {});
       if (hudTimerRef.current !== null) {
         window.clearTimeout(hudTimerRef.current);
       }
@@ -103,7 +131,6 @@ export const PinWindow: React.FC = () => {
 
   const handleCopy = useCallback(async () => {
     if (!pinId) return;
-    setCtxMenu(null);
     try {
       await invoke("copy_pin_to_clipboard", { pinId });
       flashHud("已复制到剪贴板");
@@ -114,7 +141,6 @@ export const PinWindow: React.FC = () => {
 
   const handleSave = useCallback(async () => {
     if (!pinId) return;
-    setCtxMenu(null);
     try {
       const now = new Date();
       const pad = (n: number) => String(n).padStart(2, "0");
@@ -134,7 +160,6 @@ export const PinWindow: React.FC = () => {
 
   const handleRotate90 = useCallback(async () => {
     if (!pinId || !data) return;
-    setCtxMenu(null);
     try {
       const img = new Image();
       await new Promise<void>((resolve, reject) => {
@@ -180,7 +205,6 @@ export const PinWindow: React.FC = () => {
 
   const handleResetTransform = useCallback(async () => {
     if (!pinId) return;
-    setCtxMenu(null);
     setScale(1.0);
     setOpacity(1.0);
     await invoke("update_pin_transform", {
@@ -197,8 +221,6 @@ export const PinWindow: React.FC = () => {
   const handleBeamToPeer = useCallback(
     async (targetDeviceId: string | null, closeLocal: boolean) => {
       if (!pinId) return;
-      setCtxMenu(null);
-      setPeerPopover(false);
       try {
         const name = await invoke<string>("beam_pin_to_peer", {
           pinId,
@@ -215,14 +237,22 @@ export const PinWindow: React.FC = () => {
     [flashHud, pinId]
   );
 
+  actionsRef.current = {
+    copy: handleCopy,
+    save: handleSave,
+    rotate: handleRotate90,
+    reset: handleResetTransform,
+    beam: handleBeamToPeer,
+    close: handleClose,
+    closeAll: handleCloseAll,
+  };
+
   // Keyboard shortcuts on focused Pin window
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        if (ctxMenu) {
-          setCtxMenu(null);
-        } else if (carryMode) {
+        if (carryMode) {
           invoke("anchor_pin_carry", { pinId }).catch(() => {});
         } else {
           handleClose();
@@ -244,11 +274,9 @@ export const PinWindow: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [carryMode, ctxMenu, handleClose, handleCopy, handleSave, pinId]);
+  }, [carryMode, handleClose, handleCopy, handleSave, pinId]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (ctxMenu) setCtxMenu(null);
-    if (peerPopover) setPeerPopover(false);
     if (e.button !== 0 || !pinId) return;
 
     if (carryMode) {
@@ -332,10 +360,7 @@ export const PinWindow: React.FC = () => {
               : "inset 0 0 0 1px rgba(255, 255, 255, 0.22)",
       }}
       onPointerEnter={() => setHovered(true)}
-      onPointerLeave={() => {
-        setHovered(false);
-        setPeerPopover(false);
-      }}
+      onPointerLeave={() => setHovered(false)}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}
       onDoubleClick={(e) => {
@@ -346,11 +371,12 @@ export const PinWindow: React.FC = () => {
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        const menuW = 196;
-        const menuH = 260;
-        const x = Math.max(4, Math.min(e.clientX, window.innerWidth - menuW - 4));
-        const y = Math.max(4, Math.min(e.clientY, window.innerHeight - menuH - 4));
-        setCtxMenu({ x, y });
+        if (!pinId) return;
+        if (carryMode) {
+          invoke("anchor_pin_carry", { pinId }).catch(() => {});
+          return;
+        }
+        invoke("show_pin_context_menu", { pinId }).catch(() => {});
       }}
     >
       {data?.data_url ? (
@@ -377,49 +403,31 @@ export const PinWindow: React.FC = () => {
       {hudText && !carryMode && <div className="pin-hud-pill">{hudText}</div>}
 
       {/* Hover mini-toolbar (top-right) */}
-      {hovered && !carryMode && !ctxMenu && (
+      {hovered && !carryMode && (
         <div
           className="pin-hover-bar"
           onPointerDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
         >
           {peers.length > 0 && (
-            <div style={{ position: "relative" }}>
-              <button
-                type="button"
-                title={
-                  peers.length === 1
-                    ? `一键推到 ${peers[0].device_name}（也可直接拖过屏幕边缘）`
-                    : "推送贴图到对端设备"
+            <button
+              type="button"
+              title={
+                peers.length === 1
+                  ? `一键推到 ${peers[0].device_name}（也可直接拖过屏幕边缘）`
+                  : "推送贴图到对端设备"
+              }
+              onClick={() => {
+                if (peers.length === 1) {
+                  void handleBeamToPeer(peers[0].device_id, true);
+                } else {
+                  invoke("show_pin_peer_menu", { pinId }).catch(() => {});
                 }
-                onClick={() => {
-                  if (peers.length === 1) {
-                    void handleBeamToPeer(peers[0].device_id, true);
-                  } else {
-                    setPeerPopover((v) => !v);
-                  }
-                }}
-                className="pin-mini-btn peer"
-              >
-                <Send size={13} />
-              </button>
-              {peerPopover && peers.length > 1 && (
-                <div className="snip-popover" style={{ top: 28, minWidth: 140 }}>
-                  {peers.map((p) => (
-                    <button
-                      key={p.device_id}
-                      type="button"
-                      onClick={() => void handleBeamToPeer(p.device_id, true)}
-                      className="snip-popover-item"
-                    >
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {p.device_name}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+              }}
+              className="pin-mini-btn peer"
+            >
+              <Send size={13} />
+            </button>
           )}
           <button
             type="button"
@@ -457,74 +465,8 @@ export const PinWindow: React.FC = () => {
       )}
 
       {/* Bottom-left subtle drag-across-edge hint on hover */}
-      {hovered && !carryMode && !ctxMenu && peers.length > 0 && window.innerWidth >= 190 && (
+      {hovered && !carryMode && peers.length > 0 && window.innerWidth >= 190 && window.innerHeight >= 76 && (
         <div className="pin-edge-hint">拖至屏幕边缘跨机展示 · 滚轮缩放</div>
-      )}
-
-      {/* Right-click context menu */}
-      {ctxMenu && (
-        <div
-          className="pin-ctx-menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
-          onPointerDown={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-        >
-          <button type="button" onClick={() => void handleCopy()} className="pin-ctx-item">
-            <span>复制图片</span>
-            <span className="pin-ctx-kbd">Ctrl+C</span>
-          </button>
-          <button type="button" onClick={() => void handleSave()} className="pin-ctx-item">
-            <span>另存为 PNG...</span>
-            <span className="pin-ctx-kbd">Ctrl+S</span>
-          </button>
-          <button type="button" onClick={() => void handleRotate90()} className="pin-ctx-item">
-            <span>顺时针旋转 90°</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleResetTransform()}
-            className="pin-ctx-item"
-          >
-            <span>还原 100% 尺寸</span>
-          </button>
-
-          {peers.length > 0 && (
-            <>
-              <div className="pin-ctx-sep" />
-              {peers.map((p) => (
-                <React.Fragment key={p.device_id}>
-                  <button
-                    type="button"
-                    onClick={() => void handleBeamToPeer(p.device_id, true)}
-                    className="pin-ctx-item peer"
-                  >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      移至 {p.device_name}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleBeamToPeer(p.device_id, false)}
-                    className="pin-ctx-item mirror"
-                  >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      镜像复制到 {p.device_name}
-                    </span>
-                  </button>
-                </React.Fragment>
-              ))}
-            </>
-          )}
-
-          <div className="pin-ctx-sep" />
-          <button type="button" onClick={handleClose} className="pin-ctx-item danger">
-            <span>关闭此贴图</span>
-            <span className="pin-ctx-kbd">Esc</span>
-          </button>
-          <button type="button" onClick={handleCloseAll} className="pin-ctx-item">
-            <span style={{ opacity: 0.72 }}>关闭全部贴图</span>
-          </button>
-        </div>
       )}
     </div>
   );
