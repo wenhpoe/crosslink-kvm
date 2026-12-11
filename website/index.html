@@ -1,0 +1,756 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CrossLink KVM — 跨平台硬件级局域网键鼠共享与精准跨屏拖放</title>
+    <meta
+      name="description"
+      content="CrossLink KVM 是一款基于 Rust 与 Tauri v2 构建的开源跨平台局域网键鼠共享工具：一套键鼠无界控制 Windows、macOS 与 Linux，支持跨屏精准拖放至打开的文件夹、零回环剪贴板时光机、局域网音频汇聚与借屏扩展。"
+    />
+    <meta property="og:title" content="CrossLink KVM — 一鼠一键，无界穿梭每一块屏幕" />
+    <meta
+      property="og:description"
+      content="开源跨平台硬件级局域网 KVM：Windows · macOS Universal · Linux 毫秒级 Raw Input 切屏、跨屏精准直落文件管理器目录、X25519 + ChaCha20 端到端加密。"
+    />
+    <meta property="og:type" content="website" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700;900&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="chassis-ambient" aria-hidden="true"></div>
+    <div class="chassis-grain" aria-hidden="true"></div>
+
+    <!-- Floating Machined Navigation Bar -->
+    <header class="nav-shell">
+      <div class="container nav-inner">
+        <a href="#top" class="brand-lockup" aria-label="CrossLink KVM 首页">
+          <span class="brand-emblem">
+            <svg viewBox="0 0 28 28" width="20" height="20" fill="none" aria-hidden="true">
+              <rect x="2.5" y="6" width="9" height="16" rx="2.4" stroke="currentColor" stroke-width="2" />
+              <rect x="16.5" y="6" width="9" height="16" rx="2.4" stroke="currentColor" stroke-width="2" />
+              <path d="M10 14H18" stroke="#EA4C1D" stroke-width="2.2" stroke-linecap="round" />
+              <circle cx="14" cy="14" r="2.2" fill="#EA4C1D" />
+            </svg>
+          </span>
+          <span class="brand-text">
+            <strong>CrossLink</strong>
+            <span class="brand-serial">CL-01 · KVM</span>
+          </span>
+        </a>
+
+        <nav class="nav-links" aria-label="主导航">
+          <a href="#demo">交互演示</a>
+          <a href="#features">核心特性</a>
+          <a href="#download">全平台下载</a>
+          <a href="#quickstart">快速上手</a>
+          <a href="#changelog">版本记录</a>
+        </nav>
+
+        <div class="nav-actions">
+          <a
+            href="https://github.com/wenhpoe/crosslink-kvm"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="key-btn key-btn-ghost nav-gh-btn"
+            aria-label="访问 GitHub 仓库"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
+              <path
+                d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"
+              />
+            </svg>
+            <span class="mono" id="nav-version-tag">v0.2.4</span>
+          </a>
+
+          <button
+            type="button"
+            id="theme-toggle"
+            class="key-btn key-btn-icon"
+            title="切换铝银浅色 / 曜黑深色质感主题"
+            aria-label="切换浅色或深色主题"
+          >
+            <span class="theme-icon-sun" aria-hidden="true">☀</span>
+            <span class="theme-icon-moon" aria-hidden="true">☾</span>
+          </button>
+
+          <a href="#download" class="key-btn key-btn-orange nav-dl-btn" id="nav-quick-dl">
+            立即下载
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- HERO SECTION -->
+      <section class="hero-section">
+        <div class="container">
+          <div class="hero-eyebrow-row reveal">
+            <span class="status-pill">
+              <span class="led-dot green"></span>
+              <span class="mono" id="hero-release-badge">RELEASE v0.2.4 · LATEST</span>
+            </span>
+            <span class="status-pill subtle">
+              <span class="mono">RUST + TAURI V2 · FREE &amp; OPEN SOURCE</span>
+            </span>
+          </div>
+
+          <h1 class="hero-title reveal">
+            一鼠一键，<br class="mobile-br" /><span class="title-accent">无界穿梭</span>每一块屏幕
+          </h1>
+
+          <p class="hero-subtitle reveal">
+            为多机创作者与工程师打造的精密局域网软件 KVM。一套键盘鼠标无缝统御
+            <strong>Windows · macOS · Linux</strong>，原生硬件级零漂移切屏、将文件直接拖入对方打开的文件夹、同步剪贴板与系统音频——纯局域网端到端加密，告别硬件切换器与多余外设。
+          </p>
+
+          <div class="hero-cta-row reveal">
+            <a
+              id="hero-primary-dl"
+              href="#download"
+              class="key-btn key-btn-orange key-btn-lg"
+            >
+              <span class="cta-icon" id="hero-os-icon">⬇</span>
+              <span class="cta-copy">
+                <strong id="hero-primary-label">下载适合本机的安装包</strong>
+                <span class="mono cta-meta" id="hero-primary-meta">Windows / macOS Universal / Linux · v0.2.4</span>
+              </span>
+            </a>
+
+            <a href="#download" class="key-btn key-btn-ceramic key-btn-lg">
+              查看全部 3 平台版本
+            </a>
+
+            <a
+              href="https://github.com/wenhpoe/crosslink-kvm"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="key-btn key-btn-ghost key-btn-lg"
+            >
+              GitHub 开源仓库 ↗
+            </a>
+          </div>
+
+          <!-- INTERACTIVE LIVE SPATIAL DESK SIMULATOR -->
+          <div class="stage-chassis reveal" id="demo">
+            <div class="stage-topbar">
+              <div class="stage-topbar-left">
+                <span class="led-dot orange"></span>
+                <span class="mono stage-label">LIVE SPATIAL DESK SIMULATOR // 交互体验区</span>
+              </div>
+              <div class="stage-topbar-mid">
+                <span class="mono telemetry-chip" id="sim-telemetry">
+                  UDP FAST LANE · 0.38 ms · CHACHA20-AEAD
+                </span>
+              </div>
+              <div class="stage-topbar-right">
+                <button type="button" class="key-btn key-btn-orange key-btn-sm" id="sim-play-btn">
+                  ▶ 模拟跨屏拖入文件夹
+                </button>
+                <button type="button" class="key-btn key-btn-dark key-btn-sm" id="sim-reset-btn">
+                  重置
+                </button>
+              </div>
+            </div>
+
+            <div class="desk-surface" id="desk-surface">
+              <!-- Left Display: Windows Host -->
+              <div class="sim-display sim-win" id="sim-win-display">
+                <div class="sim-display-bar">
+                  <span class="sim-os-badge win">WIN 11 · 主控端</span>
+                  <span class="mono sim-res">1920 × 1080 · RAW INPUT</span>
+                </div>
+                <div class="sim-window win-explorer">
+                  <div class="sim-win-header">
+                    <span class="sim-win-title">📁 D:\Projects\CrossLink-Assets</span>
+                    <span class="sim-win-dots"><i></i><i></i><i></i></span>
+                  </div>
+                  <div class="sim-file-grid">
+                    <button
+                      type="button"
+                      class="sim-file-item active"
+                      data-file="设计稿_v4.fig"
+                      data-size="18.4 MB"
+                      id="sim-source-file"
+                    >
+                      <span class="file-glyph fig">FIG</span>
+                      <span class="file-name">设计稿_v4.fig</span>
+                      <span class="mono file-size">18.4 MB</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="sim-file-item"
+                      data-file="演示视频.mp4"
+                      data-size="64.2 MB"
+                    >
+                      <span class="file-glyph vid">MP4</span>
+                      <span class="file-name">演示视频.mp4</span>
+                      <span class="mono file-size">64.2 MB</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="sim-file-item"
+                      data-file="产品手册.pdf"
+                      data-size="4.8 MB"
+                    >
+                      <span class="file-glyph pdf">PDF</span>
+                      <span class="file-name">产品手册.pdf</span>
+                      <span class="mono file-size">4.8 MB</span>
+                    </button>
+                  </div>
+                  <div class="sim-hint-bar">
+                    <span>提示：在下方两块屏幕间移动鼠标，或点击右上角「模拟跨屏拖入文件夹」</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Center Optical Portal Seam -->
+              <div class="portal-seam" id="portal-seam" aria-hidden="true">
+                <div class="portal-beam" id="portal-beam"></div>
+                <div class="portal-pill mono">PORTAL</div>
+              </div>
+
+              <!-- Right Display: macOS Client -->
+              <div class="sim-display sim-mac" id="sim-mac-display">
+                <div class="sim-display-bar">
+                  <span class="sim-os-badge mac">macOS · 被控端</span>
+                  <span class="mono sim-res">1470 × 956 · ACCESSIBILITY OK</span>
+                </div>
+                <div class="sim-mac-workspace">
+                  <div class="sim-window mac-finder" id="sim-mac-finder">
+                    <div class="sim-win-header mac-head">
+                      <span class="mac-traffic"><i></i><i></i><i></i></span>
+                      <span class="sim-win-title">📂 访达 · ~/Documents/项目素材</span>
+                    </div>
+                    <div class="mac-finder-body" id="sim-finder-list">
+                      <div class="finder-row">
+                        <span>📄</span>
+                        <span>README.md</span>
+                        <span class="mono muted">12 KB</span>
+                      </div>
+                      <div class="finder-row">
+                        <span>🖼️</span>
+                        <span>hero_render.png</span>
+                        <span class="mono muted">3.2 MB</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="sim-mac-desktop-tag mono" id="sim-mac-desktop">
+                    🖥️ 桌面 · ~/Desktop
+                  </div>
+                </div>
+
+                <!-- Drop Success Toast inside Simulated Mac -->
+                <div class="sim-drop-toast" id="sim-drop-toast" aria-live="polite">
+                  <span class="sim-toast-check">✓</span>
+                  <div class="sim-toast-body">
+                    <strong id="sim-toast-title">跨屏拖放成功 · 已放入目录 ~/Documents/项目素材</strong>
+                    <span class="mono" id="sim-toast-path">📁 /Users/alex/Documents/项目素材/设计稿_v4.fig</span>
+                  </div>
+                </div>
+
+                <!-- Drop Ripple -->
+                <div class="sim-drop-ripple" id="sim-drop-ripple" aria-hidden="true"></div>
+              </div>
+
+              <!-- Simulated Floating Cursor + Precision Drop Ghost -->
+              <div class="sim-ghost-layer" id="sim-ghost-layer" aria-hidden="true">
+                <div class="sim-cursor-dot" id="sim-cursor-dot"></div>
+                <div class="sim-drag-card" id="sim-drag-card">
+                  <div class="sim-drag-head">
+                    <span class="sim-drag-count">1</span>
+                    <span class="sim-drag-name" id="sim-drag-name">设计稿_v4.fig</span>
+                    <span class="mono sim-drag-ready" id="sim-drag-ready">已就绪 ✓</span>
+                  </div>
+                  <div class="sim-drag-target" id="sim-drag-target">
+                    <span>📁</span>
+                    <div>
+                      <small>松开放入目录</small>
+                      <strong class="mono">~/Documents/项目素材</strong>
+                    </div>
+                  </div>
+                  <div class="sim-drag-track">
+                    <div class="sim-drag-fill" id="sim-drag-fill"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- HARDWARE TELEMETRY SPEC BAR -->
+          <div class="telemetry-strip reveal">
+            <div class="telemetry-cell">
+              <div class="telemetry-val mono">&lt; 0.5 ms</div>
+              <div class="telemetry-key">UDP 极速直连输入延迟</div>
+            </div>
+            <div class="telemetry-cell">
+              <div class="telemetry-val mono">ChaCha20</div>
+              <div class="telemetry-key">X25519 端到端全链路加密</div>
+            </div>
+            <div class="telemetry-cell">
+              <div class="telemetry-val mono">0 Cloud</div>
+              <div class="telemetry-key">纯局域网运行 · 零云端中转</div>
+            </div>
+            <div class="telemetry-cell">
+              <div class="telemetry-val mono">3 OS</div>
+              <div class="telemetry-key">Win · macOS Universal · Linux</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- BENTO FEATURE ARCHITECTURE -->
+      <section class="section" id="features">
+        <div class="container">
+          <div class="section-head reveal">
+            <div class="eyebrow mono">PRECISION ENGINEERING // EIGHT BREAKTHROUGHS</div>
+            <h2 class="section-title">不只是共享鼠标，而是把多台电脑真正融为一体</h2>
+            <p class="section-desc">
+              从系统内核级输入钩子到透明全屏光学 HUD，每一处交互都经过精密打磨。
+            </p>
+          </div>
+
+          <div class="bento-grid">
+            <!-- Card 1 (2-col): Interactive 5x3 Spatial Matrix OLED -->
+            <article class="bento-card bento-wide spotlight-card reveal">
+              <div class="card-meta">
+                <span class="eyebrow mono">01 // SPATIAL MATRIX OLED</span>
+                <span class="chip green">可交互试玩</span>
+              </div>
+              <h3>5×3 虚拟多屏空间拓扑仪</h3>
+              <p>
+                真实还原桌面物理摆放位置。点选下方任意相邻磁吸槽位，将 Mac 摆在主控电脑的左、右、上或下方，鼠标触边即丝滑穿越。
+              </p>
+
+              <div class="mini-oled" id="mini-oled">
+                <div class="mini-oled-bar mono">
+                  <span>CHACHA20-AEAD // 192.168.50.10:24800</span>
+                  <span class="oled-live" id="oled-edge-readout">LINK: RIGHT →</span>
+                </div>
+                <div class="oled-matrix" id="oled-matrix">
+                  <!-- Top Row -->
+                  <div class="oled-slot disabled"></div>
+                  <button type="button" class="oled-slot drop-zone" data-pos="top">↑ TOP</button>
+                  <div class="oled-slot disabled"></div>
+                  <!-- Middle Row -->
+                  <button type="button" class="oled-slot drop-zone" data-pos="left">← LEFT</button>
+                  <div class="oled-slot host-tile">
+                    <div class="tile-top">
+                      <strong>WIN-HOST</strong>
+                      <span class="tile-badge orange">本机</span>
+                    </div>
+                    <div class="tile-sub mono">1920×1080 · ON</div>
+                  </div>
+                  <button type="button" class="oled-slot drop-zone occupied" data-pos="right">
+                    <div class="peer-chip" id="oled-peer-chip">
+                      <div class="tile-top">
+                        <strong>MacBook Air</strong>
+                        <span class="tile-badge">MAC</span>
+                      </div>
+                      <div class="tile-sub mono">1470×956 · 0.4ms</div>
+                    </div>
+                  </button>
+                  <!-- Bottom Row -->
+                  <div class="oled-slot disabled"></div>
+                  <button type="button" class="oled-slot drop-zone" data-pos="bottom">↓ BOTTOM</button>
+                  <div class="oled-slot disabled"></div>
+                </div>
+              </div>
+            </article>
+
+            <!-- Card 2: Precision Spatial File Drop -->
+            <article class="bento-card spotlight-card reveal">
+              <div class="card-meta">
+                <span class="eyebrow mono">02 // PRECISION DROP</span>
+                <span class="chip orange">v0.2.4 NEW</span>
+              </div>
+              <h3>跨屏拖文件直落打开的文件夹</h3>
+              <p>
+                将文件拖过屏幕边缘，被控端光标旁实时显示目标目录悬浮卡。松手直落 macOS 访达 / Windows 11 多标签资源管理器当前文件夹，或自动聚焦粘贴至微信、浏览器，并经 SHA-256 逐块校验与双屏成功提示。
+              </p>
+              <div class="mini-drop-preview mono">
+                <div class="mini-drop-row">
+                  <span class="dot green"></span>
+                  <span>📁 放入目录 · ~/Documents/项目素材</span>
+                </div>
+                <div class="mini-drop-row">
+                  <span class="dot blue"></span>
+                  <span>📋 粘贴窗口 · WeChat / Chrome</span>
+                </div>
+                <div class="mini-drop-row">
+                  <span class="dot orange"></span>
+                  <span>✓ 双屏翡翠绿波纹 &amp; 路径确认</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Card 3: Hardware Raw Input -->
+            <article class="bento-card spotlight-card reveal">
+              <div class="card-meta">
+                <span class="eyebrow mono">03 // ZERO-DRIFT ENGINE</span>
+                <span class="chip">RAW INPUT</span>
+              </div>
+              <h3>硬件级 Raw Input 零漂移切屏</h3>
+              <p>
+                Windows 主控端直接读取 HID 鼠标 <code>WM_INPUT</code> 原生相对位移，macOS 采用 CoreGraphics <code>CGEventTap</code>，彻底告别边缘漂移与失控。内置全屏游戏防误触锁、边缘阻力阈值、修饰键穿越门与 <code>Ctrl+Alt+Esc</code> 紧急归位。
+              </p>
+              <div class="spec-pills mono">
+                <span>WM_INPUT HID</span>
+                <span>CGEventTap</span>
+                <span>UDP Fast Lane</span>
+                <span>Fullscreen Guard</span>
+              </div>
+            </article>
+
+            <!-- Card 4: Unified Clipboard Vault -->
+            <article class="bento-card spotlight-card reveal">
+              <div class="card-meta">
+                <span class="eyebrow mono">04 // CLIPBOARD VAULT</span>
+                <span class="chip">CTRL+ALT+V</span>
+              </div>
+              <h3>零回环剪贴板与时光机悬浮窗</h3>
+              <p>
+                任意一台电脑复制文字、Retina 高清截图或文件，自动毫秒同步至全局剪贴板。大图走独立高速通道不阻塞键鼠；随时按 <code>Ctrl+Alt+V</code> 呼出跨机历史悬浮窗，一键检索与置顶回贴。
+              </p>
+              <div class="vault-mini mono">
+                <div><span class="v-tag">PNG</span> 2880×1800 截图 · MacBook Air</div>
+                <div><span class="v-tag">TXT</span> cargo build --release · WIN</div>
+                <div><span class="v-tag">FILE</span> 3 个文件 · 24.6 MB · SHA-256</div>
+              </div>
+            </article>
+
+            <!-- Card 5: LAN Audio Bridge -->
+            <article class="bento-card spotlight-card reveal">
+              <div class="card-meta">
+                <span class="eyebrow mono">05 // LAN AUDIO BRIDGE</span>
+                <span class="chip green">STEREO PCM</span>
+              </div>
+              <h3>局域网音频汇聚，一副耳机听全部设备</h3>
+              <p>
+                通过加密 UDP 实时将副机系统声音汇聚回主控端耳机，内置多机独立音量推子与静音开关——不必再频繁拔插耳机线或切换蓝牙。
+              </p>
+              <div class="vu-rack" aria-hidden="true">
+                <div class="vu-label mono">CH-01 · MACBOOK AIR</div>
+                <div class="vu-bars">
+                  <span></span><span></span><span></span><span></span><span></span>
+                  <span></span><span></span><span></span><span></span><span></span>
+                  <span></span><span></span><span></span><span></span><span></span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Card 6 (2-col): Sidecar + Handoff + Sync Lock & WoL -->
+            <article class="bento-card bento-wide spotlight-card reveal">
+              <div class="card-meta">
+                <span class="eyebrow mono">06 // ECOSYSTEM SUITE</span>
+                <span class="chip">PRO WORKFLOW</span>
+              </div>
+              <h3>跨系统借屏 Sidecar · 跨机接力 Handoff · 一键联动锁屏与远程唤醒</h3>
+              <div class="suite-trio">
+                <div class="suite-item">
+                  <strong>🖥️ Cross-OS Sidecar</strong>
+                  <p>macOS 原生 <code>CGVirtualDisplay</code> 虚拟扩展屏串流，让闲置 Windows / Mac 化身高清无线副屏。</p>
+                </div>
+                <div class="suite-item">
+                  <strong>⚡ 跨机接力 Handoff</strong>
+                  <p>按 <code>Ctrl+Alt+B</code> 将当前浏览器网页直接投射到另一台电脑默认浏览器打开，无缝续读。</p>
+                </div>
+                <div class="suite-item">
+                  <strong>🔒 联动锁屏 &amp; WoL 唤醒</strong>
+                  <p>离席按 <code>Ctrl+Alt+L</code> 一键锁定桌面全部机器；支持局域网 Wake-on-LAN 魔术包一键唤醒。</p>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- DOWNLOAD DECK -->
+      <section class="section download-section" id="download">
+        <div class="container">
+          <div class="section-head reveal">
+            <div class="eyebrow mono">SIGNED INSTALLERS // DIRECT FROM GITHUB RELEASES</div>
+            <h2 class="section-title">全平台原生安装包，免费下载</h2>
+            <p class="section-desc">
+              页面实时同步 GitHub Releases 最新正式版本，内置 Minisign 签名验证与一键无感 OTA 自动更新。
+              <span class="mono release-inline-meta" id="download-release-meta">当前最新：v0.2.4</span>
+            </p>
+          </div>
+
+          <div class="download-grid">
+            <!-- macOS Card -->
+            <article class="dl-card spotlight-card reveal" data-os-card="macos">
+              <div class="dl-card-top">
+                <div class="dl-os-head">
+                  <span class="dl-os-icon"></span>
+                  <div>
+                    <h3>macOS</h3>
+                    <span class="mono dl-os-sub">Apple Silicon M1–M4 &amp; Intel 通用版</span>
+                  </div>
+                </div>
+                <span class="recommend-badge mono">当前系统 · 推荐</span>
+              </div>
+
+              <div class="dl-actions">
+                <a
+                  id="dl-macos-dmg"
+                  href="https://github.com/wenhpoe/crosslink-kvm/releases/download/v0.2.4/CrossLink.KVM_0.2.4_universal.dmg"
+                  class="key-btn key-btn-orange dl-main-btn"
+                >
+                  <span>下载 Universal 通用安装包 (.dmg)</span>
+                  <span class="mono dl-size" id="size-macos-dmg">14.6 MB</span>
+                </a>
+                <a
+                  id="dl-macos-tar"
+                  href="https://github.com/wenhpoe/crosslink-kvm/releases/download/v0.2.4/CrossLink.KVM_universal.app.tar.gz"
+                  class="key-btn key-btn-ceramic dl-sub-btn"
+                >
+                  <span>便携 .app.tar.gz 归档</span>
+                  <span class="mono dl-size" id="size-macos-tar">15.0 MB</span>
+                </a>
+              </div>
+
+              <div class="dl-note">
+                <strong>macOS 首次使用零门槛：</strong>安装包已出厂自动封签；首次启动后若需辅助功能权限，只需点击应用顶部 <code>一键修复签名并授权</code> 即可自动完成配置，无需敲终端命令。
+              </div>
+            </article>
+
+            <!-- Windows Card -->
+            <article class="dl-card spotlight-card reveal" data-os-card="windows">
+              <div class="dl-card-top">
+                <div class="dl-os-head">
+                  <span class="dl-os-icon">⊞</span>
+                  <div>
+                    <h3>Windows</h3>
+                    <span class="mono dl-os-sub">Windows 10 / 11 · 64-bit (x64)</span>
+                  </div>
+                </div>
+                <span class="recommend-badge mono">当前系统 · 推荐</span>
+              </div>
+
+              <div class="dl-actions">
+                <a
+                  id="dl-win-exe"
+                  href="https://github.com/wenhpoe/crosslink-kvm/releases/download/v0.2.4/CrossLink.KVM_0.2.4_x64-setup.exe"
+                  class="key-btn key-btn-orange dl-main-btn"
+                >
+                  <span>下载一键安装器 (.exe)</span>
+                  <span class="mono dl-size" id="size-win-exe">4.7 MB</span>
+                </a>
+                <a
+                  id="dl-win-msi"
+                  href="https://github.com/wenhpoe/crosslink-kvm/releases/download/v0.2.4/CrossLink.KVM_0.2.4_x64_en-US.msi"
+                  class="key-btn key-btn-ceramic dl-sub-btn"
+                >
+                  <span>下载标准 MSI 安装包 (.msi)</span>
+                  <span class="mono dl-size" id="size-win-msi">6.9 MB</span>
+                </a>
+              </div>
+
+              <div class="dl-note">
+                内置硬件级 <code>WM_INPUT</code> Raw Input 零漂移输入引擎与 Windows 11 多标签文件资源管理器直落支持，体积不到 5 MB。
+              </div>
+            </article>
+
+            <!-- Linux Card -->
+            <article class="dl-card spotlight-card reveal" data-os-card="linux">
+              <div class="dl-card-top">
+                <div class="dl-os-head">
+                  <span class="dl-os-icon">🐧</span>
+                  <div>
+                    <h3>Linux</h3>
+                    <span class="mono dl-os-sub">Ubuntu · Debian · Fedora · Arch (x64)</span>
+                  </div>
+                </div>
+                <span class="recommend-badge mono">当前系统 · 推荐</span>
+              </div>
+
+              <div class="dl-actions">
+                <a
+                  id="dl-linux-appimage"
+                  href="https://github.com/wenhpoe/crosslink-kvm/releases/download/v0.2.4/CrossLink.KVM_0.2.4_amd64.AppImage"
+                  class="key-btn key-btn-orange dl-main-btn"
+                >
+                  <span>下载便携 AppImage</span>
+                  <span class="mono dl-size" id="size-linux-appimage">82.9 MB</span>
+                </a>
+                <div class="dl-sub-row">
+                  <a
+                    id="dl-linux-deb"
+                    href="https://github.com/wenhpoe/crosslink-kvm/releases/download/v0.2.4/CrossLink.KVM_0.2.4_amd64.deb"
+                    class="key-btn key-btn-ceramic dl-sub-btn"
+                  >
+                    <span>.deb</span>
+                    <span class="mono dl-size" id="size-linux-deb">8.8 MB</span>
+                  </a>
+                  <a
+                    id="dl-linux-rpm"
+                    href="https://github.com/wenhpoe/crosslink-kvm/releases/download/v0.2.4/CrossLink.KVM-0.2.4-1.x86_64.rpm"
+                    class="key-btn key-btn-ceramic dl-sub-btn"
+                  >
+                    <span>.rpm</span>
+                    <span class="mono dl-size" id="size-linux-rpm">8.9 MB</span>
+                  </a>
+                </div>
+              </div>
+
+              <div class="dl-note">
+                原生支持 X11（XTest / XFixes / RandR）及 Wayland <code>/dev/uinput</code> 虚拟输入设备，适配主流桌面文件管理器。
+              </div>
+            </article>
+          </div>
+
+          <div class="ota-banner reveal">
+            <div class="ota-left">
+              <span class="led-dot green"></span>
+              <div>
+                <strong>全平台签名自动更新 (OTA Auto-Updater)</strong>
+                <p>安装一次后，后续所有新版本均可在桌面端内一键检测、Ed25519 公钥验签并自动升级重启。</p>
+              </div>
+            </div>
+            <a
+              href="https://github.com/wenhpoe/crosslink-kvm/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="key-btn key-btn-ceramic key-btn-sm"
+            >
+              前往 GitHub Releases 查看全部历史包 ↗
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- QUICK START & SECURITY -->
+      <section class="section" id="quickstart">
+        <div class="container">
+          <div class="section-head reveal">
+            <div class="eyebrow mono">THREE-STEP SETUP // ZERO CONFIGURATION</div>
+            <h2 class="section-title">30 秒完成配对，即刻进入无界桌面</h2>
+          </div>
+
+          <div class="steps-grid">
+            <div class="step-card reveal">
+              <div class="step-num mono">01</div>
+              <h3>安装并选择角色</h3>
+              <p>在接有主力键盘鼠标的电脑上点选 <strong>「主控端」</strong>，在其余电脑上打开 CrossLink KVM 并切换至 <strong>「被控端」</strong>。</p>
+            </div>
+            <div class="step-card reveal">
+              <div class="step-num mono">02</div>
+              <h3>局域网自动发现 · PIN 配对</h3>
+              <p>同局域网设备通过 UDP 雷达自动现身，输入主控端机械键帽显示的 6 位安全 PIN 码即可建立 X25519 加密通道。</p>
+            </div>
+            <div class="step-card reveal">
+              <div class="step-num mono">03</div>
+              <h3>摆放屏幕位置，触边即穿越</h3>
+              <p>在 5×3 OLED 拓扑仪里拖动设备卡片对齐真实桌位，之后把鼠标或文件推过屏幕边缘即可无缝掌控与投放。</p>
+            </div>
+          </div>
+
+          <div class="security-strip reveal">
+            <div class="security-head">
+              <span class="eyebrow mono">ZERO-TRUST LAN SECURITY</span>
+              <h3>隐私与安全，从架构第一行代码开始</h3>
+            </div>
+            <div class="security-items">
+              <div>
+                <strong>临时密钥协商</strong>
+                <p>每次会话独立执行 X25519 ECDH 密钥交换 + HKDF 派生，结合 6 位动态 PIN 防冒充。</p>
+              </div>
+              <div>
+                <strong>全通道 AEAD 加密</strong>
+                <p>键鼠事件、剪贴板内容、文件分片与 UDP 音频全部采用 ChaCha20-Poly1305 认证加密。</p>
+              </div>
+              <div>
+                <strong>100% 本地与开源</strong>
+                <p>零账号注册、零云端服务器、零数据遥测，全部 Rust 与前端源码公开可审计。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- LIVE CHANGELOG -->
+      <section class="section" id="changelog">
+        <div class="container">
+          <div class="section-head reveal">
+            <div class="eyebrow mono">LIVE RELEASE STREAM // GITHUB API</div>
+            <h2 class="section-title">最新更新日志</h2>
+            <p class="section-desc">持续打磨稳定性与突破性交互，以下版本记录直接同步自 GitHub Releases。</p>
+          </div>
+
+          <div class="changelog-list" id="changelog-list">
+            <!-- Populated live from GitHub API with static v0.2.4 fallback -->
+            <article class="changelog-card reveal">
+              <div class="cl-head">
+                <div class="cl-ver">
+                  <span class="chip orange mono">v0.2.4</span>
+                  <strong>跨屏精准拖放指定目录 &amp; 实时光效交互 HUD</strong>
+                </div>
+                <span class="mono cl-date">LATEST</span>
+              </div>
+              <ul class="cl-bullets">
+                <li>精准识别 macOS 访达 (Finder) 与 Windows 11 多标签资源管理器当前文件夹路径，松手直落该目录</li>
+                <li>新增被控端跟手精准悬浮卡（实时展示锁定目录、进度与就绪态）与双屏翡翠绿波纹成功确认卡</li>
+                <li>补全 macOS 非文件管理器窗口（微信、浏览器等）鼠标下方精准聚焦粘贴与传输历史一键打开所在目录</li>
+              </ul>
+            </article>
+            <article class="changelog-card reveal">
+              <div class="cl-head">
+                <div class="cl-ver">
+                  <span class="chip mono">v0.2.3</span>
+                  <strong>Windows Raw Input 零漂移切屏架构 &amp; macOS 一键整包授权自愈</strong>
+                </div>
+                <span class="mono cl-date">RELEASE</span>
+              </div>
+              <ul class="cl-bullets">
+                <li>Windows 主控端升级硬件级 Win32 Raw Input (<code>WM_INPUT</code>)，根治多次切屏光标漂移与消失</li>
+                <li>正式启用 macOS 出厂自动封签、启动自动 TCC 自愈与前端一键修复权限按钮</li>
+              </ul>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- INDUSTRIAL FOOTER -->
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <div class="brand-lockup">
+            <span class="brand-emblem small">
+              <svg viewBox="0 0 28 28" width="16" height="16" fill="none" aria-hidden="true">
+                <rect x="2.5" y="6" width="9" height="16" rx="2.4" stroke="currentColor" stroke-width="2" />
+                <rect x="16.5" y="6" width="9" height="16" rx="2.4" stroke="currentColor" stroke-width="2" />
+                <path d="M10 14H18" stroke="#EA4C1D" stroke-width="2.2" stroke-linecap="round" />
+                <circle cx="14" cy="14" r="2.2" fill="#EA4C1D" />
+              </svg>
+            </span>
+            <span class="brand-text">
+              <strong>CrossLink KVM</strong>
+              <span class="brand-serial">PRECISION SPATIAL CONSOLE</span>
+            </span>
+          </div>
+          <p class="footer-tagline">
+            Crafted with Rust, Tauri v2 &amp; Braun-inspired precision. Free &amp; Open Source under MIT License.
+          </p>
+        </div>
+
+        <div class="footer-links">
+          <a href="https://github.com/wenhpoe/crosslink-kvm" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
+          <a href="https://github.com/wenhpoe/crosslink-kvm/releases" target="_blank" rel="noopener noreferrer">全部版本</a>
+          <a href="https://github.com/wenhpoe/crosslink-kvm/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
+          <a href="#download">立即下载</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>
