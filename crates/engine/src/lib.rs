@@ -2228,8 +2228,6 @@ impl KvmEngine {
                                 return;
                             }
                         }
-                    } else {
-                        *hot_remote = None;
                     }
                 }
 

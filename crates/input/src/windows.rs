@@ -37,6 +37,10 @@ use windows_sys::Win32::System::Ole::{
     DROPEFFECT_NONE,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -54,11 +58,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_STYLE, HHOOK, HWND_TOPMOST,
     KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSLLHOOKSTRUCT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
 };
 
 #[link(name = "user32")]
@@ -68,8 +72,11 @@ extern "system" {
 
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const CF_HDROP_FMT: u16 = 15;
+const MOUSE_MOVE_ABSOLUTE_FLAG: u16 = 0x0001;
 const WM_APP_SHOW_CATCHER: u32 = WM_APP + 10;
 const WM_APP_HIDE_CATCHER: u32 = WM_APP + 11;
+const WM_APP_WARP_ANCHOR: u32 = WM_APP + 12;
+const WM_APP_EXIT_WARP: u32 = WM_APP + 13;
 
 const EDGE_BIT_LEFT: u8 = 1 << 0;
 const EDGE_BIT_RIGHT: u8 = 1 << 1;
@@ -492,7 +499,11 @@ struct HookSharedState {
     captured: AtomicBool,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
+    return_x: AtomicI32,
+    return_y: AtomicI32,
     capture_entered_ms: AtomicU64,
+    raw_input_registered: AtomicBool,
+    last_raw_input_ms: AtomicU64,
     ctrl_down: AtomicBool,
     alt_down: AtomicBool,
     shift_down: AtomicBool,
@@ -525,7 +536,11 @@ fn shared_hook_state() -> &'static Arc<HookSharedState> {
             captured: AtomicBool::new(false),
             anchor_x: AtomicI32::new(500),
             anchor_y: AtomicI32::new(500),
+            return_x: AtomicI32::new(500),
+            return_y: AtomicI32::new(500),
             capture_entered_ms: AtomicU64::new(0),
+            raw_input_registered: AtomicBool::new(false),
+            last_raw_input_ms: AtomicU64::new(0),
             ctrl_down: AtomicBool::new(false),
             alt_down: AtomicBool::new(false),
             shift_down: AtomicBool::new(false),
@@ -823,6 +838,58 @@ unsafe extern "system" fn catcher_wnd_proc(
     l_param: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_INPUT => {
+            let state = shared_hook_state();
+            let mut raw: RAWINPUT = std::mem::zeroed();
+            let mut size = size_of::<RAWINPUT>() as u32;
+            let got = GetRawInputData(
+                l_param as HRAWINPUT,
+                RID_INPUT,
+                (&mut raw as *mut RAWINPUT) as *mut c_void,
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            );
+            if got != u32::MAX
+                && raw.header.dwType == RIM_TYPEMOUSE
+                && !raw.header.hDevice.is_null()
+            {
+                let mouse = raw.data.mouse;
+                if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE_FLAG) == 0 {
+                    // Always refresh raw-input liveness even while local so raw_active is true
+                    // on millisecond 0 of entering remote mode (zero duplicate first-frame moves).
+                    state.last_raw_input_ms.store(now_ms(), Ordering::Relaxed);
+                    if state.captured.load(Ordering::Acquire) {
+                        let dx = mouse.lLastX;
+                        let dy = mouse.lLastY;
+                        if dx != 0 || dy != 0 {
+                            emit_event(CapturedEvent::RemoteInput(InputEvent::MouseMoveRel {
+                                dx,
+                                dy,
+                            }));
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_WARP_ANCHOR => {
+            let state = shared_hook_state();
+            if state.captured.load(Ordering::Acquire) {
+                let ax = state.anchor_x.load(Ordering::Relaxed);
+                let ay = state.anchor_y.load(Ordering::Relaxed);
+                SetCursorPos(ax, ay);
+            }
+            0
+        }
+        WM_APP_EXIT_WARP => {
+            let state = shared_hook_state();
+            if !state.captured.load(Ordering::Acquire) {
+                let rx = state.return_x.load(Ordering::Relaxed);
+                let ry = state.return_y.load(Ordering::Relaxed);
+                SetCursorPos(rx, ry);
+            }
+            0
+        }
         WM_APP_SHOW_CATCHER => {
             let state = shared_hook_state();
             if !state.local_left_down.load(Ordering::Acquire)
@@ -889,7 +956,10 @@ unsafe extern "system" fn catcher_wnd_proc(
     }
 }
 
-unsafe fn create_edge_catcher_window(hmod: *mut c_void) -> Option<(HWND, *mut EdgeDropTarget)> {
+unsafe fn create_edge_catcher_window(
+    hmod: *mut c_void,
+    ole_ok: bool,
+) -> Option<(HWND, *mut EdgeDropTarget)> {
     let class_name: Vec<u16> = "CrossLinkEdgeDropCatcher\0".encode_utf16().collect();
     let wc = WNDCLASSW {
         style: 0,
@@ -920,7 +990,7 @@ unsafe fn create_edge_catcher_window(hmod: *mut c_void) -> Option<(HWND, *mut Ed
         null_mut(),
     );
     if hwnd.is_null() {
-        warn!("Failed to create invisible edge drop-catcher window");
+        warn!("Failed to create invisible edge drop-catcher / raw-input window");
         return None;
     }
 
@@ -928,21 +998,40 @@ unsafe fn create_edge_catcher_window(hmod: *mut c_void) -> Option<(HWND, *mut Ed
     SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
     ShowWindow(hwnd, SW_HIDE);
 
-    let target = Box::into_raw(Box::new(EdgeDropTarget {
-        vtbl: &EDGE_DROP_TARGET_VTBL,
-        ref_count: AtomicU32::new(1),
-        hwnd,
-    }));
-
-    let hr = RegisterDragDrop(hwnd, target as *mut c_void);
-    if hr < 0 {
-        warn!("RegisterDragDrop failed with HRESULT 0x{:08x}", hr as u32);
-        dt_release(target as *mut c_void);
-        DestroyWindow(hwnd);
-        return None;
+    // Register background Raw Input mouse sink (`WM_INPUT`) for drift-free, race-free hardware deltas.
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+        usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    };
+    let raw_ok = RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0;
+    shared_hook_state()
+        .raw_input_registered
+        .store(raw_ok, Ordering::Release);
+    if raw_ok {
+        debug!("Win32 Raw Input (WM_INPUT) relative mouse sink registered");
+    } else {
+        warn!("RegisterRawInputDevices failed; falling back to live-GetCursorPos LL hook deltas");
     }
 
-    Some((hwnd, target))
+    let mut target_ptr: *mut EdgeDropTarget = null_mut();
+    if ole_ok {
+        let target = Box::into_raw(Box::new(EdgeDropTarget {
+            vtbl: &EDGE_DROP_TARGET_VTBL,
+            ref_count: AtomicU32::new(1),
+            hwnd,
+        }));
+        let hr = RegisterDragDrop(hwnd, target as *mut c_void);
+        if hr < 0 {
+            warn!("RegisterDragDrop failed with HRESULT 0x{:08x}", hr as u32);
+            dt_release(target as *mut c_void);
+        } else {
+            target_ptr = target;
+        }
+    }
+
+    Some((hwnd, target_ptr))
 }
 
 unsafe extern "system" fn low_level_mouse_proc(
@@ -1016,26 +1105,31 @@ unsafe extern "system" fn low_level_mouse_proc(
             return CallNextHookEx(null_mut(), n_code, w_param, l_param);
         }
 
-        // Captured remote mode: forward event and swallow local delivery.
+        // Captured remote mode: swallow local cursor movement (`return 1`).
+        // Relative deltas come primarily from hardware Raw Input (`WM_INPUT`), which has zero
+        // anchor drift and zero edge clamping; if a virtual/stylus pointer bypasses Raw Input,
+        // fall back cleanly to `info.pt - live GetCursorPos` (never a stale anchor!).
         match msg {
             WM_MOUSEMOVE => {
-                let ax = state.anchor_x.load(Ordering::Relaxed);
-                let ay = state.anchor_y.load(Ordering::Relaxed);
-                let dx = info.pt.x - ax;
-                let dy = info.pt.y - ay;
-
-                // Filter out any single huge jump caused by pre-warp queued cursor coordinates.
-                let elapsed =
-                    now_ms().saturating_sub(state.capture_entered_ms.load(Ordering::Relaxed));
-                if elapsed < 50 && (dx.abs() > 240 || dy.abs() > 240) {
-                    return 1;
-                }
-
-                if dx != 0 || dy != 0 {
-                    emit_event(CapturedEvent::RemoteInput(InputEvent::MouseMoveRel {
-                        dx,
-                        dy,
-                    }));
+                let raw_active = state.raw_input_registered.load(Ordering::Acquire)
+                    && now_ms().saturating_sub(state.last_raw_input_ms.load(Ordering::Relaxed))
+                        < 120;
+                if !raw_active {
+                    let mut cur = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut cur) != 0 {
+                        let dx = info.pt.x - cur.x;
+                        let dy = info.pt.y - cur.y;
+                        let elapsed = now_ms()
+                            .saturating_sub(state.capture_entered_ms.load(Ordering::Relaxed));
+                        if !(elapsed < 60 && (dx.abs() > 240 || dy.abs() > 240))
+                            && (dx != 0 || dy != 0)
+                        {
+                            emit_event(CapturedEvent::RemoteInput(InputEvent::MouseMoveRel {
+                                dx,
+                                dy,
+                            }));
+                        }
+                    }
                 }
                 return 1;
             }
@@ -1212,34 +1306,35 @@ impl InputCaptureHandle for WindowsCaptureHandle {
     fn enter_remote_mode(&self, anchor_x: i32, anchor_y: i32) {
         let state = shared_hook_state();
         post_hide_catcher(state);
+        state.anchor_x.store(anchor_x, Ordering::Relaxed);
+        state.anchor_y.store(anchor_y, Ordering::Relaxed);
         state.capture_entered_ms.store(now_ms(), Ordering::Relaxed);
+        // CRITICAL: set `captured = true` BEFORE warping so no in-flight `WH_MOUSE_LL` callback
+        // can race and pull the physical cursor back to the screen edge!
+        state.captured.store(true, Ordering::SeqCst);
         unsafe {
             SetCursorPos(anchor_x, anchor_y);
-            // Re-read the real OS cursor position so even if UIPI blocks SetCursorPos on an
-            // elevated window, `dx = pt.x - anchor_x` can never produce runaway drift!
-            let mut actual = POINT {
-                x: anchor_x,
-                y: anchor_y,
-            };
-            if GetCursorPos(&mut actual) != 0 {
-                state.anchor_x.store(actual.x, Ordering::Relaxed);
-                state.anchor_y.store(actual.y, Ordering::Relaxed);
-            } else {
-                state.anchor_x.store(anchor_x, Ordering::Relaxed);
-                state.anchor_y.store(anchor_y, Ordering::Relaxed);
+            let raw = state.catcher_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                PostMessageW(raw as HWND, WM_APP_WARP_ANCHOR, 0, 0);
             }
         }
-        state.captured.store(true, Ordering::Release);
     }
 
     fn exit_remote_mode(&self, return_x: i32, return_y: i32) {
         let state = shared_hook_state();
-        state.captured.store(false, Ordering::Release);
+        state.return_x.store(return_x, Ordering::Relaxed);
+        state.return_y.store(return_y, Ordering::Relaxed);
+        state.captured.store(false, Ordering::SeqCst);
         state.remote_file_dragging.store(false, Ordering::Release);
         state.local_left_down.store(false, Ordering::Release);
         post_hide_catcher(state);
         unsafe {
             SetCursorPos(return_x, return_y);
+            let raw = state.catcher_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                PostMessageW(raw as HWND, WM_APP_EXIT_WARP, 0, 0);
+            }
         }
     }
 
@@ -1335,14 +1430,10 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
             let tid = GetCurrentThreadId();
             thread_id_clone.store(tid, Ordering::Release);
 
-            // Initialize OLE STA on the hook thread so our invisible edge strip can catch CF_HDROP.
+            // Initialize OLE STA & hidden message window (handles Raw Input WM_INPUT + OLE CF_HDROP).
             let ole_ok = OleInitialize(null_mut()) >= 0;
             let hmod = GetModuleHandleW(null());
-            let catcher = if ole_ok {
-                create_edge_catcher_window(hmod)
-            } else {
-                None
-            };
+            let catcher = create_edge_catcher_window(hmod, ole_ok);
             if let Some((hwnd, _)) = catcher {
                 shared_hook_state()
                     .catcher_hwnd
@@ -1354,9 +1445,14 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
             if mouse_hook.is_null() {
                 if let Some((hwnd, target)) = catcher {
                     shared_hook_state().catcher_hwnd.store(0, Ordering::Release);
-                    let _ = RevokeDragDrop(hwnd);
+                    shared_hook_state()
+                        .raw_input_registered
+                        .store(false, Ordering::Release);
+                    if !target.is_null() {
+                        let _ = RevokeDragDrop(hwnd);
+                        dt_release(target as *mut c_void);
+                    }
                     DestroyWindow(hwnd);
-                    dt_release(target as *mut c_void);
                 }
                 if ole_ok {
                     OleUninitialize();
@@ -1370,9 +1466,14 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 UnhookWindowsHookEx(mouse_hook);
                 if let Some((hwnd, target)) = catcher {
                     shared_hook_state().catcher_hwnd.store(0, Ordering::Release);
-                    let _ = RevokeDragDrop(hwnd);
+                    shared_hook_state()
+                        .raw_input_registered
+                        .store(false, Ordering::Release);
+                    if !target.is_null() {
+                        let _ = RevokeDragDrop(hwnd);
+                        dt_release(target as *mut c_void);
+                    }
                     DestroyWindow(hwnd);
-                    dt_release(target as *mut c_void);
                 }
                 if ole_ok {
                     OleUninitialize();
@@ -1381,7 +1482,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 return;
             }
 
-            debug!("Win32 low-level mouse/keyboard hooks & OLE edge catcher active (tid={tid})");
+            debug!("Win32 low-level hooks, Raw Input (WM_INPUT) & OLE edge catcher active (tid={tid})");
             let _ = ready_tx.send(Ok(()));
 
             let mut msg = std::mem::zeroed();
@@ -1395,11 +1496,16 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
             if let Some((hwnd, target)) = catcher {
                 shared_hook_state().catcher_hwnd.store(0, Ordering::Release);
                 shared_hook_state()
+                    .raw_input_registered
+                    .store(false, Ordering::Release);
+                shared_hook_state()
                     .catcher_visible
                     .store(false, Ordering::Release);
-                let _ = RevokeDragDrop(hwnd);
+                if !target.is_null() {
+                    let _ = RevokeDragDrop(hwnd);
+                    dt_release(target as *mut c_void);
+                }
                 DestroyWindow(hwnd);
-                dt_release(target as *mut c_void);
             }
             if ole_ok {
                 OleUninitialize();

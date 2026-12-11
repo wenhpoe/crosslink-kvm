@@ -70,12 +70,17 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — macOS 整包自动封签、一键权限自愈与防光标丢失保护
+            ## CrossLink KVM v__VERSION__ — Windows Raw Input 零漂移切屏架构 + macOS 一键整包授权自愈
 
-            ### 彻底根治 macOS 辅助功能授权难题
-            - **出厂自动整包封签**：正式启用 Tauri macOS `"signingIdentity": "-"`，每个发布的 `.dmg` 与 OTA 自动更新包出厂即完整绑定 `dev.crosslink.kvm` 封签，彻底消除 `linker-signed` 导致的“开了开关也显示未授权”问题
-            - **启动自动自愈 + 前端一键修复按钮**：macOS 首次启动或每次 OTA 升级后若检测到未授权，自动执行「检查/修复整包签名 → 清除隔离属性 `xattr -cr` → 重置旧版 TCC 缓存 `tccutil reset` → 弹出系统原生授权框」；主界面与「精工调校」中同步提供 **「一键修复签名并授权」** 与 **「重启生效」** 按钮，彻底告别敲终端命令
-            - **主控端防光标黑洞保护**：被控端每 2 秒实时同步权限状态，若对端尚未完成辅助功能授权，拓扑卡片将显示 **`需授权`** 且主控端自动阻止鼠标切入，杜绝“主控端鼠标不见了”；对端勾选授权后 2 秒内自动恢复无感切屏
+            ### 1. 彻底根治多次切屏后鼠标锁死在右上角 / 主控光标消失问题
+            - **Windows 主控端升级原生硬件 Raw Input (`WM_INPUT`)**：直接从 HID 鼠标/触控板驱动读取真实硬件相对位移（`lLastX / lLastY`），彻底摆脱 `SetCursorPos` 锚点竞态与屏幕边界夹紧误差——无论连续来回切屏几百次，鼠标都绝不可能漂移锁死在被控端角落
+            - **零竞态线程内光标归位 + 实时 `GetCursorPos` 兜底**：先原子锁定捕获状态再由 Hook 线程串行归位锚点；非 HID 虚拟设备自动回退实时 `GetCursorPos` 差分，永不叠加陈旧锚点偏移；返回本机时自动内缩 12px 保证主控指针立即可见
+            - **热路径坐标不丢失**：后台配置/权限版本更新时保留当前远程光标坐标，切换与状态刷新更稳定
+
+            ### 2. macOS 整包自动封签与一键权限自愈（含 `v0.2.2` 全部增强）
+            - **出厂自动整包封签**：正式启用 Tauri macOS `"signingIdentity": "-"`，每个 `.dmg` 与 OTA 更新包出厂即完整绑定 `dev.crosslink.kvm` 封签
+            - **启动自动自愈 + 前端一键按钮**：macOS 首次启动或升级后自动执行整包封签检查、`xattr -cr`、`tccutil reset` 与系统原生授权框；主界面提供 **「一键修复签名并授权」** 与 **「重启生效」** 按钮
+            - **主控防光标黑洞保护**：若被控端尚未完成系统权限授权，拓扑卡片显示 `需授权` 并自动阻止鼠标切入
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
