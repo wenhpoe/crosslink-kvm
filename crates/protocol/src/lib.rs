@@ -330,6 +330,11 @@ pub enum ControlMessage {
         monitor_index: u32,
         event: InputEvent,
     },
+    /// Live notification of whether a Client's OS input injector has required OS permissions
+    /// (e.g. macOS Accessibility) so Host never traps the cursor into an unauthorized Client.
+    PermissionStatus {
+        inject_ready: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -386,6 +386,29 @@ pub fn open_accessibility_settings() {
     }
 }
 
+/// Automatically repair macOS bundle signature (`codesign --force --deep --sign -`),
+/// clear quarantine (`xattr -cr`), reset stale TCC entries (`tccutil reset Accessibility`),
+/// and trigger the native macOS Accessibility prompt.
+pub fn repair_accessibility_permissions(force_resign: bool) -> Result<String, InputError> {
+    #[cfg(windows)]
+    {
+        windows::repair_accessibility_permissions(force_resign)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::repair_accessibility_permissions(force_resign)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::repair_accessibility_permissions(force_resign)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = force_resign;
+        Ok("无需修复".to_string())
+    }
+}
+
 /// Utility to apply optional Cmd/Ctrl swap before platform injection.
 pub(crate) fn maybe_swap_key(code: KeyCode, swap: bool) -> KeyCode {
     if swap {

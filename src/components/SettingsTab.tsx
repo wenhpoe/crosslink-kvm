@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Save,
   Sun,
+  Wrench,
 } from "lucide-react";
 import { AppConfig, EdgeModifierGate, EngineSnapshot } from "../types";
 import { AutoUpdaterState } from "../hooks/useAutoUpdater";
@@ -18,6 +19,9 @@ interface Props {
   snapshot: EngineSnapshot;
   theme: "light" | "dark";
   updater: AutoUpdaterState;
+  repairingPerms?: boolean;
+  onRepairMacAccessibility?: () => void;
+  onRelaunchApp?: () => void;
   onToggleTheme: () => void;
   onSaveConfig: (cfg: AppConfig) => void;
 }
@@ -26,6 +30,9 @@ export const SettingsTab: React.FC<Props> = ({
   snapshot,
   theme,
   updater,
+  repairingPerms = false,
+  onRepairMacAccessibility,
+  onRelaunchApp,
   onToggleTheme,
   onSaveConfig,
 }) => {
@@ -381,6 +388,24 @@ export const SettingsTab: React.FC<Props> = ({
                 }}
               >
                 <CheckCircle2 size={15} /> 全部系统底层权限就绪
+              </div>
+            )}
+            {snapshot.local_os === "macos" && onRepairMacAccessibility && (
+              <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+                <button
+                  className="key-btn key-btn-orange key-btn-sm"
+                  style={{ flex: 1 }}
+                  disabled={repairingPerms}
+                  onClick={onRepairMacAccessibility}
+                >
+                  <Wrench size={12.5} />
+                  {repairingPerms ? "正在封签并重置权限..." : "一键修复 macOS 签名与权限"}
+                </button>
+                {onRelaunchApp && (
+                  <button className="key-btn key-btn-sm" onClick={onRelaunchApp}>
+                    <RefreshCw size={12} /> 重启应用
+                  </button>
+                )}
               </div>
             )}
           </SpotlightCard>

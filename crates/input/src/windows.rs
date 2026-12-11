@@ -291,6 +291,10 @@ pub fn is_foreground_fullscreen() -> bool {
 
 pub fn open_accessibility_settings() {}
 
+pub fn repair_accessibility_permissions(_force_resign: bool) -> Result<String, InputError> {
+    Ok("当前系统无需修复 macOS 辅助功能权限。".to_string())
+}
+
 pub fn lock_workstation() -> Result<(), InputError> {
     let ok = unsafe { LockWorkStation() };
     if ok != 0 {

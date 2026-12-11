@@ -315,6 +315,16 @@ fn open_accessibility_settings() {
 }
 
 #[tauri::command]
+async fn repair_macos_accessibility(force_resign: bool) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        crosslink_input::repair_accessibility_permissions(force_resign)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn send_sidecar_input(
     state: State<'_, AppState>,
     monitor_index: u32,
@@ -662,6 +672,34 @@ pub fn run() {
             // Pre-create hidden click-through Overlay window so Edge Portal / Sonar pulses fire with 0ms lag.
             let _ = ensure_overlay_window(&app_handle);
 
+            // On macOS, automatically self-heal bundle signature & stale TCC entry once per app version
+            // whenever Accessibility permission is missing (e.g. right after an OTA auto-update!).
+            #[cfg(target_os = "macos")]
+            {
+                let cfg_dir = app.path().app_config_dir().ok();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(900));
+                    if !crosslink_input::check_platform_diagnostics().inject_ready {
+                        let current_ver = env!("CARGO_PKG_VERSION");
+                        let marker = cfg_dir.map(|d| d.join(".tcc_repaired_version"));
+                        let already_done = marker
+                            .as_ref()
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                            .map(|s| s.trim() == current_ver)
+                            .unwrap_or(false);
+                        if !already_done {
+                            if let Some(ref p) = marker {
+                                if let Some(parent) = p.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::write(p, current_ver);
+                            }
+                            let _ = crosslink_input::repair_accessibility_permissions(false);
+                        }
+                    }
+                });
+            }
+
             let overlay_seq = Arc::new(AtomicU64::new(0));
             let drag_badge_pinned = Arc::new(AtomicBool::new(false));
 
@@ -782,6 +820,7 @@ pub fn run() {
             stop_sidecar,
             send_sidecar_input,
             open_accessibility_settings,
+            repair_macos_accessibility,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CrossLink KVM application");

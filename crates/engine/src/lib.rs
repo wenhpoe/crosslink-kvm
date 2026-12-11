@@ -97,6 +97,7 @@ struct PeerHandle {
     audio_streaming: bool,
     virtual_display_supported: bool,
     screen_streaming: bool,
+    inject_ready: bool,
     screen: ScreenInfo,
     rtt_ms: Option<u64>,
     control_tx: mpsc::Sender<ControlMessage>,
@@ -446,6 +447,7 @@ impl KvmEngine {
                     audio_level,
                     virtual_display_supported: p.virtual_display_supported,
                     screen_streaming: p.screen_streaming,
+                    inject_ready: p.inject_ready,
                     profile,
                     is_focused,
                 }
@@ -1034,6 +1036,7 @@ impl KvmEngine {
                             audio_streaming: want_audio,
                             virtual_display_supported: false,
                             screen_streaming: want_peek,
+                            inject_ready: true,
                             screen: conn.peer_screen.clone(),
                             rtt_ms: None,
                             control_tx: ctrl_tx.clone(),
@@ -1517,6 +1520,30 @@ impl KvmEngine {
                     let _ = inj.inject(mapped, false);
                 }
             }
+            ControlMessage::PermissionStatus { inject_ready } => {
+                let changed = {
+                    let mut g = self.inner.write();
+                    if let Some(p) = g.peers.get_mut(peer_id) {
+                        let prev = p.inject_ready;
+                        p.inject_ready = inject_ready;
+                        prev != inject_ready
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    if inject_ready {
+                        self.push_log("info", format!("{peer_name} 已完成系统辅助功能授权，可以无缝切屏控制！"));
+                    } else {
+                        self.push_log(
+                            "warn",
+                            format!("{peer_name} 尚未授予系统辅助功能权限，已临时禁止鼠标切入以防失控；请在 {peer_name} 点击「一键修复权限」"),
+                        );
+                    }
+                }
+                self.bump_hot_version();
+                self.emit_snapshot().await;
+            }
             ControlMessage::Disconnect { reason } => {
                 self.push_log("info", format!("{peer_name} 主动断开: {reason}"));
             }
@@ -1969,6 +1996,7 @@ impl KvmEngine {
                 }
 
                 // Look up neighbor across `edge`
+                let mut blocked_peer_name: Option<String> = None;
                 let target = {
                     let mut g = self.inner.write();
                     let Some(neighbor) = g.topology.neighbor_of(HOST_NODE_ID, edge) else {
@@ -1978,35 +2006,63 @@ impl KvmEngine {
                     let Some(peer) = g.peers.get(&target_id) else {
                         return;
                     };
-                    let peer_screen = peer.screen.clone();
-                    let peer_name = peer.identity.device_name.clone();
-                    let peer_os = peer.identity.os;
-                    let tx = peer.control_tx.clone();
-                    let udp_peer = peer.udp_peer.clone();
-                    let swap_macos = g.config.swap_ctrl_meta_for_macos;
-                    let profile = g.config.profile_for(&target_id, peer_os);
-                    let (cx, cy) = edge_entry_coords(&peer_screen, edge.opposite(), norm_pos);
+                    if !peer.inject_ready {
+                        blocked_peer_name = Some(peer.identity.device_name.clone());
+                        None
+                    } else {
+                        let peer_screen = peer.screen.clone();
+                        let peer_name = peer.identity.device_name.clone();
+                        let peer_os = peer.identity.os;
+                        let tx = peer.control_tx.clone();
+                        let udp_peer = peer.udp_peer.clone();
+                        let swap_macos = g.config.swap_ctrl_meta_for_macos;
+                        let profile = g.config.profile_for(&target_id, peer_os);
+                        let (cx, cy) = edge_entry_coords(&peer_screen, edge.opposite(), norm_pos);
 
-                    g.active_target = ActiveTarget::Remote {
-                        device_id: target_id.clone(),
-                        device_name: peer_name.clone(),
-                        os: peer_os,
-                        screen: peer_screen.clone(),
-                        cursor_x: cx,
-                        cursor_y: cy,
-                    };
-                    (
-                        target_id,
-                        peer_name,
-                        peer_os,
-                        peer_screen,
-                        cx,
-                        cy,
-                        tx,
-                        udp_peer,
-                        swap_macos,
-                        profile,
-                    )
+                        g.active_target = ActiveTarget::Remote {
+                            device_id: target_id.clone(),
+                            device_name: peer_name.clone(),
+                            os: peer_os,
+                            screen: peer_screen.clone(),
+                            cursor_x: cx,
+                            cursor_y: cy,
+                        };
+                        Some((
+                            target_id,
+                            peer_name,
+                            peer_os,
+                            peer_screen,
+                            cx,
+                            cy,
+                            tx,
+                            udp_peer,
+                            swap_macos,
+                            profile,
+                        ))
+                    }
+                };
+
+                if let Some(name) = blocked_peer_name {
+                    *edge_dwell = None;
+                    *edge_push_px = 0;
+                    if last_switch_time.elapsed() >= Duration::from_secs(3) {
+                        *last_switch_time = Instant::now();
+                        self.emit_overlay(OverlayEffectEvent::HandoffToast {
+                            from_device: name.clone(),
+                            kind: "未授权保护".to_string(),
+                            preview: format!(
+                                "请在 {name} 点击「一键修复签名并授权」开启辅助功能后再移入"
+                            ),
+                        });
+                        self.push_log(
+                            "warn",
+                            format!("已阻止鼠标切入未授权设备 {name}（防主控鼠标失控）"),
+                        );
+                    }
+                    return;
+                }
+                let Some(target) = target else {
+                    return;
                 };
 
                 let ver = self.hot_state_version.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2646,6 +2702,33 @@ impl KvmEngine {
                             mac_address: local_mac,
                             audio_supported: is_audio_capture_supported(),
                             virtual_display_supported: is_virtual_display_supported(),
+                        });
+                        let initial_inject_ready = check_platform_diagnostics().inject_ready;
+                        let _ = ctrl_tx.try_send(ControlMessage::PermissionStatus {
+                            inject_ready: initial_inject_ready,
+                        });
+                        // Live permission watcher: notifies Host within 2s as soon as macOS Accessibility is granted!
+                        let perm_tx = ctrl_tx.clone();
+                        let mut perm_stop = conn_stop_rx.clone();
+                        tokio::spawn(async move {
+                            let mut last_ready = initial_inject_ready;
+                            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                            loop {
+                                tokio::select! {
+                                    _ = perm_stop.changed() => {
+                                        if *perm_stop.borrow() { break; }
+                                    }
+                                    _ = ticker.tick() => {
+                                        let now_ready = check_platform_diagnostics().inject_ready;
+                                        if now_ready != last_ready {
+                                            last_ready = now_ready;
+                                            if perm_tx.try_send(ControlMessage::PermissionStatus { inject_ready: now_ready }).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         });
                         eng.push_log("info", format!("已加密连接主控端: {host_name} ({host_addr})"));
                         eng.emit_snapshot().await;

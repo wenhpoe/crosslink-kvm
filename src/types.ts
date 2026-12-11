@@ -61,6 +61,7 @@ export interface ConnectedPeerInfo {
   audio_level: number;
   virtual_display_supported: boolean;
   screen_streaming: boolean;
+  inject_ready: boolean;
   profile: PeerProfile;
   is_focused: boolean;
 }

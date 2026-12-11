@@ -579,6 +579,13 @@ export const TopologyCanvas: React.FC<Props> = ({
                           <div className="unit-row" style={{ position: "relative", zIndex: 1 }}>
                             {dev.device_id === activeFocusId ? (
                               <span className="oled-pill green">FOCUS</span>
+                            ) : peerInfo && !peerInfo.inject_ready ? (
+                              <span
+                                className="oled-pill orange"
+                                title="该设备尚未授予辅助功能权限，已临时保护主控光标不切入"
+                              >
+                                需授权
+                              </span>
                             ) : (
                               <span className="unit-meta">{dev.ip}</span>
                             )}

@@ -70,17 +70,12 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 透明 Overlay 与跨屏稳定性紧急修复
+            ## CrossLink KVM v__VERSION__ — macOS 整包自动封签、一键权限自愈与防光标丢失保护
 
-            ### 关键修复
-            - **彻底修复跨屏瞬间全屏变空白闪烁问题**：修复 `#overlay` / `#vault` 透明窗口中 `#root` 继承了不透明底色的问题，同时为 Tauri 透明窗体设置全透明底层色 `Color(0,0,0,0)`；Windows 端改用原生 `SWP_NOACTIVATE | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` 展示光效层，零抢占焦点、100% 鼠标穿透
-            - **修复全屏防误触误判与光标锚点漂移**：全屏检测自动排除自身窗口与带标题栏的普通最大化窗口；Windows 捕获模式进入后自动回读真实系统光标坐标同步锚点；macOS 修复 `CGDisplayHideCursor` 引用计数防失衡
-            - **新增 macOS 更新后辅助功能权限异常醒目提示与一键跳转设置**：若 macOS OTA 更新后系统重置了「辅助功能」授权导致被控端不响应鼠标，主界面顶部将直接提示并提供一键跳转按钮
-
-            ### 包含 `v0.2.0` 全部八大旗舰特性
-            - 跨系统随航副屏（Sidecar）、OLED 实时桌面预览（Live Peek）与悬浮画中画（PiP）
-            - 局域网加密 UDP 音频聚合（LAN Audio Bridge）与多机独立混音器
-            - 跨机剪贴板时光机（`Ctrl+Alt+V`）、Win ↔ Mac Handoff（`Ctrl+Alt+B`）、声呐寻标（`Ctrl+Alt+F`）、联动锁屏（`Ctrl+Alt+L`）与 Wake-on-LAN 远程唤醒
+            ### 彻底根治 macOS 辅助功能授权难题
+            - **出厂自动整包封签**：正式启用 Tauri macOS `"signingIdentity": "-"`，每个发布的 `.dmg` 与 OTA 自动更新包出厂即完整绑定 `dev.crosslink.kvm` 封签，彻底消除 `linker-signed` 导致的“开了开关也显示未授权”问题
+            - **启动自动自愈 + 前端一键修复按钮**：macOS 首次启动或每次 OTA 升级后若检测到未授权，自动执行「检查/修复整包签名 → 清除隔离属性 `xattr -cr` → 重置旧版 TCC 缓存 `tccutil reset` → 弹出系统原生授权框」；主界面与「精工调校」中同步提供 **「一键修复签名并授权」** 与 **「重启生效」** 按钮，彻底告别敲终端命令
+            - **主控端防光标黑洞保护**：被控端每 2 秒实时同步权限状态，若对端尚未完成辅助功能授权，拓扑卡片将显示 **`需授权`** 且主控端自动阻止鼠标切入，杜绝“主控端鼠标不见了”；对端勾选授权后 2 秒内自动恢复无感切屏
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

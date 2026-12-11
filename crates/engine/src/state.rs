@@ -23,6 +23,7 @@ pub struct ConnectedPeerInfo {
     pub audio_level: f32,
     pub virtual_display_supported: bool,
     pub screen_streaming: bool,
+    pub inject_ready: bool,
     pub profile: PeerProfile,
     pub is_focused: bool,
 }

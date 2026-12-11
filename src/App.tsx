@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
+import { relaunch } from "@tauri-apps/plugin-process";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowDownCircle,
@@ -33,6 +34,7 @@ import {
   Volume2,
   VolumeX,
   Wifi,
+  Wrench,
   X,
   Zap,
 } from "lucide-react";
@@ -68,6 +70,21 @@ export const App: React.FC = () => {
   const [copiedPin, setCopiedPin] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [spinningRefresh, setSpinningRefresh] = useState(false);
+  const [repairingPerms, setRepairingPerms] = useState(false);
+
+  const handleRepairMacAccessibility = async (forceResign = true) => {
+    setErrorMsg(null);
+    setRepairingPerms(true);
+    try {
+      const msg = await invoke<string>("repair_macos_accessibility", { forceResign });
+      showToast(msg);
+      refresh();
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setRepairingPerms(false);
+    }
+  };
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -723,18 +740,30 @@ export const App: React.FC = () => {
                       <span>
                         <strong>系统辅助功能权限未生效：</strong>
                         {snapshot.local_os === "macos"
-                          ? "macOS 更新版本后系统会重置权限缓存。请在「隐私与安全性 → 辅助功能」中先关闭或减号移除，再重新勾选 CrossLink KVM，鼠标键盘即可恢复控制。"
+                          ? "点击右侧「一键修复签名并授权」将自动完成整包封签、清理隔离属性、重置旧版 TCC 并唤起授权窗口；勾选开关后若未立即消失，点「重启生效」即可。"
                           : snapshot.diagnostics.warnings[0] || "请授予系统底层输入捕获与注入权限。"}
                       </span>
                     </div>
                     {snapshot.local_os === "macos" && (
-                      <button
-                        className="key-btn key-btn-orange key-btn-sm"
-                        style={{ whiteSpace: "nowrap" }}
-                        onClick={() => invoke("open_accessibility_settings").catch(() => {})}
-                      >
-                        打开辅助功能设置
-                      </button>
+                      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                        <button
+                          className="key-btn key-btn-orange key-btn-sm"
+                          style={{ whiteSpace: "nowrap" }}
+                          disabled={repairingPerms}
+                          onClick={() => handleRepairMacAccessibility(true)}
+                        >
+                          <Wrench size={12.5} />
+                          {repairingPerms ? "修复中..." : "一键修复签名并授权"}
+                        </button>
+                        <button
+                          className="key-btn key-btn-sm"
+                          style={{ whiteSpace: "nowrap" }}
+                          title="勾选辅助功能开关后点击重启使授权立即生效"
+                          onClick={() => relaunch().catch(() => {})}
+                        >
+                          <RefreshCw size={12} /> 重启生效
+                        </button>
+                      </div>
                     )}
                   </div>
                 )}
@@ -1281,6 +1310,9 @@ export const App: React.FC = () => {
                   snapshot={snapshot}
                   theme={theme}
                   updater={updater}
+                  repairingPerms={repairingPerms}
+                  onRepairMacAccessibility={() => handleRepairMacAccessibility(true)}
+                  onRelaunchApp={() => relaunch().catch(() => {})}
                   onToggleTheme={handleToggleTheme}
                   onSaveConfig={(cfg: AppConfig) =>
                     runAction(() => invoke("update_config", { config: cfg }))

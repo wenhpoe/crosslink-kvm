@@ -171,9 +171,25 @@ extern "C" {
     fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> bool;
 }
 
+#[repr(C)]
+struct CFCallBacksOpaque {
+    _private: [u8; 0],
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFRunLoopCommonModes: CFStringRef;
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: CFCallBacksOpaque;
+    static kCFTypeDictionaryValueCallBacks: CFCallBacksOpaque;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFDictionaryRef;
     fn CFMachPortCreateRunLoopSource(
         allocator: *const c_void,
         port: CFMachPortRef,
@@ -219,7 +235,9 @@ extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn PasteboardCreate(in_name: CFStringRef, out_pasteboard: *mut PasteboardRef) -> i32;
     fn PasteboardSynchronize(in_pasteboard: PasteboardRef) -> u32;
     fn PasteboardGetItemCount(in_pasteboard: PasteboardRef, out_item_count: *mut usize) -> i32;
@@ -594,11 +612,126 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), InputError> {
     Ok(())
 }
 
+/// Resolve the `.app` bundle path containing the current macOS executable (e.g. `/Applications/CrossLink KVM.app`).
+fn current_app_bundle_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    for ancestor in exe.ancestors() {
+        if ancestor.extension().and_then(|s| s.to_str()) == Some("app") {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Trigger macOS's native Accessibility prompt dialog (`AXIsProcessTrustedWithOptions`),
+/// which automatically registers the running `.app` into System Settings -> Accessibility.
+pub fn prompt_accessibility_permission() -> bool {
+    unsafe {
+        let key: *const c_void = kAXTrustedCheckOptionPrompt;
+        let val: *const c_void = kCFBooleanTrue;
+        let dict = CFDictionaryCreate(
+            null(),
+            &key,
+            &val,
+            1,
+            &kCFTypeDictionaryKeyCallBacks as *const CFCallBacksOpaque as *const c_void,
+            &kCFTypeDictionaryValueCallBacks as *const CFCallBacksOpaque as *const c_void,
+        );
+        if dict.is_null() {
+            return AXIsProcessTrusted();
+        }
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        CFRelease(dict);
+        trusted
+    }
+}
+
 /// Open macOS System Settings directly to Privacy & Security -> Accessibility.
 pub fn open_accessibility_settings() {
+    let _ = prompt_accessibility_permission();
     let _ = std::process::Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         .spawn();
+}
+
+/// One-click & auto-heal macOS Accessibility repair:
+/// 1. Verifies the `.app` bundle signature; if missing or bare `linker-signed`, runs `codesign --force --deep --sign -`.
+/// 2. Clears any quarantine extended attributes (`xattr -cr`).
+/// 3. Resets stale old-version TCC entries (`tccutil reset Accessibility dev.crosslink.kvm`).
+/// 4. Prompts native macOS Accessibility dialog & opens System Settings -> Accessibility.
+pub fn repair_accessibility_permissions(force_resign: bool) -> Result<String, InputError> {
+    use std::process::Command;
+
+    let mut steps = Vec::new();
+    let bundle_path = current_app_bundle_path()
+        .unwrap_or_else(|| PathBuf::from("/Applications/CrossLink KVM.app"));
+
+    if bundle_path.exists() {
+        let needs_sign = force_resign || {
+            let check = Command::new("/usr/bin/codesign")
+                .args(["-dv"])
+                .arg(&bundle_path)
+                .output();
+            match check {
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    !out.status.success()
+                        || stderr.contains("linker-signed")
+                        || !stderr.contains("Identifier=dev.crosslink.kvm")
+                }
+                Err(_) => false,
+            }
+        };
+
+        if needs_sign {
+            if let Ok(out) = Command::new("/usr/bin/codesign")
+                .args(["--force", "--deep", "--sign", "-"])
+                .arg(&bundle_path)
+                .output()
+            {
+                if out.status.success() {
+                    steps.push("已自动整包封签 (.app)");
+                }
+            }
+        }
+
+        if let Ok(out) = Command::new("/usr/bin/xattr")
+            .arg("-cr")
+            .arg(&bundle_path)
+            .output()
+        {
+            if out.status.success() {
+                steps.push("已清除隔离属性");
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("/usr/bin/tccutil")
+        .args(["reset", "Accessibility", "dev.crosslink.kvm"])
+        .output()
+    {
+        if out.status.success() {
+            steps.push("已重置旧版 TCC 权限缓存");
+        }
+    }
+
+    let already_trusted = prompt_accessibility_permission();
+    if !already_trusted {
+        let _ = Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn();
+    }
+
+    if already_trusted {
+        Ok("macOS 辅助功能权限已就绪！".to_string())
+    } else if steps.is_empty() {
+        Ok("已唤起 macOS 辅助功能授权窗口，请打开 CrossLink KVM 开关（如未生效请点击「重启应用」）。".to_string())
+    } else {
+        Ok(format!(
+            "{}；请在打开的「辅助功能」窗口中勾选 CrossLink KVM（若开关打开后仍提示，点「重启应用」即可生效）。",
+            steps.join(" · ")
+        ))
+    }
 }
 
 struct MacCaptureState {
