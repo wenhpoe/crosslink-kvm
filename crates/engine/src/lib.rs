@@ -4,7 +4,8 @@ pub mod topology;
 pub mod vault;
 
 use crate::config::{
-    generate_pin, AppConfig, EdgeModifierGate, GridPos, PeerProfile, RememberedPeer,
+    generate_pin, AppConfig, CrossOsKeyMode, EdgeModifierGate, GridPos, PeerProfile,
+    RememberedPeer,
 };
 use crate::state::{
     ActiveFileDragInfo, ClipboardEntryKind, ClipboardHistoryEntry, ConnectedPeerInfo,
@@ -167,6 +168,30 @@ struct IncomingFileDrag {
     saved_paths: Option<(PathBuf, Vec<PathBuf>)>,
 }
 
+/// Apply the configured cross-OS modifier mapping between Host and Client.
+/// - Same OS family (Win<->Win or Mac<->Mac): pass through unmodified.
+/// - `TargetNative` (default): Mac follows Mac native keys (Ctrl->Control, Win->Cmd, Alt->Option);
+///   Windows follows Windows native keys (Control->Ctrl, Cmd->Win, Option->Alt).
+/// - `SwapCtrlMeta`: swaps Ctrl <-> Command (Meta) for unified Ctrl+C / Cmd+C muscle memory.
+/// - `PhysicalMac`: swaps Alt <-> Meta so the thumb key next to Spacebar acts as macOS Command.
+#[inline]
+fn map_cross_os_key(
+    code: KeyCode,
+    local_os: OsKind,
+    remote_os: OsKind,
+    mode: CrossOsKeyMode,
+) -> KeyCode {
+    let cross_mac = (local_os == OsKind::MacOS) != (remote_os == OsKind::MacOS);
+    if !cross_mac {
+        return code;
+    }
+    match mode {
+        CrossOsKeyMode::TargetNative => code,
+        CrossOsKeyMode::SwapCtrlMeta => code.swap_ctrl_meta(),
+        CrossOsKeyMode::PhysicalMac => code.swap_alt_meta(),
+    }
+}
+
 /// Thread-local cache inside `crosslink-host-router` so high-frequency `MouseMoveRel`
 /// events bypass `RwLock` and `ScreenInfo` clones completely while applying per-device ergonomics.
 struct HotRemoteState {
@@ -183,7 +208,7 @@ struct HotRemoteState {
     profile: PeerProfile,
     control_tx: mpsc::Sender<ControlMessage>,
     udp_peer: Option<Arc<UdpPeerHandle>>,
-    swap_macos: bool,
+    key_mode: CrossOsKeyMode,
 }
 
 #[derive(Debug, Clone)]
@@ -1079,6 +1104,8 @@ impl KvmEngine {
                     // - Any click/key/wheel/edge event flushes accumulated deltas immediately first.
                     let wait = if pending_mouse.is_some() {
                         MOUSE_COALESCE_WINDOW.saturating_sub(last_mouse_send.elapsed())
+                    } else if edge_dwell.is_some() {
+                        Duration::from_millis(12)
                     } else {
                         Duration::from_millis(25)
                     };
@@ -1092,6 +1119,28 @@ impl KvmEngine {
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     };
+
+                    // Auto-complete edge dwell even when cursor stops moving right at the screen
+                    // boundary (common on MacBook Trackpads with inertia stopping at the edge).
+                    if incoming.is_none()
+                        && pending_mouse.is_none()
+                        && edge_dwell.is_some()
+                        && !capture_arc.is_remote_captured()
+                    {
+                        let (lx, ly) = last_local_pos;
+                        engine_cap.process_host_captured_event(
+                            CapturedEvent::LocalMouseMove { x: lx, y: ly },
+                            &capture_arc,
+                            &mut edge_dwell,
+                            &mut edge_push_px,
+                            &mut last_local_pos,
+                            &mut last_fs_check,
+                            &mut last_switch_time,
+                            &mut hot_remote,
+                            &rt_handle,
+                        );
+                        continue;
+                    }
 
                     let mut follow_up: Option<CapturedEvent> = None;
                     match incoming {
@@ -1184,12 +1233,15 @@ impl KvmEngine {
             ChannelKind::ControlInput => {
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(1024);
                 let (peer_shutdown_tx, mut peer_shutdown_rx) = watch::channel(false);
+                let fresh_host_screen = get_screen_info();
 
                 let (want_audio, want_peek, local_mac, peer_profile, udp_peer_for_ping) = {
                     let mut g = self.inner.write();
                     if g.role != DeviceRole::Host {
                         return;
                     }
+                    g.local_screen = fresh_host_screen.clone();
+                    g.topology.update_host_screen(fresh_host_screen);
                     let saved = g.config.peer_positions.get(&peer_id).copied();
                     let assigned =
                         g.topology
@@ -2147,7 +2199,7 @@ impl KvmEngine {
                             let udp_peer = peer.udp_peer.clone();
                             let (cx, cy) =
                                 edge_entry_coords(&peer_screen, edge.opposite(), normalized_pos);
-                            let swap_macos = g.config.swap_ctrl_meta_for_macos;
+                            let key_mode = g.config.cross_os_key_mode;
                             let profile = g.config.profile_for(&target_id, peer_os);
 
                             g.active_target = ActiveTarget::Remote {
@@ -2181,7 +2233,7 @@ impl KvmEngine {
                                 bulk_tx,
                                 udp_peer,
                                 host_screen,
-                                swap_macos,
+                                key_mode,
                                 profile,
                             ))
                         } else {
@@ -2203,7 +2255,7 @@ impl KvmEngine {
                     bulk_tx,
                     udp_peer,
                     host_screen,
-                    swap_macos,
+                    key_mode,
                     profile,
                 )) = setup
                 else {
@@ -2240,7 +2292,7 @@ impl KvmEngine {
                     profile,
                     control_tx: ctrl_tx.clone(),
                     udp_peer,
-                    swap_macos,
+                    key_mode,
                 });
                 *edge_dwell = None;
                 *edge_push_px = 0;
@@ -2493,7 +2545,7 @@ impl KvmEngine {
                         let peer_os = peer.identity.os;
                         let tx = peer.control_tx.clone();
                         let udp_peer = peer.udp_peer.clone();
-                        let swap_macos = g.config.swap_ctrl_meta_for_macos;
+                        let key_mode = g.config.cross_os_key_mode;
                         let profile = g.config.profile_for(&target_id, peer_os);
                         let (cx, cy) = edge_entry_coords(&peer_screen, edge.opposite(), norm_pos);
 
@@ -2515,7 +2567,7 @@ impl KvmEngine {
                             cy,
                             tx,
                             udp_peer,
-                            swap_macos,
+                            key_mode,
                             profile,
                         ))
                     }
@@ -2558,7 +2610,7 @@ impl KvmEngine {
                     profile: target.9,
                     control_tx: target.6.clone(),
                     udp_peer: target.7,
-                    swap_macos: target.8,
+                    key_mode: target.8,
                 });
 
                 *edge_dwell = None;
@@ -2686,14 +2738,12 @@ impl KvmEngine {
                                 return;
                             }
                             InputEvent::Key { code, pressed } => {
-                                let should_swap = hr.swap_macos
-                                    && ((OsKind::current() == OsKind::MacOS)
-                                        != (hr.os == OsKind::MacOS));
-                                let final_code = if should_swap {
-                                    code.swap_ctrl_meta()
-                                } else {
-                                    code
-                                };
+                                let final_code = map_cross_os_key(
+                                    code,
+                                    OsKind::current(),
+                                    hr.os,
+                                    hr.key_mode,
+                                );
                                 let _ = hr.control_tx.try_send(ControlMessage::Input(
                                     InputEvent::Key {
                                         code: final_code,
@@ -2730,7 +2780,7 @@ impl KvmEngine {
                         return;
                     }
                     let dead_zone = g.config.corner_dead_zone_px;
-                    let swap_macos = g.config.swap_ctrl_meta_for_macos;
+                    let key_mode = g.config.cross_os_key_mode;
                     let host_screen = g.local_screen.clone();
 
                     if let (
@@ -2872,7 +2922,7 @@ impl KvmEngine {
                                             profile: next_profile,
                                             control_tx: next_tx.clone(),
                                             udp_peer: next_udp,
-                                            swap_macos,
+                                            key_mode,
                                         });
                                         switch_action = Some((
                                             Some(cur_tx.clone()),
@@ -2909,7 +2959,7 @@ impl KvmEngine {
                                     profile,
                                     control_tx: cur_tx.clone(),
                                     udp_peer: cur_udp.clone(),
-                                    swap_macos,
+                                    key_mode,
                                 });
                                 forward_packet = Some((
                                     cur_tx,
@@ -2934,7 +2984,7 @@ impl KvmEngine {
                                 profile,
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
-                                swap_macos,
+                                key_mode,
                             });
                             forward_packet = Some((
                                 cur_tx,
@@ -2946,13 +2996,8 @@ impl KvmEngine {
                             ));
                         }
                         InputEvent::Key { code, pressed } => {
-                            let should_swap = swap_macos
-                                && ((OsKind::current() == OsKind::MacOS) != (os == OsKind::MacOS));
-                            let final_code = if should_swap {
-                                code.swap_ctrl_meta()
-                            } else {
-                                code
-                            };
+                            let final_code =
+                                map_cross_os_key(code, OsKind::current(), os, key_mode);
                             refreshed_hot = Some(HotRemoteState {
                                 version: self.hot_state_version.load(Ordering::Acquire),
                                 device_id,
@@ -2966,7 +3011,7 @@ impl KvmEngine {
                                 profile,
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
-                                swap_macos,
+                                key_mode,
                             });
                             forward_packet = Some((
                                 cur_tx,
@@ -2991,7 +3036,7 @@ impl KvmEngine {
                                 profile,
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
-                                swap_macos,
+                                key_mode,
                             });
                             forward_packet = Some((cur_tx, None, other));
                         }
@@ -5094,6 +5139,8 @@ impl KvmEngine {
             let mut g = self.inner.write();
             // Preserve immutable identity & remembered positions if empty.
             new_cfg.device_id = g.config.device_id.clone();
+            new_cfg.swap_ctrl_meta_for_macos =
+                matches!(new_cfg.cross_os_key_mode, CrossOsKeyMode::SwapCtrlMeta);
             if new_cfg.peer_positions.is_empty() {
                 new_cfg.peer_positions = g.config.peer_positions.clone();
             }

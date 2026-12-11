@@ -150,6 +150,18 @@ impl KeyCode {
         }
     }
 
+    /// Swaps Alt (Option) and Meta (Win / Command) so the key physically adjacent
+    /// to Spacebar aligns with macOS Command (`⌘`) on standard Windows keyboards.
+    pub fn swap_alt_meta(self) -> Self {
+        match self {
+            KeyCode::AltLeft => KeyCode::MetaLeft,
+            KeyCode::AltRight => KeyCode::MetaRight,
+            KeyCode::MetaLeft => KeyCode::AltLeft,
+            KeyCode::MetaRight => KeyCode::AltRight,
+            other => other,
+        }
+    }
+
     pub fn is_modifier(self) -> bool {
         matches!(
             self,

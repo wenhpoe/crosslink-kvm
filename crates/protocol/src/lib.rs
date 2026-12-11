@@ -529,4 +529,15 @@ mod tests {
         assert_eq!(Edge::Top.opposite(), Edge::Bottom);
         assert_eq!(Edge::Bottom.opposite(), Edge::Top);
     }
+
+    #[test]
+    fn cross_os_modifier_swaps_are_symmetric() {
+        assert_eq!(KeyCode::ControlLeft.swap_ctrl_meta(), KeyCode::MetaLeft);
+        assert_eq!(KeyCode::MetaLeft.swap_ctrl_meta(), KeyCode::ControlLeft);
+        assert_eq!(KeyCode::AltLeft.swap_ctrl_meta(), KeyCode::AltLeft);
+
+        assert_eq!(KeyCode::AltLeft.swap_alt_meta(), KeyCode::MetaLeft);
+        assert_eq!(KeyCode::MetaLeft.swap_alt_meta(), KeyCode::AltLeft);
+        assert_eq!(KeyCode::ControlLeft.swap_alt_meta(), KeyCode::ControlLeft);
+    }
 }

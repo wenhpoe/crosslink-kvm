@@ -13,6 +13,27 @@ pub struct GridPos {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossOsKeyMode {
+    /// Follow each target OS's native modifier semantics:
+    /// - Operating macOS: Ctrl -> Control, Win/Meta -> Command, Alt -> Option
+    /// - Operating Windows: Control -> Ctrl, Command/Meta -> Win, Option -> Alt
+    TargetNative,
+    /// Swap Ctrl <-> Command (Meta) across Windows/Linux <-> macOS so primary shortcuts
+    /// (Ctrl+C / Cmd+C) stay under the same shortcut muscle memory.
+    SwapCtrlMeta,
+    /// Swap Alt <-> Meta across Windows/Linux <-> macOS so the physical key right next
+    /// to Spacebar (Alt on PC keyboards) acts as macOS Command.
+    PhysicalMac,
+}
+
+impl Default for CrossOsKeyMode {
+    fn default() -> Self {
+        Self::TargetNative
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EdgeModifierGate {
     None,
@@ -94,6 +115,7 @@ pub struct AppConfig {
     pub last_host_addr: String,
     pub edge_switch_delay_ms: u64,
     pub corner_dead_zone_px: i32,
+    pub cross_os_key_mode: CrossOsKeyMode,
     pub swap_ctrl_meta_for_macos: bool,
     // Pro Ergonomics & Visual Feedback (v0.2.0)
     pub fullscreen_guard_enabled: bool,
@@ -139,7 +161,8 @@ impl Default for AppConfig {
             last_host_addr: String::new(),
             edge_switch_delay_ms: 30,
             corner_dead_zone_px: 28,
-            swap_ctrl_meta_for_macos: true,
+            cross_os_key_mode: CrossOsKeyMode::TargetNative,
+            swap_ctrl_meta_for_macos: false,
             fullscreen_guard_enabled: true,
             edge_barrier_threshold_px: 0,
             edge_modifier_gate: EdgeModifierGate::None,

@@ -82,6 +82,7 @@ const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFFFFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFFFFFF;
 
 // Event fields
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
@@ -92,18 +93,36 @@ const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_SCROLL_WHEEL_DELTA_AXIS_1: u32 = 11;
 const K_CG_SCROLL_WHEEL_DELTA_AXIS_2: u32 = 12;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
+const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
+const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
 
-// Modifier flags (CGEventFlags)
+// Modifier flags (CGEventFlags) & device-dependent left/right masks (IOLLEvent.h)
 const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
 const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
 const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+const K_CG_EVENT_FLAG_MASK_NUMERIC_PAD: u64 = 0x0020_0000;
+const K_CG_EVENT_FLAG_MASK_SECONDARY_FN: u64 = 0x0080_0000;
+const K_CG_EVENT_FLAG_MASK_NON_COALESCED: u64 = 0x0000_0100;
+
+const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
+const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
+const NX_DEVICERSHIFTKEYMASK: u64 = 0x0000_0004;
+const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
+const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
+const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
+const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
+const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 
 // Window list & CoreFoundation constants
 const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
@@ -154,8 +173,13 @@ extern "C" {
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventSetType(event: CGEventRef, event_type: u32);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
     fn CGEventCreate(source: *const c_void) -> CGEventRef;
     fn CGEventCreateMouseEvent(
         source: *const c_void,
@@ -996,11 +1020,61 @@ pub fn get_cursor_position() -> (i32, i32) {
     (p.x.round() as i32, p.y.round() as i32)
 }
 
-/// Detect whether any other app's layer-0 window covers the entire main display (fullscreen video/game).
+/// Query the PID of the currently frontmost macOS application via `NSWorkspace`.
+unsafe fn frontmost_application_pid() -> Option<i32> {
+    let cls = objc_getClass(b"NSWorkspace\0".as_ptr() as *const libc::c_char);
+    if cls.is_null() {
+        return None;
+    }
+    let sel_shared = sel_registerName(b"sharedWorkspace\0".as_ptr() as *const libc::c_char);
+    let msg_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let ws = msg_obj(cls, sel_shared);
+    if ws.is_null() {
+        return None;
+    }
+    let sel_front = sel_registerName(b"frontmostApplication\0".as_ptr() as *const libc::c_char);
+    let app = msg_obj(ws, sel_front);
+    if app.is_null() {
+        return None;
+    }
+    let sel_pid = sel_registerName(b"processIdentifier\0".as_ptr() as *const libc::c_char);
+    let msg_pid: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+        std::mem::transmute(objc_msgSend as *const ());
+    let pid = msg_pid(app, sel_pid);
+    if pid > 0 {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+/// Detect whether the *currently frontmost* application holds a true fullscreen window
+/// covering an entire display including the macOS menu bar (games / fullscreen videos).
+/// Explicitly excludes macOS Sonoma/Sequoia system backdrop windows (`Wallpaper`, `Dock`,
+/// `Finder`, `Window Server`, `WindowManager`, etc.) so normal desktop use never blocks edge crossing.
 pub fn is_foreground_fullscreen() -> bool {
     unsafe {
         let self_pid = std::process::id() as i32;
-        let main_rect = CGDisplayBounds(CGMainDisplayID());
+        let Some(front_pid) = frontmost_application_pid() else {
+            return false;
+        };
+        if front_pid == self_pid {
+            return false;
+        }
+
+        let mut displays = [0u32; 16];
+        let mut dcount = 0u32;
+        if CGGetActiveDisplayList(displays.len() as u32, displays.as_mut_ptr(), &mut dcount) != 0
+            || dcount == 0
+        {
+            return false;
+        }
+        let disp_rects: Vec<CGRect> = displays[..dcount as usize]
+            .iter()
+            .map(|&id| CGDisplayBounds(id))
+            .collect();
+
         let list = CGWindowListCopyWindowInfo(
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
             0,
@@ -1016,16 +1090,16 @@ pub fn is_foreground_fullscreen() -> bool {
                 continue;
             }
             let pid_val = CFDictionaryGetValue(dict, kCGWindowOwnerPID);
-            if !pid_val.is_null() {
-                let mut pid: i32 = 0;
-                if CFNumberGetValue(
+            let mut pid: i32 = 0;
+            if pid_val.is_null()
+                || !CFNumberGetValue(
                     pid_val,
                     K_CF_NUMBER_SINT32_TYPE,
                     (&mut pid as *mut i32) as *mut c_void,
-                ) && pid == self_pid
-                {
-                    continue;
-                }
+                )
+                || pid != front_pid
+            {
+                continue;
             }
             let layer_val = CFDictionaryGetValue(dict, kCGWindowLayer);
             if layer_val.is_null() {
@@ -1040,6 +1114,36 @@ pub fn is_foreground_fullscreen() -> bool {
             {
                 continue;
             }
+            let alpha_val = CFDictionaryGetValue(dict, kCGWindowAlpha);
+            if !alpha_val.is_null() {
+                let mut alpha: f64 = 1.0;
+                if CFNumberGetValue(
+                    alpha_val,
+                    K_CF_NUMBER_FLOAT64_TYPE,
+                    (&mut alpha as *mut f64) as *mut c_void,
+                ) && alpha <= 0.01
+                {
+                    continue;
+                }
+            }
+            let owner_name = cf_str_to_rust(CFDictionaryGetValue(dict, kCGWindowOwnerName))
+                .unwrap_or_default();
+            if matches!(
+                owner_name.as_str(),
+                "Finder"
+                    | "Dock"
+                    | "Window Server"
+                    | "WindowManager"
+                    | "Wallpaper"
+                    | "WallpaperVideoExtension"
+                    | "Control Center"
+                    | "Notification Center"
+                    | "Spotlight"
+                    | "loginwindow"
+                    | "SystemUIServer"
+            ) {
+                continue;
+            }
             let bounds_dict = CFDictionaryGetValue(dict, kCGWindowBounds) as CFDictionaryRef;
             if bounds_dict.is_null() {
                 continue;
@@ -1051,14 +1155,20 @@ pub fn is_foreground_fullscreen() -> bool {
                     height: 0.0,
                 },
             };
-            if CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect)
-                && rect.size.width >= main_rect.size.width - 2.0
-                && rect.size.height >= main_rect.size.height - 2.0
-                && rect.origin.x <= main_rect.origin.x + 2.0
-                && rect.origin.y <= main_rect.origin.y + 2.0
-            {
-                fullscreen = true;
-                break;
+            if CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) {
+                // True macOS fullscreen covers the display from its top edge (y <= disp.y + 2,
+                // covering the menu bar) to bottom edge. Normal maximized windows sit below the
+                // 24-38pt menu bar and therefore will NOT trigger this check.
+                let covers_display = disp_rects.iter().any(|d| {
+                    rect.origin.x <= d.origin.x + 2.0
+                        && rect.origin.y <= d.origin.y + 2.0
+                        && rect.size.width >= d.size.width - 2.0
+                        && rect.size.height >= d.size.height - 2.0
+                });
+                if covers_display {
+                    fullscreen = true;
+                    break;
+                }
             }
         }
         CFRelease(list);
@@ -1262,6 +1372,7 @@ struct MacCaptureState {
     vy: AtomicI32,
     vw: AtomicI32,
     vh: AtomicI32,
+    sub_rem: Mutex<(f64, f64)>,
     drag_pb: AtomicPtr<c_void>,
     tap_port: AtomicPtr<c_void>,
     run_loop: AtomicPtr<c_void>,
@@ -1311,7 +1422,9 @@ unsafe extern "C" fn event_tap_callback(
 ) -> CGEventRef {
     let state = &*(user_info as *const MacCaptureState);
 
-    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
         let port = state.tap_port.load(Ordering::Acquire);
         if !port.is_null() {
             CGEventTapEnable(port, true);
@@ -1379,7 +1492,9 @@ unsafe extern "C" fn event_tap_callback(
                 // Do not emit normal LocalMouseMove while left button is dragging so window drags
                 // to screen edges never accidentally jump across machines.
             }
-            K_CG_EVENT_MOUSE_MOVED | K_CG_EVENT_RIGHT_MOUSE_DRAGGED => {
+            K_CG_EVENT_MOUSE_MOVED
+            | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
+            | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
                 let loc = CGEventGetLocation(event);
                 let _ = state.tx.try_send(CapturedEvent::LocalMouseMove {
                     x: loc.x.round() as i32,
@@ -1445,8 +1560,18 @@ unsafe extern "C" fn event_tap_callback(
         | K_CG_EVENT_LEFT_MOUSE_DRAGGED
         | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
         | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
-            let dx = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as i32;
-            let dy = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as i32;
+            let raw_dx = CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_X);
+            let raw_dy = CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_Y);
+            let (dx, dy) = {
+                let mut rem = state.sub_rem.lock();
+                let fx = raw_dx + rem.0;
+                let fy = raw_dy + rem.1;
+                let ix = fx.trunc() as i32;
+                let iy = fy.trunc() as i32;
+                rem.0 = fx - ix as f64;
+                rem.1 = fy - iy as f64;
+                (ix, iy)
+            };
             if dx != 0 || dy != 0 {
                 let _ = state
                     .tx
@@ -1504,11 +1629,26 @@ unsafe extern "C" fn event_tap_callback(
             null_mut()
         }
         K_CG_EVENT_SCROLL_WHEEL => {
-            let dy = CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_DELTA_AXIS_1) as i32 * 40;
-            let dx = CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_DELTA_AXIS_2) as i32 * 40;
-            let _ = state
-                .tx
-                .try_send(CapturedEvent::RemoteInput(InputEvent::MouseWheel { dx, dy }));
+            let is_continuous =
+                CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS) != 0;
+            let (dx, dy) = if is_continuous {
+                // Smooth MacBook Trackpad two-finger scroll: use point deltas (negate X for Win/Linux parity)
+                let py = CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1)
+                    as i32;
+                let px = CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2)
+                    as i32;
+                (-(px * 4), py * 4)
+            } else {
+                // Discrete notched mouse wheel: 1 notch = 120 units (standard Windows WHEEL_DELTA)
+                let ly = CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_DELTA_AXIS_1) as i32;
+                let lx = CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_DELTA_AXIS_2) as i32;
+                (-(lx * 120), ly * 120)
+            };
+            if dx != 0 || dy != 0 {
+                let _ = state
+                    .tx
+                    .try_send(CapturedEvent::RemoteInput(InputEvent::MouseWheel { dx, dy }));
+            }
             null_mut()
         }
         K_CG_EVENT_KEY_DOWN | K_CG_EVENT_KEY_UP => {
@@ -1577,26 +1717,90 @@ unsafe extern "C" fn event_tap_callback(
             let vk = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
             let code = KeyCode::from_macos_keycode(vk);
 
+            state
+                .shift_down
+                .store((flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0, Ordering::Relaxed);
+            state
+                .ctrl_down
+                .store((flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0, Ordering::Relaxed);
+            state
+                .alt_down
+                .store((flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0, Ordering::Relaxed);
+
+            // macOS sends a single FLAGS_CHANGED toggle event on CapsLock (no separate key-up).
+            // Synthesize a clean press+release tap so Windows/Linux toggles CapsLock/IME cleanly.
+            if code == KeyCode::CapsLock {
+                let _ = state.tx.try_send(CapturedEvent::RemoteInput(InputEvent::Key {
+                    code: KeyCode::CapsLock,
+                    pressed: true,
+                }));
+                let _ = state.tx.try_send(CapturedEvent::RemoteInput(InputEvent::Key {
+                    code: KeyCode::CapsLock,
+                    pressed: false,
+                }));
+                return null_mut();
+            }
+
+            // Use exact device-dependent Left/Right modifier bits so holding Left Shift while
+            // tapping Right Shift reports accurate individual key press/release states.
+            let has_device_bits = (flags & 0xFFFF) != 0;
             let pressed = match code {
-                KeyCode::ShiftLeft | KeyCode::ShiftRight => {
-                    let down = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
-                    state.shift_down.store(down, Ordering::Relaxed);
-                    down
+                KeyCode::ShiftLeft => {
+                    if has_device_bits {
+                        (flags & NX_DEVICELSHIFTKEYMASK) != 0
+                    } else {
+                        (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0
+                    }
                 }
-                KeyCode::ControlLeft | KeyCode::ControlRight => {
-                    let down = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
-                    state.ctrl_down.store(down, Ordering::Relaxed);
-                    down
+                KeyCode::ShiftRight => {
+                    if has_device_bits {
+                        (flags & NX_DEVICERSHIFTKEYMASK) != 0
+                    } else {
+                        (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0
+                    }
                 }
-                KeyCode::AltLeft | KeyCode::AltRight => {
-                    let down = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
-                    state.alt_down.store(down, Ordering::Relaxed);
-                    down
+                KeyCode::ControlLeft => {
+                    if has_device_bits {
+                        (flags & NX_DEVICELCTLKEYMASK) != 0
+                    } else {
+                        (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0
+                    }
                 }
-                KeyCode::MetaLeft | KeyCode::MetaRight => {
-                    (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+                KeyCode::ControlRight => {
+                    if has_device_bits {
+                        (flags & NX_DEVICERCTLKEYMASK) != 0
+                    } else {
+                        (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0
+                    }
                 }
-                KeyCode::CapsLock => (flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT) != 0,
+                KeyCode::AltLeft => {
+                    if has_device_bits {
+                        (flags & NX_DEVICELALTKEYMASK) != 0
+                    } else {
+                        (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0
+                    }
+                }
+                KeyCode::AltRight => {
+                    if has_device_bits {
+                        (flags & NX_DEVICERALTKEYMASK) != 0
+                    } else {
+                        (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0
+                    }
+                }
+                KeyCode::MetaLeft => {
+                    if has_device_bits {
+                        (flags & NX_DEVICELCMDKEYMASK) != 0
+                    } else {
+                        (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+                    }
+                }
+                KeyCode::MetaRight => {
+                    if has_device_bits {
+                        (flags & NX_DEVICERCMDKEYMASK) != 0
+                    } else {
+                        (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+                    }
+                }
                 _ => return null_mut(),
             };
 
@@ -1617,13 +1821,20 @@ impl InputCaptureHandle for MacCaptureHandle {
     fn enter_remote_mode(&self, anchor_x: i32, anchor_y: i32) {
         self.state.anchor_x.store(anchor_x, Ordering::Relaxed);
         self.state.anchor_y.store(anchor_y, Ordering::Relaxed);
+        *self.state.sub_rem.lock() = (0.0, 0.0);
         let was_captured = self.state.captured.swap(true, Ordering::AcqRel);
         unsafe {
+            // Eliminate macOS's default 250ms hardware-event suppression after CGWarpMouseCursorPosition!
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE);
+            if !src.is_null() {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+                CFRelease(src);
+            }
+            CGAssociateMouseAndMouseCursorPosition(false);
             CGWarpMouseCursorPosition(CGPoint {
                 x: anchor_x as f64,
                 y: anchor_y as f64,
             });
-            CGAssociateMouseAndMouseCursorPosition(false);
             if !was_captured {
                 CGDisplayHideCursor(CGMainDisplayID());
             }
@@ -1635,12 +1846,18 @@ impl InputCaptureHandle for MacCaptureHandle {
         self.state
             .remote_file_dragging
             .store(false, Ordering::Release);
+        *self.state.sub_rem.lock() = (0.0, 0.0);
         unsafe {
-            CGAssociateMouseAndMouseCursorPosition(true);
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE);
+            if !src.is_null() {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+                CFRelease(src);
+            }
             CGWarpMouseCursorPosition(CGPoint {
                 x: return_x as f64,
                 y: return_y as f64,
             });
+            CGAssociateMouseAndMouseCursorPosition(true);
             CGDisplayShowCursor(CGMainDisplayID());
         }
     }
@@ -1728,6 +1945,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         vy: AtomicI32::new(s.virtual_y),
         vw: AtomicI32::new(s.virtual_width.max(1)),
         vh: AtomicI32::new(s.virtual_height.max(1)),
+        sub_rem: Mutex::new((0.0, 0.0)),
         drag_pb: AtomicPtr::new(null_mut()),
         tap_port: AtomicPtr::new(null_mut()),
         run_loop: AtomicPtr::new(null_mut()),
@@ -1767,7 +1985,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 | (1 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
 
             let user_info = Arc::as_ptr(&state_thread) as *mut c_void;
-            let tap = CGEventTapCreate(
+            let mut tap = CGEventTapCreate(
                 K_CG_HID_EVENT_TAP,
                 K_CG_HEAD_INSERT_EVENT_TAP,
                 K_CG_EVENT_TAP_OPTION_DEFAULT,
@@ -1775,6 +1993,16 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 event_tap_callback,
                 user_info,
             );
+            if tap.is_null() {
+                tap = CGEventTapCreate(
+                    K_CG_SESSION_EVENT_TAP,
+                    K_CG_HEAD_INSERT_EVENT_TAP,
+                    K_CG_EVENT_TAP_OPTION_DEFAULT,
+                    mask,
+                    event_tap_callback,
+                    user_info,
+                );
+            }
             if tap.is_null() {
                 let pb_ptr = state_thread.drag_pb.swap(null_mut(), Ordering::AcqRel);
                 if !pb_ptr.is_null() {
@@ -1832,6 +2060,7 @@ struct CachedMacCursor {
 struct MacInjector {
     pressed_keys: Mutex<HashSet<KeyCode>>,
     pressed_buttons: Mutex<HashSet<MouseButton>>,
+    caps_lock_on: AtomicBool,
     click_tracker: Mutex<ClickTracker>,
     cached_screen: Mutex<CachedMacScreen>,
     cached_cursor: Mutex<CachedMacCursor>,
@@ -1911,23 +2140,95 @@ impl MacInjector {
 
     fn active_modifier_flags(&self) -> u64 {
         let keys = self.pressed_keys.lock();
-        let mut flags = 0u64;
-        if keys.contains(&KeyCode::ShiftLeft) || keys.contains(&KeyCode::ShiftRight) {
-            flags |= K_CG_EVENT_FLAG_MASK_SHIFT;
+        let mut flags = K_CG_EVENT_FLAG_MASK_NON_COALESCED;
+        if keys.contains(&KeyCode::ShiftLeft) {
+            flags |= K_CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICELSHIFTKEYMASK;
         }
-        if keys.contains(&KeyCode::ControlLeft) || keys.contains(&KeyCode::ControlRight) {
-            flags |= K_CG_EVENT_FLAG_MASK_CONTROL;
+        if keys.contains(&KeyCode::ShiftRight) {
+            flags |= K_CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICERSHIFTKEYMASK;
         }
-        if keys.contains(&KeyCode::AltLeft) || keys.contains(&KeyCode::AltRight) {
-            flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE;
+        if keys.contains(&KeyCode::ControlLeft) {
+            flags |= K_CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICELCTLKEYMASK;
         }
-        if keys.contains(&KeyCode::MetaLeft) || keys.contains(&KeyCode::MetaRight) {
-            flags |= K_CG_EVENT_FLAG_MASK_COMMAND;
+        if keys.contains(&KeyCode::ControlRight) {
+            flags |= K_CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICERCTLKEYMASK;
         }
-        if keys.contains(&KeyCode::CapsLock) {
+        if keys.contains(&KeyCode::AltLeft) {
+            flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE | NX_DEVICELALTKEYMASK;
+        }
+        if keys.contains(&KeyCode::AltRight) {
+            flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE | NX_DEVICERALTKEYMASK;
+        }
+        if keys.contains(&KeyCode::MetaLeft) {
+            flags |= K_CG_EVENT_FLAG_MASK_COMMAND | NX_DEVICELCMDKEYMASK;
+        }
+        if keys.contains(&KeyCode::MetaRight) {
+            flags |= K_CG_EVENT_FLAG_MASK_COMMAND | NX_DEVICERCMDKEYMASK;
+        }
+        if self.caps_lock_on.load(Ordering::Relaxed) {
             flags |= K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
         }
         flags
+    }
+
+    /// Extra CoreGraphics flags macOS AppKit / Terminal / editors expect on arrows, nav & F-keys.
+    fn extra_key_flags(code: KeyCode) -> u64 {
+        match code {
+            KeyCode::ArrowUp
+            | KeyCode::ArrowDown
+            | KeyCode::ArrowLeft
+            | KeyCode::ArrowRight => {
+                K_CG_EVENT_FLAG_MASK_NUMERIC_PAD | K_CG_EVENT_FLAG_MASK_SECONDARY_FN
+            }
+            KeyCode::F1
+            | KeyCode::F2
+            | KeyCode::F3
+            | KeyCode::F4
+            | KeyCode::F5
+            | KeyCode::F6
+            | KeyCode::F7
+            | KeyCode::F8
+            | KeyCode::F9
+            | KeyCode::F10
+            | KeyCode::F11
+            | KeyCode::F12
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Delete
+            | KeyCode::Insert => K_CG_EVENT_FLAG_MASK_SECONDARY_FN,
+            KeyCode::Numpad0
+            | KeyCode::Numpad1
+            | KeyCode::Numpad2
+            | KeyCode::Numpad3
+            | KeyCode::Numpad4
+            | KeyCode::Numpad5
+            | KeyCode::Numpad6
+            | KeyCode::Numpad7
+            | KeyCode::Numpad8
+            | KeyCode::Numpad9
+            | KeyCode::NumpadDivide
+            | KeyCode::NumpadMultiply
+            | KeyCode::NumpadSubtract
+            | KeyCode::NumpadAdd
+            | KeyCode::NumpadEnter
+            | KeyCode::NumpadDecimal => K_CG_EVENT_FLAG_MASK_NUMERIC_PAD,
+            _ => 0,
+        }
+    }
+
+    fn post_flags_changed(vk: u16, flags: u64) {
+        unsafe {
+            let ev = CGEventCreateKeyboardEvent(null_mut(), vk, true);
+            if !ev.is_null() {
+                CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+                CGEventSetFlags(ev, flags);
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, CROSSLINK_INJECTED_TAG);
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+        }
     }
 
     fn post_tagged(ev: CGEventRef) {
@@ -2070,6 +2371,17 @@ impl InputInjector for MacInjector {
             }
             InputEvent::Key { code, pressed } => {
                 let mapped = maybe_swap_key(code, swap_ctrl_meta);
+                // macOS CapsLock is a toggle posted via kCGEventFlagsChanged (powers macOS IME switch!).
+                if mapped == KeyCode::CapsLock {
+                    if pressed {
+                        let next = !self.caps_lock_on.load(Ordering::Relaxed);
+                        self.caps_lock_on.store(next, Ordering::Relaxed);
+                        let flags = self.active_modifier_flags();
+                        Self::post_flags_changed(0x39, flags);
+                    }
+                    return Ok(());
+                }
+
                 {
                     let mut g = self.pressed_keys.lock();
                     if pressed {
@@ -2080,11 +2392,17 @@ impl InputInjector for MacInjector {
                 }
                 let flags = self.active_modifier_flags();
                 if let Some(vk) = mapped.to_macos_keycode() {
-                    unsafe {
-                        Self::post_tagged_with_flags(
-                            CGEventCreateKeyboardEvent(null_mut(), vk, pressed),
-                            flags,
-                        );
+                    if mapped.is_modifier() {
+                        // macOS native modifier transitions MUST use kCGEventFlagsChanged so
+                        // Cmd+Tab, Cmd+Space, Spotlight, IME, and Option/Shift combos work natively.
+                        Self::post_flags_changed(vk, flags);
+                    } else {
+                        unsafe {
+                            Self::post_tagged_with_flags(
+                                CGEventCreateKeyboardEvent(null_mut(), vk, pressed),
+                                flags | Self::extra_key_flags(mapped),
+                            );
+                        }
                     }
                 }
                 Ok(())
@@ -2114,10 +2432,15 @@ impl InputInjector for MacInjector {
 
     fn release_all(&self) -> Result<(), InputError> {
         let keys: Vec<KeyCode> = self.pressed_keys.lock().drain().collect();
+        let clear_flags = self.active_modifier_flags();
         for k in keys {
             if let Some(vk) = k.to_macos_keycode() {
-                unsafe {
-                    Self::post_tagged(CGEventCreateKeyboardEvent(null_mut(), vk, false));
+                if k.is_modifier() {
+                    Self::post_flags_changed(vk, clear_flags);
+                } else {
+                    unsafe {
+                        Self::post_tagged(CGEventCreateKeyboardEvent(null_mut(), vk, false));
+                    }
                 }
             }
         }
@@ -2145,9 +2468,15 @@ impl InputInjector for MacInjector {
 
 pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
     let initial_pos = MacInjector::current_cursor_pos();
+    let initial_caps = unsafe {
+        (CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE)
+            & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT)
+            != 0
+    };
     Ok(Box::new(MacInjector {
         pressed_keys: Mutex::new(HashSet::new()),
         pressed_buttons: Mutex::new(HashSet::new()),
+        caps_lock_on: AtomicBool::new(initial_caps),
         click_tracker: Mutex::new(ClickTracker {
             last_time: None,
             last_pos: initial_pos,

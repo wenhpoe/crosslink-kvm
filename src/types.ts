@@ -2,6 +2,7 @@ export type OsKind = "windows" | "macos" | "linux" | "unknown";
 export type DeviceRole = "stopped" | "host" | "client";
 export type Edge = "left" | "right" | "top" | "bottom";
 export type EdgeModifierGate = "none" | "ctrl" | "alt" | "shift";
+export type CrossOsKeyMode = "target_native" | "swap_ctrl_meta" | "physical_mac";
 export type StreamQuality = "oledthumb" | "piplive" | "sidecarhd";
 export type DropTargetKind = "desktop" | "directory" | "app_window" | "receive_dir";
 
@@ -227,6 +228,7 @@ export interface AppConfig {
   last_host_addr: string;
   edge_switch_delay_ms: number;
   corner_dead_zone_px: number;
+  cross_os_key_mode: CrossOsKeyMode;
   swap_ctrl_meta_for_macos: boolean;
   fullscreen_guard_enabled: boolean;
   edge_barrier_threshold_px: number;

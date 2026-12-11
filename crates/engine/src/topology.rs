@@ -201,6 +201,9 @@ pub fn detect_edge_hit(
     y: i32,
     corner_dead_zone_px: i32,
 ) -> Option<(Edge, f32)> {
+    // Allow 1px boundary tolerance so macOS scaled Retina displays (whose floating-point
+    // CGEventGetLocation may clamp 0.5-1px shy of virtual_width - 1) always trigger reliably.
+    const EDGE_TOLERANCE: i32 = 1;
     let min_x = screen.virtual_x;
     let min_y = screen.virtual_y;
     let max_x = screen.virtual_x + (screen.virtual_width - 1).max(1);
@@ -210,19 +213,19 @@ pub fn detect_edge_hit(
     let in_vertical_span = y >= min_y + dz && y <= max_y - dz;
     let in_horizontal_span = x >= min_x + dz && x <= max_x - dz;
 
-    if x <= min_x && in_vertical_span {
+    if x <= min_x + EDGE_TOLERANCE && in_vertical_span {
         let norm = ((y - min_y) as f32 / (screen.virtual_height.max(1) as f32)).clamp(0.0, 1.0);
         return Some((Edge::Left, norm));
     }
-    if x >= max_x && in_vertical_span {
+    if x >= max_x - EDGE_TOLERANCE && in_vertical_span {
         let norm = ((y - min_y) as f32 / (screen.virtual_height.max(1) as f32)).clamp(0.0, 1.0);
         return Some((Edge::Right, norm));
     }
-    if y <= min_y && in_horizontal_span {
+    if y <= min_y + EDGE_TOLERANCE && in_horizontal_span {
         let norm = ((x - min_x) as f32 / (screen.virtual_width.max(1) as f32)).clamp(0.0, 1.0);
         return Some((Edge::Top, norm));
     }
-    if y >= max_y && in_horizontal_span {
+    if y >= max_y - EDGE_TOLERANCE && in_horizontal_span {
         let norm = ((x - min_x) as f32 / (screen.virtual_width.max(1) as f32)).clamp(0.0, 1.0);
         return Some((Edge::Bottom, norm));
     }
@@ -311,5 +314,10 @@ mod tests {
         let (edge, pos) = detect_edge_hit(&screen, 1919, 540, 28).unwrap();
         assert_eq!(edge, Edge::Right);
         assert!((pos - 0.5).abs() < 0.01);
+        // 1px Retina clamping tolerance still hits right edge cleanly
+        let (edge2, _) = detect_edge_hit(&screen, 1918, 540, 28).unwrap();
+        assert_eq!(edge2, Edge::Right);
+        // Re-entry inset (12px) never falsely triggers edge hit
+        assert_eq!(detect_edge_hit(&screen, 1907, 540, 28), None);
     }
 }

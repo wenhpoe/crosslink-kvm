@@ -1922,23 +1922,65 @@ impl WindowsInjector {
     }
 
     fn send_key_raw(&self, code: KeyCode, pressed: bool) -> Result<(), InputError> {
-        let Some((scancode, extended)) = code.to_windows_scancode() else {
-            return Ok(());
+        // Explicit Win32 Virtual-Key codes for modifier keys, media keys, CapsLock, and Pause
+        // so Windows system shortcuts (Win+D/E/L/V, Alt+Tab, Ctrl+Shift/Space IME, Shift IME,
+        // CapsLock toggle, media keys) work identically to a physical Windows keyboard.
+        let explicit_vk: Option<(u16, bool)> = match code {
+            KeyCode::ShiftLeft => Some((0xA0, false)),   // VK_LSHIFT
+            KeyCode::ShiftRight => Some((0xA1, false)),  // VK_RSHIFT
+            KeyCode::ControlLeft => Some((0xA2, false)), // VK_LCONTROL
+            KeyCode::ControlRight => Some((0xA3, true)), // VK_RCONTROL
+            KeyCode::AltLeft => Some((0xA4, false)),     // VK_LMENU
+            KeyCode::AltRight => Some((0xA5, true)),     // VK_RMENU
+            KeyCode::MetaLeft => Some((0x5B, true)),     // VK_LWIN
+            KeyCode::MetaRight => Some((0x5C, true)),    // VK_RWIN
+            KeyCode::CapsLock => Some((0x14, false)),    // VK_CAPITAL
+            KeyCode::Pause => Some((0x13, false)),       // VK_PAUSE
+            KeyCode::VolumeMute => Some((0xAD, true)),   // VK_VOLUME_MUTE
+            KeyCode::VolumeDown => Some((0xAE, true)),   // VK_VOLUME_DOWN
+            KeyCode::VolumeUp => Some((0xAF, true)),     // VK_VOLUME_UP
+            KeyCode::MediaNextTrack => Some((0xB0, true)),
+            KeyCode::MediaPrevTrack => Some((0xB1, true)),
+            KeyCode::MediaPlayPause => Some((0xB3, true)),
+            _ => None,
         };
-        let mut flags = KEYEVENTF_SCANCODE;
-        if extended {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !pressed {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        let ki = KEYBDINPUT {
-            wVk: 0,
-            wScan: scancode,
-            dwFlags: flags,
-            time: 0,
-            dwExtraInfo: 0,
+
+        let ki = if let Some((vk, extended)) = explicit_vk {
+            let scan = code.to_windows_scancode().map(|(s, _)| s).unwrap_or(0);
+            let mut flags = 0u32;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !pressed {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            }
+        } else {
+            let Some((scancode, extended)) = code.to_windows_scancode() else {
+                return Ok(());
+            };
+            let mut flags = KEYEVENTF_SCANCODE;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !pressed {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            KEYBDINPUT {
+                wVk: 0,
+                wScan: scancode,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            }
         };
+
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 { ki },

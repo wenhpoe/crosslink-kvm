@@ -10,7 +10,7 @@ import {
   Sun,
   Wrench,
 } from "lucide-react";
-import { AppConfig, EdgeModifierGate, EngineSnapshot } from "../types";
+import { AppConfig, CrossOsKeyMode, EdgeModifierGate, EngineSnapshot } from "../types";
 import { AutoUpdaterState } from "../hooks/useAutoUpdater";
 import { SpotlightCard } from "./SpotlightCard";
 import { ToggleSwitch } from "./ToggleSwitch";
@@ -231,18 +231,84 @@ export const SettingsTab: React.FC<Props> = ({
               />
             </div>
 
-            <div className="switch-row">
-              <div>
-                <div style={{ fontWeight: 650 }}>macOS ↔ Windows/Linux 互换 Ctrl / Cmd</div>
-                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
-                  跨系统复制粘贴自动保持肌肉记忆
+            <div className="switch-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 9 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                <div>
+                  <div style={{ fontWeight: 650 }}>跨系统键盘按键策略（Mac ↔ Windows）</div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                    默认「遵循目标系统原生键位」：操作 Mac 按 Mac 逻辑，操作 Windows 按 Windows 逻辑
+                  </div>
                 </div>
+                <select
+                  className="styled-select"
+                  style={{ minWidth: 196 }}
+                  value={draft.cross_os_key_mode ?? "target_native"}
+                  onChange={(e) => {
+                    const mode = e.target.value as CrossOsKeyMode;
+                    const updated: AppConfig = {
+                      ...draft,
+                      cross_os_key_mode: mode,
+                      swap_ctrl_meta_for_macos: mode === "swap_ctrl_meta",
+                    };
+                    setDraft(updated);
+                    setDirty(false);
+                    onSaveConfig(updated);
+                  }}
+                >
+                  <option value="target_native">遵循目标系统原生键位（推荐）</option>
+                  <option value="swap_ctrl_meta">智能快捷键同步（Ctrl ↔ Cmd）</option>
+                  <option value="physical_mac">拇指物理位置对齐（Alt ↔ Cmd）</option>
+                </select>
               </div>
-              <ToggleSwitch
-                checked={draft.swap_ctrl_meta_for_macos}
-                ariaLabel="互换 Ctrl 与 Cmd"
-                onChange={(next) => updateDraft({ ...draft, swap_ctrl_meta_for_macos: next })}
-              />
+              <div
+                className="tactile-row mono"
+                style={{
+                  padding: "7px 11px",
+                  fontSize: 11,
+                  color: "var(--ink-secondary)",
+                  justifyContent: "flex-start",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                {(draft.cross_os_key_mode ?? "target_native") === "target_native" ? (
+                  <>
+                    <span>
+                      <strong style={{ color: "var(--ink-primary)" }}>控 Mac：</strong>
+                      Ctrl→⌃Control · Win→⌘Cmd · Alt→⌥Option · CapsLock→中英切换
+                    </span>
+                    <span style={{ opacity: 0.45 }}>|</span>
+                    <span>
+                      <strong style={{ color: "var(--ink-primary)" }}>控 Win：</strong>
+                      Control→Ctrl · ⌘Cmd→Win · ⌥Option→Alt · CapsLock→大小写
+                    </span>
+                  </>
+                ) : draft.cross_os_key_mode === "swap_ctrl_meta" ? (
+                  <>
+                    <span>
+                      <strong style={{ color: "var(--ink-primary)" }}>控 Mac：</strong>
+                      Ctrl→⌘Cmd · Win→⌃Control · Alt→⌥Option
+                    </span>
+                    <span style={{ opacity: 0.45 }}>|</span>
+                    <span>
+                      <strong style={{ color: "var(--ink-primary)" }}>控 Win：</strong>
+                      ⌘Cmd→Ctrl · Control→Win · ⌥Option→Alt
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      <strong style={{ color: "var(--ink-primary)" }}>控 Mac：</strong>
+                      Ctrl→⌃Control · Win→⌥Option · Alt(空格旁)→⌘Cmd
+                    </span>
+                    <span style={{ opacity: 0.45 }}>|</span>
+                    <span>
+                      <strong style={{ color: "var(--ink-primary)" }}>控 Win：</strong>
+                      Control→Ctrl · ⌥Option→Win · ⌘Cmd→Alt
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
 
             <div className="switch-row">

@@ -70,15 +70,16 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 修复 macOS 切页黑屏 + Wi-Fi 超低延迟内核级优化
+            ## CrossLink KVM v__VERSION__ — 彻底修复 macOS 主控跨屏 + 原生级 Mac ↔ Windows 键盘引擎
 
-            ### 1. 彻底修复 macOS「传输与剪贴板 / 精工调校」页面黑屏空白问题
-            - **根除 WKWebView 切页渲染死锁**：移除主标签切换中与 React 19 / macOS WKWebView 冲突的 `<AnimatePresence mode="wait">` 阻塞式退出等待（以及卡片/开关上的嵌套 WAAPI 初始透明动画），改用确定性零阻塞纯 CSS 过渡，切页瞬时渲染绝不卡黑或停留在透明态
-            - **消除 macOS CoreAnimation GPU 黑块合成缺陷**：移除全屏 SVG `feTurbulence` + `mix-blend-mode` 滤镜叠加层（改用零滤镜纯 CSS 微纹理），同步 macOS 原生窗口底色与深浅主题；新增根级与分标签 `ErrorBoundary` 渲染隔离恢复保护，并修复「精工调校」表单输入被后台心跳快照覆盖的问题
+            ### 1. 彻底打通「macOS 主控 → Windows 被控」全链路
+            - **根治 macOS Sonoma / Sequoia 全屏防误触误判**：原 `is_foreground_fullscreen()` 会误将系统 `Wallpaper / Dock / Window Server / Finder` 层级 0 窗口识别为全屏游戏，导致 macOS 当主控时 100% 无法移入 Windows；现改为通过 `NSWorkspace.frontmostApplication` 精确核验当前前台活跃应用，并排除系统桌面进程与普通最大化窗口
+            - **MacBook 触控板丝滑跨屏 & 零延迟切入**：为边缘检测加入 1px Retina 缩放容差与边缘停留自动触发（触控板滑到边缘松手停留 30ms 自动切屏无需二次晃动）；远程控制改用 `CGEventGetDoubleValueField` 亚像素累计 + `isContinuous` 触控板双指平滑滚动；切入/切出时通过 `CGEventSourceSetLocalEventsSuppressionInterval(0.0)` 消除 macOS `CGWarpMouseCursorPosition` 默认 250ms 硬件冻结；`CGEventTapCreate` 自动回退 `kCGSessionEventTap` 并自动恢复 `DisabledByUserInput`
 
-            ### 2. Wi-Fi 超低延迟内核级优化（根治 200ms+ 延迟毛刺，含 v0.2.6 全部改进）
-            - **WMM `AC_VO` 高优 QoS 与 90ms Wi-Fi 抗休眠保活**：交互控制通道标记 IPv4 `IP_TOS = 0xB8`（DSCP 46 EF）与 macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VO`，切入被控设备时以 90ms 节拍发送 41B UDP 微探针阻止 Apple Silicon Wi-Fi 进入 100–200ms DTIM 休眠，并由独立 OS 线程单调微秒时钟测算真实链路 RTT
-            - **250Hz 零首帧微聚合 & 双向零队头阻塞（HoL）**：1000Hz 鼠标自动聚合至 ≤ 250 pkt/s（首帧与点击保持 0.0ms 延迟）；控制帧读取器彻底异步拆分重消息，升级 RFC 6479 64 包抗乱序滑动窗口与加密缓冲复用；OLED 卡片新增 **`UDP / TCP` 通道与分层延迟着色诊断**
+            ### 2. Mac ↔ Windows 原生级键盘引擎（Mac 遵循 Mac 按键，Windows 遵循 Windows 按键）
+            - **新增三模式跨系统按键策略（默认「遵循目标系统原生键位」）**：在「精工调校」中可随时一键切换并实时预览键位映射——默认控 Mac 严格遵循 Mac 键位（`Ctrl→⌃Control · Win→⌘Cmd · Alt→⌥Option`），控 Windows 严格遵循 Windows 键位（`Control→Ctrl · ⌘Cmd→Win · ⌥Option→Alt`，不再把 Mac 的 `Control+L/D/C` 误变成 `Win+L` 锁屏或弹窗）；同时可选「智能快捷键同步（Ctrl↔Cmd）」或「拇指物理位置对齐（Alt↔Cmd）」
+            - **macOS 原生 `kCGEventFlagsChanged` 修饰键与 `CapsLock` 中英切换**：修复 macOS 注入器对所有修饰键（Shift / Control / Option / Command / CapsLock）发送原生 `kCGEventFlagsChanged` 及左右设备掩码，为方向键/功能键补全 `NumericPad | SecondaryFn` 标志，`Cmd+Tab / Cmd+Space / Cmd+方向键 / CapsLock 中英切换` 100% 还原原生 Mac 键盘体验
+            - **macOS 捕获 & Windows 注入深度增强**：Mac 主控捕获精确区分左右修饰键设备位，并将 Mac `CapsLock` 单次切换合成为完整按压+松开脉冲彻底杜绝 Windows 端卡键；Windows 注入器为所有修饰键、Win 键、CapsLock 及多媒体键注入完整 `wVk + wScan`，`Win+D/E/V/L`、`Alt+Tab`、`Shift/Ctrl+Space` 输入法切换全面原生支持
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
