@@ -2568,6 +2568,12 @@ impl KvmEngine {
         }
         self.refresh_beacon();
         self.push_log("info", format!("启动被控模式，目标主控端: {host_addr}"));
+        if !check_platform_diagnostics().inject_ready {
+            self.push_log(
+                "warn",
+                "缺少系统辅助功能/输入注入权限：软件更新后请在系统设置「隐私与安全性 -> 辅助功能」中移除并重新勾选 CrossLink KVM！",
+            );
+        }
         self.emit_snapshot().await;
 
         let eng = self.clone();

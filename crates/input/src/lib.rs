@@ -370,6 +370,22 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), InputError> {
     }
 }
 
+/// Open OS accessibility/input permission settings (used on macOS after updates).
+pub fn open_accessibility_settings() {
+    #[cfg(windows)]
+    {
+        windows::open_accessibility_settings();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_accessibility_settings();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_accessibility_settings();
+    }
+}
+
 /// Utility to apply optional Cmd/Ctrl swap before platform injection.
 pub(crate) fn maybe_swap_key(code: KeyCode, swap: bool) -> KeyCode {
     if swap {

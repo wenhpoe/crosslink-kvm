@@ -42,9 +42,14 @@ export const OverlayWindow: React.FC = () => {
   });
 
   useEffect(() => {
+    document.documentElement.setAttribute("data-transparent-window", "true");
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
     document.body.style.overflow = "hidden";
+    const rootEl = document.getElementById("root");
+    if (rootEl) {
+      rootEl.style.background = "transparent";
+    }
 
     let seq = 1;
     const timers: number[] = [];

@@ -21,8 +21,13 @@ export const VaultPopupWindow: React.FC = () => {
   };
 
   useEffect(() => {
+    document.documentElement.setAttribute("data-transparent-window", "true");
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
+    const rootEl = document.getElementById("root");
+    if (rootEl) {
+      rootEl.style.background = "transparent";
+    }
     loadSnapshot();
     inputRef.current?.focus();
 

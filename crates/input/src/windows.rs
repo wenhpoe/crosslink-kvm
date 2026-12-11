@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Ole::{
     OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
     DROPEFFECT_NONE,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -47,17 +47,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, ShellExecuteW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect,
-    GetWindowTextW, PostMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HHOOK, HWND_TOPMOST,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
+    PostThreadMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_STYLE, HHOOK, HWND_TOPMOST,
     KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSLLHOOKSTRUCT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
 };
 
 #[link(name = "user32")]
@@ -234,11 +235,23 @@ pub fn get_cursor_position() -> (i32, i32) {
     }
 }
 
-/// Detect whether the foreground Windows window covers an entire monitor (fullscreen game/video/PPT).
+/// Detect whether the foreground Windows window is a true borderless/exclusive fullscreen app
+/// (game, fullscreen video, PPT) while ignoring our own windows and normal maximized desktop apps.
 pub fn is_foreground_fullscreen() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
+            return false;
+        }
+        // Never treat CrossLink's own windows (main console, overlay HUD, sidecar) as a fullscreen game.
+        let mut owner_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut owner_pid);
+        if owner_pid == GetCurrentProcessId() {
+            return false;
+        }
+        // Normal maximized windows (even with auto-hide taskbar) retain WS_CAPTION; real fullscreen apps drop it.
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION) == WS_CAPTION {
             return false;
         }
         let mut cls_buf = [0u16; 128];
@@ -275,6 +288,8 @@ pub fn is_foreground_fullscreen() -> bool {
             && rect.bottom >= m.bottom - 2
     }
 }
+
+pub fn open_accessibility_settings() {}
 
 pub fn lock_workstation() -> Result<(), InputError> {
     let ok = unsafe { LockWorkStation() };
@@ -1193,11 +1208,22 @@ impl InputCaptureHandle for WindowsCaptureHandle {
     fn enter_remote_mode(&self, anchor_x: i32, anchor_y: i32) {
         let state = shared_hook_state();
         post_hide_catcher(state);
-        state.anchor_x.store(anchor_x, Ordering::Relaxed);
-        state.anchor_y.store(anchor_y, Ordering::Relaxed);
         state.capture_entered_ms.store(now_ms(), Ordering::Relaxed);
         unsafe {
             SetCursorPos(anchor_x, anchor_y);
+            // Re-read the real OS cursor position so even if UIPI blocks SetCursorPos on an
+            // elevated window, `dx = pt.x - anchor_x` can never produce runaway drift!
+            let mut actual = POINT {
+                x: anchor_x,
+                y: anchor_y,
+            };
+            if GetCursorPos(&mut actual) != 0 {
+                state.anchor_x.store(actual.x, Ordering::Relaxed);
+                state.anchor_y.store(actual.y, Ordering::Relaxed);
+            } else {
+                state.anchor_x.store(anchor_x, Ordering::Relaxed);
+                state.anchor_y.store(anchor_y, Ordering::Relaxed);
+            }
         }
         state.captured.store(true, Ordering::Release);
     }

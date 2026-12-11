@@ -70,33 +70,17 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 旗舰全功能突破版
+            ## CrossLink KVM v__VERSION__ — 透明 Overlay 与跨屏稳定性紧急修复
 
-            ### 1. 跨系统随航副屏 (Cross-OS Sidecar) & 实时画中画 (PiP) & OLED 实时预览
-            - **跨系统随航副屏**：一键将闲置 Mac/Windows 变成主控电脑的无边框全屏扩展副屏（macOS 原生用户态 `CGVirtualDisplay` 创建真虚拟显示器，Windows/Linux 零驱动独立屏流），副屏内鼠标/点击反向回传控制
-            - **OLED 实时桌面缩略图 (`LIVE PEEK`)**：拓扑仪内每个屏幕卡片实时呈现对端低帧率桌面预览
-            - **悬浮画中画 (`PiP`)**：任意被控电脑可一键开启置顶可缩放实时监控窗口
+            ### 关键修复
+            - **彻底修复跨屏瞬间全屏变空白闪烁问题**：修复 `#overlay` / `#vault` 透明窗口中 `#root` 继承了不透明底色的问题，同时为 Tauri 透明窗体设置全透明底层色 `Color(0,0,0,0)`；Windows 端改用原生 `SWP_NOACTIVATE | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` 展示光效层，零抢占焦点、100% 鼠标穿透
+            - **修复全屏防误触误判与光标锚点漂移**：全屏检测自动排除自身窗口与带标题栏的普通最大化窗口；Windows 捕获模式进入后自动回读真实系统光标坐标同步锚点；macOS 修复 `CGDisplayHideCursor` 引用计数防失衡
+            - **新增 macOS 更新后辅助功能权限异常醒目提示与一键跳转设置**：若 macOS OTA 更新后系统重置了「辅助功能」授权导致被控端不响应鼠标，主界面顶部将直接提示并提供一键跳转按钮
 
-            ### 2. 局域网音频聚合 (LAN Audio Bridge)
-            - 基于现有 ChaCha20-Poly1305 加密 UDP 快车道实时回传 48kHz 立体声 PCM 系统音频（Windows 原生 WASAPI Loopback / macOS / Linux），主控端内置多机实时混音器、独立音量滑块、一键静音与实时 VU 电平表，一副耳机同时听完桌面上所有电脑的声音
-
-            ### 3. 跨机剪贴板时光机 (Unified Clipboard Vault)
-            - 持久化记录多台电脑复制过的文字、高分截图缩略图与文件路径，支持搜索、置顶、删除
-            - 全局快捷键 **`Ctrl+Alt+V`** 呼出 Spotlight 悬浮窗，回车自动关闭并直接粘贴进刚才的焦点窗口
-
-            ### 4. Win ↔ Mac 跨系统隔空接力 (Handoff)
-            - 全局快捷键 **`Ctrl+Alt+B`** 自动捕获当前活跃浏览器的网页 URL（或最新文本）瞬移至对端电脑，并在对端默认浏览器自动打开，伴随 HUD 通知横幅
-
-            ### 5. 跨屏光学传送门、声呐寻标与拖放悬浮胶囊
-            - 透明鼠标穿透全屏 Overlay HUD：跨屏瞬间在边缘点亮 Braun 橙绿能量传送门光带；**`Ctrl+Alt+F`** 在当前光标处发射雷达声呐波纹瞬间定位鼠标；跨屏拖放文件时实时显示进度胶囊
-
-            ### 6. 职业级人体工学防误触套件
-            - **单设备独立调校**：按设备分别设置指针灵敏度（`0.30×–3.00×`）、垂直/水平滚轮自然滚动反转（Win ↔ Mac 自动预设）、鼠标侧键映射 macOS 桌面空间切换
-            - **全屏应用自动锁边**：玩全屏游戏或看全屏视频时自动屏蔽边缘穿越防误触；支持边缘推动阻力（px）与修饰键门控（None / Ctrl / Alt / Shift）
-
-            ### 7. 一键全网联动锁屏 & Wake-on-LAN 远程开机
-            - 全局快捷键 **`Ctrl+Alt+L`**（或顶栏/托盘菜单）瞬间锁定桌面上所有已连设备
-            - 自动记忆已连设备的网卡 MAC 地址，设备离线/休眠后在「局域网发现」卡片中一键发送 102 字节 UDP 魔术包远程唤醒开机
+            ### 包含 `v0.2.0` 全部八大旗舰特性
+            - 跨系统随航副屏（Sidecar）、OLED 实时桌面预览（Live Peek）与悬浮画中画（PiP）
+            - 局域网加密 UDP 音频聚合（LAN Audio Bridge）与多机独立混音器
+            - 跨机剪贴板时光机（`Ctrl+Alt+V`）、Win ↔ Mac Handoff（`Ctrl+Alt+B`）、声呐寻标（`Ctrl+Alt+F`）、联动锁屏（`Ctrl+Alt+L`）与 Wake-on-LAN 远程唤醒
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

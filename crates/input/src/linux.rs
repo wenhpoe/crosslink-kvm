@@ -894,3 +894,5 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), InputError> {
         .map_err(|e| InputError::InjectFailed(format!("xdg-open failed: {e}")))?;
     Ok(())
 }
+
+pub fn open_accessibility_settings() {}

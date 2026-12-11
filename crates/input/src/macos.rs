@@ -119,6 +119,7 @@ extern "C" {
     static kCGWindowLayer: CFStringRef;
     static kCGWindowBounds: CFStringRef;
     static kCGWindowAlpha: CFStringRef;
+    static kCGWindowOwnerPID: CFStringRef;
 
     fn CGMainDisplayID() -> u32;
     fn CGGetActiveDisplayList(
@@ -463,9 +464,10 @@ pub fn get_cursor_position() -> (i32, i32) {
     (p.x.round() as i32, p.y.round() as i32)
 }
 
-/// Detect whether any normal layer-0 window covers the entire main display (fullscreen video/game).
+/// Detect whether any other app's layer-0 window covers the entire main display (fullscreen video/game).
 pub fn is_foreground_fullscreen() -> bool {
     unsafe {
+        let self_pid = std::process::id() as i32;
         let main_rect = CGDisplayBounds(CGMainDisplayID());
         let list = CGWindowListCopyWindowInfo(
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
@@ -480,6 +482,18 @@ pub fn is_foreground_fullscreen() -> bool {
             let dict = CFArrayGetValueAtIndex(list, i) as CFDictionaryRef;
             if dict.is_null() {
                 continue;
+            }
+            let pid_val = CFDictionaryGetValue(dict, kCGWindowOwnerPID);
+            if !pid_val.is_null() {
+                let mut pid: i32 = 0;
+                if CFNumberGetValue(
+                    pid_val,
+                    K_CF_NUMBER_SINT32_TYPE,
+                    (&mut pid as *mut i32) as *mut c_void,
+                ) && pid == self_pid
+                {
+                    continue;
+                }
             }
             let layer_val = CFDictionaryGetValue(dict, kCGWindowLayer);
             if layer_val.is_null() {
@@ -578,6 +592,13 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), InputError> {
         .spawn()
         .map_err(|e| InputError::InjectFailed(format!("open URL failed: {e}")))?;
     Ok(())
+}
+
+/// Open macOS System Settings directly to Privacy & Security -> Accessibility.
+pub fn open_accessibility_settings() {
+    let _ = std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn();
 }
 
 struct MacCaptureState {
@@ -949,15 +970,17 @@ impl InputCaptureHandle for MacCaptureHandle {
     fn enter_remote_mode(&self, anchor_x: i32, anchor_y: i32) {
         self.state.anchor_x.store(anchor_x, Ordering::Relaxed);
         self.state.anchor_y.store(anchor_y, Ordering::Relaxed);
+        let was_captured = self.state.captured.swap(true, Ordering::AcqRel);
         unsafe {
             CGWarpMouseCursorPosition(CGPoint {
                 x: anchor_x as f64,
                 y: anchor_y as f64,
             });
             CGAssociateMouseAndMouseCursorPosition(false);
-            CGDisplayHideCursor(CGMainDisplayID());
+            if !was_captured {
+                CGDisplayHideCursor(CGMainDisplayID());
+            }
         }
-        self.state.captured.store(true, Ordering::Release);
     }
 
     fn exit_remote_mode(&self, return_x: i32, return_y: i32) {

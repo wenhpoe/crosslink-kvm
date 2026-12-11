@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::window::Color;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
@@ -309,6 +310,11 @@ async fn stop_sidecar(state: State<'_, AppState>) -> Result<EngineSnapshot, Stri
 }
 
 #[tauri::command]
+fn open_accessibility_settings() {
+    crosslink_input::open_accessibility_settings();
+}
+
+#[tauri::command]
 async fn send_sidecar_input(
     state: State<'_, AppState>,
     monitor_index: u32,
@@ -342,6 +348,43 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn show_overlay_no_activate(win: &tauri::WebviewWindow) {
+    let _ = win.set_ignore_cursor_events(true);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        };
+        if let Ok(hwnd) = win.hwnd() {
+            let h = hwnd.0 as HWND;
+            unsafe {
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                let desired = ex
+                    | (WS_EX_NOACTIVATE as isize)
+                    | (WS_EX_TRANSPARENT as isize)
+                    | (WS_EX_TOOLWINDOW as isize);
+                if desired != ex {
+                    SetWindowLongPtrW(h, GWL_EXSTYLE, desired);
+                }
+                SetWindowPos(
+                    h,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            return;
+        }
+    }
+    let _ = win.show();
+}
+
 fn ensure_overlay_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(win) = app.get_webview_window("overlay") {
         return Some(win);
@@ -353,6 +396,7 @@ fn ensure_overlay_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     )
     .title("CrossLink Overlay")
     .transparent(true)
+    .background_color(Color(0, 0, 0, 0))
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
@@ -370,6 +414,27 @@ fn ensure_overlay_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
                 let _ = win.set_size(PhysicalSize::new(size.width, size.height));
             }
             let _ = win.set_ignore_cursor_events(true);
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+                    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+                };
+                if let Ok(hwnd) = win.hwnd() {
+                    let h = hwnd.0 as HWND;
+                    unsafe {
+                        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                        SetWindowLongPtrW(
+                            h,
+                            GWL_EXSTYLE,
+                            ex | (WS_EX_NOACTIVATE as isize)
+                                | (WS_EX_TRANSPARENT as isize)
+                                | (WS_EX_TOOLWINDOW as isize),
+                        );
+                    }
+                }
+            }
             Some(win)
         }
         Err(e) => {
@@ -398,6 +463,7 @@ fn toggle_vault_window(app: &AppHandle, force_show: bool) -> Result<(), String> 
         .resizable(false)
         .decorations(false)
         .transparent(true)
+        .background_color(Color(0, 0, 0, 0))
         .always_on_top(true)
         .skip_taskbar(true)
         .center()
@@ -625,8 +691,7 @@ pub fn run() {
                                 _ => {}
                             }
                             if let Some(win) = ensure_overlay_window(&app_handle) {
-                                let _ = win.set_ignore_cursor_events(true);
-                                let _ = win.show();
+                                show_overlay_no_activate(&win);
                             }
                             let _ = app_handle.emit("crosslink://overlay", effect);
                             let seq = overlay_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -716,6 +781,7 @@ pub fn run() {
             start_sidecar,
             stop_sidecar,
             send_sidecar_input,
+            open_accessibility_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CrossLink KVM application");

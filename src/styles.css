@@ -52,6 +52,14 @@ body,
   overflow: hidden;
 }
 
+/* Transparent auxiliary windows (#overlay HUD & #vault Spotlight) MUST never paint opaque chassis bg */
+html[data-transparent-window="true"],
+html[data-transparent-window="true"] body,
+html[data-transparent-window="true"] #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

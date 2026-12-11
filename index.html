@@ -4,6 +4,15 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>CrossLink KVM</title>
+    <script>
+      if (
+        window.location.hash.startsWith("#overlay") ||
+        window.location.hash.startsWith("#vault")
+      ) {
+        document.documentElement.setAttribute("data-transparent-window", "true");
+        document.documentElement.style.background = "transparent";
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

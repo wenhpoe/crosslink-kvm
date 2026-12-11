@@ -709,6 +709,36 @@ export const App: React.FC = () => {
                 exit={{ opacity: 0, y: -8 }}
                 transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
               >
+                {(!snapshot.diagnostics.inject_ready || !snapshot.diagnostics.capture_ready) && (
+                  <div
+                    className="warn-callout"
+                    style={{
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+                      <ShieldAlert size={16} color="#ea4c1d" style={{ flexShrink: 0 }} />
+                      <span>
+                        <strong>系统辅助功能权限未生效：</strong>
+                        {snapshot.local_os === "macos"
+                          ? "macOS 更新版本后系统会重置权限缓存。请在「隐私与安全性 → 辅助功能」中先关闭或减号移除，再重新勾选 CrossLink KVM，鼠标键盘即可恢复控制。"
+                          : snapshot.diagnostics.warnings[0] || "请授予系统底层输入捕获与注入权限。"}
+                      </span>
+                    </div>
+                    {snapshot.local_os === "macos" && (
+                      <button
+                        className="key-btn key-btn-orange key-btn-sm"
+                        style={{ whiteSpace: "nowrap" }}
+                        onClick={() => invoke("open_accessibility_settings").catch(() => {})}
+                      >
+                        打开辅助功能设置
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="hero-bento">
                   <TopologyCanvas
                     snapshot={snapshot}
