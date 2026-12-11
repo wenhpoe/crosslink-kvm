@@ -422,12 +422,12 @@ html[data-theme="dark"] .theme-icon-moon {
 
 .hero-title {
   margin: 0 auto;
-  max-width: 980px;
+  max-width: 1080px;
   text-align: center;
-  font-size: clamp(36px, 5.1vw, 62px);
+  font-size: clamp(32px, 4.35vw, 56px);
   font-weight: 900;
-  line-height: 1.12;
-  letter-spacing: -0.036em;
+  line-height: 1.14;
+  letter-spacing: -0.032em;
   text-wrap: balance;
 }
 
