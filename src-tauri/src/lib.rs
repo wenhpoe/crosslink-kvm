@@ -154,6 +154,18 @@ async fn update_peer_profile(
 }
 
 #[tauri::command]
+fn set_peer_audio_gain(
+    state: State<'_, AppState>,
+    device_id: String,
+    volume: f32,
+    muted: bool,
+) {
+    state
+        .engine
+        .set_peer_audio_gain_live(&device_id, volume, muted);
+}
+
+#[tauri::command]
 async fn set_audio_bridge_enabled(
     state: State<'_, AppState>,
     enabled: bool,
@@ -370,6 +382,7 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        let _ = app.emit_to("main", "crosslink://main-focus", ());
     }
 }
 
@@ -693,7 +706,7 @@ pub fn run() {
                 let _ = window.set_focus();
             }
 
-            // Pre-create hidden click-through Overlay window so Edge Portal / Sonar pulses fire with 0ms lag.
+            // Pre-create hidden click-through Overlay window & Vault Spotlight window so first trigger has 0ms lag.
             let _ = ensure_overlay_window(&app_handle);
 
             // On macOS, automatically self-heal bundle signature & stale TCC entry once per app version
@@ -738,13 +751,74 @@ pub fn run() {
                             if let Some(tray) = app_handle.tray_by_id("crosslink-tray") {
                                 let _ = tray.set_tooltip(Some(format_tray_tooltip(&snap)));
                             }
-                            let _ = app_handle.emit("crosslink://snapshot", snap);
+                            // Targeted IPC routing: only deliver snapshots to visible UI windows
+                            // (never wake hidden overlay / pip / sidecar WebViews with snapshot JSON!).
+                            let main_vis = app_handle
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false);
+                            let vault_vis = app_handle
+                                .get_webview_window("vault")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false);
+                            if main_vis {
+                                let _ = app_handle.emit_to("main", "crosslink://snapshot", &snap);
+                            }
+                            if vault_vis {
+                                let _ = app_handle.emit_to("vault", "crosslink://snapshot", &snap);
+                            }
                         }
                         Ok(EngineEvent::TransferProgress(prog)) => {
-                            let _ = app_handle.emit("crosslink://transfer", prog);
+                            let main_vis = app_handle
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false);
+                            if main_vis {
+                                let _ = app_handle.emit_to("main", "crosslink://transfer", prog);
+                            }
                         }
                         Ok(EngineEvent::ScreenFrame(frame)) => {
-                            let _ = app_handle.emit("crosslink://screen-frame", frame);
+                            // Targeted video frame routing: never broadcast base64 JPEGs to unrelated windows!
+                            match frame.quality {
+                                StreamQuality::SidecarHd => {
+                                    if app_handle.get_webview_window("sidecar").is_some() {
+                                        let _ = app_handle.emit_to(
+                                            "sidecar",
+                                            "crosslink://screen-frame",
+                                            &frame,
+                                        );
+                                    }
+                                }
+                                StreamQuality::PipLive => {
+                                    if app_handle.get_webview_window("pip").is_some() {
+                                        let _ = app_handle.emit_to(
+                                            "pip",
+                                            "crosslink://screen-frame",
+                                            &frame,
+                                        );
+                                    }
+                                    if let Some(main_w) = app_handle.get_webview_window("main") {
+                                        if main_w.is_visible().unwrap_or(false) {
+                                            let _ = app_handle.emit_to(
+                                                "main",
+                                                "crosslink://screen-frame",
+                                                &frame,
+                                            );
+                                        }
+                                    }
+                                }
+                                StreamQuality::OledThumb => {
+                                    if let Some(main_w) = app_handle.get_webview_window("main") {
+                                        if main_w.is_visible().unwrap_or(false) {
+                                            let _ = app_handle.emit_to(
+                                                "main",
+                                                "crosslink://screen-frame",
+                                                &frame,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Ok(EngineEvent::OverlayEffect(effect)) => {
                             let mut hide_delay_ms: u64 = 2600;
@@ -774,7 +848,7 @@ pub fn run() {
                                     show_overlay_no_activate(&win);
                                 }
                             }
-                            let _ = app_handle.emit("crosslink://overlay", effect);
+                            let _ = app_handle.emit_to("overlay", "crosslink://overlay", effect);
                             let seq = overlay_seq.fetch_add(1, Ordering::AcqRel) + 1;
                             let seq_ref = overlay_seq.clone();
                             let badge_pin_ref = drag_badge_pinned.clone();
@@ -848,6 +922,7 @@ pub fn run() {
             open_local_path,
             set_window_theme,
             update_peer_profile,
+            set_peer_audio_gain,
             set_audio_bridge_enabled,
             sync_lock_all,
             wake_device,

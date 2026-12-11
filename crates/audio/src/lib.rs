@@ -9,9 +9,10 @@ use std::time::Duration;
 use thiserror::Error;
 use tracing::{info, warn};
 
-const MAX_RING_SAMPLES: usize = 48_000 * 2 / 8; // ~125ms cap keeps latency ultra-low even on Wi-Fi jitter
+const MAX_RING_SAMPLES: usize = 48_000 * 2 / 6; // ~166ms cap absorbs Wi-Fi jitter while staying ultra-low latency
 const CHUNK_SAMPLES: usize = 480; // 240 stereo frames = 5ms @ 48kHz (fits inside 1 UDP MTU)
 const SILENCE_GATE_PEAK: i16 = 8;
+const AUDIO_INIT_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -26,6 +27,7 @@ struct PeerAudioChannel {
     volume: f32,
     muted: bool,
     peak_level: f32,
+    last_sample: [f32; 2],
 }
 
 impl Default for PeerAudioChannel {
@@ -35,6 +37,7 @@ impl Default for PeerAudioChannel {
             volume: 1.0,
             muted: false,
             peak_level: 0.0,
+            last_sample: [0.0; 2],
         }
     }
 }
@@ -100,26 +103,36 @@ impl AudioBridgeMixer {
                         err_fn,
                         None,
                     ),
-                    SampleFormat::I16 => device.build_output_stream(
-                        &config,
-                        move |out: &mut [i16], _| {
-                            mix_into_i16(&mix_cb_channels, out, ch);
-                        },
-                        err_fn,
-                        None,
-                    ),
-                    SampleFormat::U16 => device.build_output_stream(
-                        &config,
-                        move |out: &mut [u16], _| {
-                            let mut tmp = vec![0.0f32; out.len()];
-                            mix_into_f32(&mix_cb_channels, &mut tmp, ch);
-                            for (dst, src) in out.iter_mut().zip(tmp.iter()) {
-                                *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
-                            }
-                        },
-                        err_fn,
-                        None,
-                    ),
+                    SampleFormat::I16 => {
+                        let mut scratch = Vec::<f32>::with_capacity(2048);
+                        device.build_output_stream(
+                            &config,
+                            move |out: &mut [i16], _| {
+                                scratch.resize(out.len(), 0.0);
+                                mix_into_f32(&mix_cb_channels, &mut scratch, ch);
+                                for (dst, src) in out.iter_mut().zip(scratch.iter()) {
+                                    *dst = (src * 32767.0) as i16;
+                                }
+                            },
+                            err_fn,
+                            None,
+                        )
+                    }
+                    SampleFormat::U16 => {
+                        let mut scratch = Vec::<f32>::with_capacity(2048);
+                        device.build_output_stream(
+                            &config,
+                            move |out: &mut [u16], _| {
+                                scratch.resize(out.len(), 0.0);
+                                mix_into_f32(&mix_cb_channels, &mut scratch, ch);
+                                for (dst, src) in out.iter_mut().zip(scratch.iter()) {
+                                    *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                                }
+                            },
+                            err_fn,
+                            None,
+                        )
+                    }
                     other => {
                         let _ = ready_tx.send(Err(format!("不支持的音频输出采样格式: {other:?}")));
                         return;
@@ -149,7 +162,7 @@ impl AudioBridgeMixer {
             })
             .map_err(|e| AudioError::Stream(e.to_string()))?;
 
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(AUDIO_INIT_TIMEOUT) {
             Ok(Ok(device_name)) => Ok(Self {
                 channels,
                 output_rate,
@@ -158,7 +171,10 @@ impl AudioBridgeMixer {
                 device_name,
             }),
             Ok(Err(e)) => Err(AudioError::NoDevice(e)),
-            Err(e) => Err(AudioError::Stream(e.to_string())),
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                Err(AudioError::Stream("音频输出设备初始化超时，请检查默认播放设备".into()))
+            }
         }
     }
 
@@ -181,7 +197,16 @@ impl AudioBridgeMixer {
             .fold(0i32, |acc, &s| acc.max((s as i32).abs()));
         let level = (max_abs as f32 / 32768.0).clamp(0.0, 1.0);
 
-        let converted = resample_pcm_i16(samples, src_rate, src_ch, dst_rate, dst_ch);
+        // Zero-copy fast path when source matches DAC sample rate & channels (common 48kHz stereo).
+        let resampled_opt = if src_rate == dst_rate && src_ch == dst_ch {
+            None
+        } else {
+            Some(resample_pcm_i16(samples, src_rate, src_ch, dst_rate, dst_ch))
+        };
+        let slice: &[i16] = match resampled_opt.as_deref() {
+            Some(v) => v,
+            None => samples,
+        };
 
         let mut map = self.channels.lock();
         let ch = map.entry(peer_id.to_string()).or_default();
@@ -189,13 +214,13 @@ impl AudioBridgeMixer {
         if ch.muted {
             return;
         }
-        if ch.ring.len() + converted.len() > MAX_RING_SAMPLES {
-            let drop_n = (ch.ring.len() + converted.len()).saturating_sub(MAX_RING_SAMPLES);
-            for _ in 0..drop_n.min(ch.ring.len()) {
-                ch.ring.pop_front();
-            }
+        let incoming = slice.len();
+        if ch.ring.len() + incoming > MAX_RING_SAMPLES {
+            let drop_n = (ch.ring.len() + incoming).saturating_sub(MAX_RING_SAMPLES);
+            let actual = drop_n.min(ch.ring.len());
+            ch.ring.drain(..actual);
         }
-        ch.ring.extend(converted);
+        ch.ring.extend(slice.iter().copied());
     }
 
     pub fn set_peer_gain(&self, peer_id: &str, volume: f32, muted: bool) {
@@ -248,33 +273,31 @@ fn mix_into_f32(
     };
     let step_ch = out_ch.clamp(1, 2);
     for ch in map.values_mut() {
-        if ch.muted || ch.ring.is_empty() {
+        if ch.muted {
+            continue;
+        }
+        if ch.ring.is_empty() && ch.last_sample[0].abs() < 1e-4 && ch.last_sample[1].abs() < 1e-4 {
             continue;
         }
         let gain = ch.volume;
         let frames = out.len() / out_ch.max(1);
         for f in 0..frames {
             for c in 0..step_ch {
-                let s = ch.ring.pop_front().unwrap_or(0) as f32 / 32768.0;
+                let s = if let Some(raw) = ch.ring.pop_front() {
+                    let v = raw as f32 / 32768.0;
+                    ch.last_sample[c] = v;
+                    v
+                } else {
+                    // Smooth exponential fade-out on brief network jitter underruns (eliminates audio clicks!).
+                    ch.last_sample[c] *= 0.94;
+                    ch.last_sample[c]
+                };
                 out[f * out_ch + c] += s * gain;
             }
-            // Mirror stereo into any extra surround channels silently (keep 0)
         }
     }
     for sample in out.iter_mut() {
         *sample = (*sample).clamp(-0.98, 0.98);
-    }
-}
-
-fn mix_into_i16(
-    channels: &Arc<Mutex<HashMap<String, PeerAudioChannel>>>,
-    out: &mut [i16],
-    out_ch: usize,
-) {
-    let mut tmp = vec![0.0f32; out.len()];
-    mix_into_f32(channels, &mut tmp, out_ch);
-    for (dst, src) in out.iter_mut().zip(tmp.iter()) {
-        *dst = (src * 32767.0) as i16;
     }
 }
 
@@ -395,52 +418,72 @@ impl AudioLoopbackCapture {
 
                 let sr = config.sample_rate.0;
                 let ch = config.channels.clamp(1, 2) as u8;
-                let on_chunk = Arc::new(Mutex::new(on_pcm_chunk));
-                let pending = Arc::new(Mutex::new(Vec::<i16>::with_capacity(CHUNK_SAMPLES * 2)));
+                let raw_ch = config.channels as usize;
 
-                let dispatch = move |new_samples: &[i16],
-                                     pending: &Arc<Mutex<Vec<i16>>>,
-                                     cb: &Arc<Mutex<F>>| {
-                    let mut buf = pending.lock();
-                    buf.extend_from_slice(new_samples);
-                    while buf.len() >= CHUNK_SAMPLES {
-                        let chunk: Vec<i16> = buf.drain(..CHUNK_SAMPLES).collect();
-                        let peak = chunk
-                            .iter()
-                            .fold(0i16, |acc, &s| acc.max(s.saturating_abs()));
-                        // Silence gate: transmit 0 bytes/s when remote computer is silent!
+                // Pre-allocated single-lock zero-alloc dispatch helper for the real-time OS audio callback.
+                struct CaptureState<F> {
+                    pending: VecDeque<i16>,
+                    conv: Vec<i16>,
+                    on_chunk: F,
+                }
+                let cap_state = Arc::new(Mutex::new(CaptureState {
+                    pending: VecDeque::with_capacity(CHUNK_SAMPLES * 4),
+                    conv: Vec::with_capacity(2048),
+                    on_chunk: on_pcm_chunk,
+                }));
+
+                let flush_chunks = move |st: &mut CaptureState<F>| {
+                    let mut chunk = [0i16; CHUNK_SAMPLES];
+                    // Cap pending backlog to avoid unbounded latency if callback bursts.
+                    if st.pending.len() > CHUNK_SAMPLES * 12 {
+                        let drop_n = st.pending.len() - CHUNK_SAMPLES * 4;
+                        st.pending.drain(..drop_n);
+                    }
+                    while st.pending.len() >= CHUNK_SAMPLES {
+                        let mut peak: i16 = 0;
+                        for slot in &mut chunk {
+                            let s = st.pending.pop_front().unwrap_or(0);
+                            peak = peak.max(s.saturating_abs());
+                            *slot = s;
+                        }
                         if peak >= SILENCE_GATE_PEAK {
-                            (cb.lock())(sr, ch, &chunk);
+                            (st.on_chunk)(sr, ch, &chunk);
                         }
                     }
                 };
 
                 let err_fn = |err| warn!("Audio capture stream warning: {err}");
-                let p_f32 = Arc::clone(&pending);
-                let c_f32 = Arc::clone(&on_chunk);
-                let p_i16 = Arc::clone(&pending);
-                let c_i16 = Arc::clone(&on_chunk);
-                let p_u16 = Arc::clone(&pending);
-                let c_u16 = Arc::clone(&on_chunk);
-                let raw_ch = config.channels as usize;
+                let st_f32 = Arc::clone(&cap_state);
+                let st_i16 = Arc::clone(&cap_state);
+                let st_u16 = Arc::clone(&cap_state);
 
                 let stream_res = match sample_format {
                     SampleFormat::F32 => device.build_input_stream(
                         &config,
                         move |data: &[f32], _| {
-                            let mut conv = Vec::with_capacity(data.len());
+                            let Some(mut st) = st_f32.try_lock() else {
+                                return;
+                            };
+                            st.conv.clear();
                             if raw_ch <= 2 {
+                                st.conv.reserve(data.len());
                                 for &s in data {
-                                    conv.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+                                    st.conv.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
                                 }
                             } else {
-                                // Downmix multi-channel (>2ch) to stereo L/R
                                 for frame in data.chunks(raw_ch) {
-                                    conv.push((frame[0].clamp(-1.0, 1.0) * 32767.0) as i16);
-                                    conv.push((frame[1].clamp(-1.0, 1.0) * 32767.0) as i16);
+                                    if frame.len() >= 2 {
+                                        st.conv.push((frame[0].clamp(-1.0, 1.0) * 32767.0) as i16);
+                                        st.conv.push((frame[1].clamp(-1.0, 1.0) * 32767.0) as i16);
+                                    }
                                 }
                             }
-                            dispatch(&conv, &p_f32, &c_f32);
+                            let n = st.conv.len();
+                            for i in 0..n {
+                                let v = st.conv[i];
+                                st.pending.push_back(v);
+                            }
+                            flush_chunks(&mut st);
                         },
                         err_fn,
                         None,
@@ -448,16 +491,20 @@ impl AudioLoopbackCapture {
                     SampleFormat::I16 => device.build_input_stream(
                         &config,
                         move |data: &[i16], _| {
+                            let Some(mut st) = st_i16.try_lock() else {
+                                return;
+                            };
                             if raw_ch <= 2 {
-                                dispatch(data, &p_i16, &c_i16);
+                                st.pending.extend(data.iter().copied());
                             } else {
-                                let mut conv = Vec::with_capacity((data.len() / raw_ch) * 2);
                                 for frame in data.chunks(raw_ch) {
-                                    conv.push(frame[0]);
-                                    conv.push(frame[1]);
+                                    if frame.len() >= 2 {
+                                        st.pending.push_back(frame[0]);
+                                        st.pending.push_back(frame[1]);
+                                    }
                                 }
-                                dispatch(&conv, &p_i16, &c_i16);
                             }
+                            flush_chunks(&mut st);
                         },
                         err_fn,
                         None,
@@ -465,11 +512,13 @@ impl AudioLoopbackCapture {
                     SampleFormat::U16 => device.build_input_stream(
                         &config,
                         move |data: &[u16], _| {
-                            let mut conv = Vec::with_capacity(data.len());
+                            let Some(mut st) = st_u16.try_lock() else {
+                                return;
+                            };
                             for &s in data {
-                                conv.push((s as i32 - 32768) as i16);
+                                st.pending.push_back((s as i32 - 32768) as i16);
                             }
-                            dispatch(&conv, &p_u16, &c_u16);
+                            flush_chunks(&mut st);
                         },
                         err_fn,
                         None,
@@ -506,10 +555,13 @@ impl AudioLoopbackCapture {
             })
             .map_err(|e| AudioError::Stream(e.to_string()))?;
 
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(AUDIO_INIT_TIMEOUT) {
             Ok(Ok(source_name)) => Ok(Self { stop, source_name }),
             Ok(Err(e)) => Err(AudioError::NoDevice(e)),
-            Err(e) => Err(AudioError::Stream(e.to_string())),
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                Err(AudioError::Stream("音频采集设备初始化超时，请检查麦克风/回环权限".into()))
+            }
         }
     }
 

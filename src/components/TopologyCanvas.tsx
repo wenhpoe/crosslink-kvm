@@ -84,13 +84,14 @@ export const TopologyCanvas: React.FC<Props> = ({
   const [demoDevices, setDemoDevices] = useState<TopologyDeviceSnapshot[]>([]);
   const [demoFocusId, setDemoFocusId] = useState<string>("");
 
-  // Listen to live OLED screen thumbnails when Live OLED Peek is enabled
+  // Listen to live OLED screen thumbnails when Live OLED Peek is enabled (skip updates while hidden)
   useEffect(() => {
     if (!snapshot.config.live_oled_peek_enabled) {
       setLiveThumbs({});
       return;
     }
     const unlisten = listen<ScreenFrameEvent>("crosslink://screen-frame", (event) => {
+      if (document.hidden) return;
       if (event.payload.quality === "oledthumb" || event.payload.quality === "piplive") {
         setLiveThumbs((prev) => ({
           ...prev,
@@ -102,6 +103,20 @@ export const TopologyCanvas: React.FC<Props> = ({
       unlisten.then((fn) => fn());
     };
   }, [snapshot.config.live_oled_peek_enabled]);
+
+  // Prune stale thumbnail strings for disconnected peers so WebView heap never accumulates them.
+  useEffect(() => {
+    const activeIds = new Set(snapshot.peers.map((p) => p.device_id));
+    setLiveThumbs((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => activeIds.has(k))) return prev;
+      const next: Record<string, string> = {};
+      for (const k of keys) {
+        if (activeIds.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+  }, [snapshot.peers]);
 
   const hasRealPeers = snapshot.topology_devices.length > 1;
   const isShowingDemo = !hasRealPeers && demoMode;

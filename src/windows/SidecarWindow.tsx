@@ -12,6 +12,7 @@ export const SidecarWindow: React.FC = () => {
   const [fps, setFps] = useState(0);
   const [showBar, setShowBar] = useState(true);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const lastMoveSentRef = useRef(0);
 
   useEffect(() => {
     let count = 0;
@@ -43,8 +44,11 @@ export const SidecarWindow: React.FC = () => {
     };
   }, []);
 
-  const forwardMousePos = (e: React.MouseEvent<HTMLImageElement>) => {
+  const forwardMousePos = (e: React.MouseEvent<HTMLImageElement>, force = false) => {
     if (!frame || !imgRef.current) return;
+    const now = performance.now();
+    if (!force && now - lastMoveSentRef.current < 16) return;
+    lastMoveSentRef.current = now;
     const rect = imgRef.current.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const norm_x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
@@ -129,7 +133,7 @@ export const SidecarWindow: React.FC = () => {
           onContextMenu={(e) => e.preventDefault()}
           onMouseMove={forwardMousePos}
           onMouseDown={(e) => {
-            forwardMousePos(e);
+            forwardMousePos(e, true);
             const button = mapButton(e.button);
             if (button && frame) {
               invoke("send_sidecar_input", {

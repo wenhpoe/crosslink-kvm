@@ -71,6 +71,8 @@ export const App: React.FC = () => {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [spinningRefresh, setSpinningRefresh] = useState(false);
   const [repairingPerms, setRepairingPerms] = useState(false);
+  const [busyTool, setBusyTool] = useState<string | null>(null);
+  const [liveAudioVols, setLiveAudioVols] = useState<Record<string, number>>({});
 
   const handleRepairMacAccessibility = async (forceResign = true) => {
     setErrorMsg(null);
@@ -123,13 +125,17 @@ export const App: React.FC = () => {
       setSnapshot(event.payload);
     });
 
+    const unlistenMainFocus = listen("crosslink://main-focus", () => {
+      refresh();
+    });
+
     const unlistenTransfer = listen<TransferProgress>("crosslink://transfer", (event) => {
       setSnapshot((prev) => {
         if (!prev) return prev;
         const others = prev.transfers.filter(
           (t) => t.transfer_id !== event.payload.transfer_id
         );
-        return { ...prev, transfers: [event.payload, ...others] };
+        return { ...prev, transfers: [event.payload, ...others].slice(0, 24) };
       });
     });
 
@@ -156,6 +162,7 @@ export const App: React.FC = () => {
 
     return () => {
       unlistenSnap.then((fn) => fn());
+      unlistenMainFocus.then((fn) => fn());
       unlistenTransfer.then((fn) => fn());
       unlistenDrop.then((fn) => fn());
     };
@@ -208,12 +215,16 @@ export const App: React.FC = () => {
   };
 
   const handleTriggerHandoff = async (targetDeviceId: string | null) => {
+    if (busyTool === "handoff") return;
     setErrorMsg(null);
+    setBusyTool("handoff");
     try {
       const msg = await invoke<string>("trigger_handoff", { targetDeviceId });
       showToast(msg);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyTool((cur) => (cur === "handoff" ? null : cur));
     }
   };
 
@@ -1099,18 +1110,29 @@ export const App: React.FC = () => {
                     <div className="toolbox-grid">
                       <button
                         className={`toolbox-key ${snapshot.audio_bridge_active ? "active-green" : ""}`}
-                        onClick={() =>
-                          runAction(() =>
-                            invoke("set_audio_bridge_enabled", {
-                              enabled: !snapshot.audio_bridge_active,
-                            })
-                          )
-                        }
+                        disabled={busyTool === "audio"}
+                        onClick={async () => {
+                          if (busyTool === "audio") return;
+                          setBusyTool("audio");
+                          try {
+                            await runAction(() =>
+                              invoke("set_audio_bridge_enabled", {
+                                enabled: !snapshot.audio_bridge_active,
+                              })
+                            );
+                          } finally {
+                            setBusyTool((cur) => (cur === "audio" ? null : cur));
+                          }
+                        }}
                       >
                         <Headphones size={15} />
                         <span>音频聚合</span>
                         <span className="toolbox-state">
-                          {snapshot.audio_bridge_active ? "LIVE" : "OFF"}
+                          {busyTool === "audio"
+                            ? "切换中…"
+                            : snapshot.audio_bridge_active
+                            ? "LIVE"
+                            : "OFF"}
                         </span>
                       </button>
 
@@ -1118,30 +1140,42 @@ export const App: React.FC = () => {
                         className={`toolbox-key ${
                           snapshot.config.live_oled_peek_enabled ? "active-orange" : ""
                         }`}
-                        disabled={snapshot.role !== "host"}
-                        onClick={() =>
-                          runAction(() =>
-                            invoke("set_live_oled_peek_enabled", {
-                              enabled: !snapshot.config.live_oled_peek_enabled,
-                            })
-                          )
-                        }
+                        disabled={snapshot.role !== "host" || busyTool === "oled"}
+                        onClick={async () => {
+                          if (busyTool === "oled") return;
+                          setBusyTool("oled");
+                          try {
+                            await runAction(() =>
+                              invoke("set_live_oled_peek_enabled", {
+                                enabled: !snapshot.config.live_oled_peek_enabled,
+                              })
+                            );
+                          } finally {
+                            setBusyTool((cur) => (cur === "oled" ? null : cur));
+                          }
+                        }}
                       >
                         <Eye size={15} />
                         <span>OLED 预览</span>
                         <span className="toolbox-state">
-                          {snapshot.config.live_oled_peek_enabled ? "ON" : "OFF"}
+                          {busyTool === "oled"
+                            ? "切换中…"
+                            : snapshot.config.live_oled_peek_enabled
+                            ? "ON"
+                            : "OFF"}
                         </span>
                       </button>
 
                       <button
                         className="toolbox-key"
-                        disabled={!canSendFiles}
+                        disabled={!canSendFiles || busyTool === "handoff"}
                         onClick={() => handleTriggerHandoff(null)}
                       >
                         <Send size={15} />
                         <span>Handoff</span>
-                        <span className="toolbox-state">CTRL+ALT+B</span>
+                        <span className="toolbox-state">
+                          {busyTool === "handoff" ? "接力中…" : "CTRL+ALT+B"}
+                        </span>
                       </button>
 
                       <button
@@ -1191,7 +1225,10 @@ export const App: React.FC = () => {
                                     {peer.device_name}
                                   </span>
                                   <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>
-                                    {Math.round(peer.profile.audio_volume * 100)}%
+                                    {Math.round(
+                                      (liveAudioVols[peer.device_id] ?? peer.profile.audio_volume) * 100
+                                    )}
+                                    %
                                   </span>
                                 </div>
                                 <div className="vu-meter-track" style={{ marginTop: 4 }}>
@@ -1215,13 +1252,28 @@ export const App: React.FC = () => {
                               min={0}
                               max={1.5}
                               step={0.05}
-                              value={peer.profile.audio_volume}
-                              onChange={(e) =>
+                              value={liveAudioVols[peer.device_id] ?? peer.profile.audio_volume}
+                              onChange={(e) => {
+                                const vol = Number(e.target.value);
+                                setLiveAudioVols((prev) => ({ ...prev, [peer.device_id]: vol }));
+                                invoke("set_peer_audio_gain", {
+                                  deviceId: peer.device_id,
+                                  volume: vol,
+                                  muted: peer.profile.audio_muted,
+                                }).catch(() => {});
+                              }}
+                              onPointerUp={(e) => {
+                                const vol = Number((e.target as HTMLInputElement).value);
+                                setLiveAudioVols((prev) => {
+                                  const next = { ...prev };
+                                  delete next[peer.device_id];
+                                  return next;
+                                });
                                 handleUpdatePeerProfile(peer.device_id, {
                                   ...peer.profile,
-                                  audio_volume: Number(e.target.value),
-                                })
-                              }
+                                  audio_volume: vol,
+                                });
+                              }}
                             />
                           </div>
                         ))}

@@ -138,7 +138,14 @@ export const OverlayWindow: React.FC = () => {
     }
 
     let seq = 1;
-    const timers: number[] = [];
+    const timers = new Set<number>();
+    const scheduleTimer = (fn: () => void, ms: number) => {
+      const tid = window.setTimeout(() => {
+        timers.delete(tid);
+        fn();
+      }, ms);
+      timers.add(tid);
+    };
     const unlisten = listen<OverlayEffectEvent>("crosslink://overlay", (ev) => {
       const p = ev.payload;
       const id = ++seq;
@@ -150,18 +157,14 @@ export const OverlayWindow: React.FC = () => {
           target_name: p.target_name,
           incoming: p.incoming,
         });
-        timers.push(
-          window.setTimeout(() => {
-            setPortal((cur) => (cur?.id === id ? null : cur));
-          }, 850)
-        );
+        scheduleTimer(() => {
+          setPortal((cur) => (cur?.id === id ? null : cur));
+        }, 850);
       } else if (p.effect === "cursor_sonar") {
         setSonar({ id, norm_x: p.norm_x, norm_y: p.norm_y, label: p.label });
-        timers.push(
-          window.setTimeout(() => {
-            setSonar((cur) => (cur?.id === id ? null : cur));
-          }, 1250)
-        );
+        scheduleTimer(() => {
+          setSonar((cur) => (cur?.id === id ? null : cur));
+        }, 1250);
       } else if (p.effect === "drag_badge") {
         setDragBadge({
           visible: p.visible,
@@ -195,11 +198,9 @@ export const OverlayWindow: React.FC = () => {
           destination_path: p.destination_path ?? null,
           target_kind: p.target_kind,
         });
-        timers.push(
-          window.setTimeout(() => {
-            setDragResult((cur) => (cur?.id === id ? null : cur));
-          }, 4200)
-        );
+        scheduleTimer(() => {
+          setDragResult((cur) => (cur?.id === id ? null : cur));
+        }, 4200);
       } else if (p.effect === "handoff_toast") {
         setToast({
           id,
@@ -207,16 +208,15 @@ export const OverlayWindow: React.FC = () => {
           kind: p.kind,
           preview: p.preview,
         });
-        timers.push(
-          window.setTimeout(() => {
-            setToast((cur) => (cur?.id === id ? null : cur));
-          }, 2300)
-        );
+        scheduleTimer(() => {
+          setToast((cur) => (cur?.id === id ? null : cur));
+        }, 2300);
       }
     });
 
     return () => {
       timers.forEach((t) => window.clearTimeout(t));
+      timers.clear();
       unlisten.then((fn) => fn());
     };
   }, []);

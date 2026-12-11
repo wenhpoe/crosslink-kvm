@@ -12,7 +12,7 @@ use crate::state::{
     ScreenFrameEvent, UiActionEvent,
 };
 use crate::topology::{detect_edge_hit, reentry_coords, TopologyMap, HOST_NODE_ID};
-use crate::vault::ClipboardVault;
+use crate::vault::{make_png_thumbnail_data_url, ClipboardVault};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::Local;
@@ -26,7 +26,7 @@ use crosslink_input::{
     focus_window_under_cursor, get_cursor_position, get_screen_info, is_foreground_fullscreen,
     lock_workstation, open_url_in_default_browser, probe_drop_target_at_cursor,
     shorten_display_path, start_capture, CapturedEvent, GlobalHotkey, InputCaptureHandle,
-    InputInjector,
+    InputInjector, PlatformDiagnostics,
 };
 use crosslink_net::crypto::compute_fingerprint;
 use crosslink_net::discovery::{local_lan_ipv4, DiscoveryService};
@@ -190,9 +190,11 @@ struct RuntimeInner {
     peers: HashMap<String, PeerHandle>,
     topology: TopologyMap,
     pending_offers: HashMap<String, Vec<(String, PathBuf, u64)>>,
+    pending_offer_order: VecDeque<String>,
     outgoing_file_drag: Option<OutgoingFileDrag>,
     incoming_file_drag: Option<IncomingFileDrag>,
     transfers: HashMap<String, TransferProgress>,
+    transfer_order: VecDeque<String>,
     clipboard_history: VecDeque<ClipboardHistoryEntry>,
     vault: ClipboardVault,
     logs: VecDeque<LogEntry>,
@@ -218,6 +220,11 @@ pub struct KvmEngine {
     paused_atomic: Arc<AtomicBool>,
     hot_state_version: Arc<AtomicU64>,
     services_started: AtomicBool,
+    last_snapshot_emit_ms: AtomicU64,
+    snapshot_pending: AtomicBool,
+    last_transfer_emit_ms: AtomicU64,
+    cached_local_ip: RwLock<(Instant, String)>,
+    cached_diagnostics: RwLock<(Instant, PlatformDiagnostics)>,
 }
 
 impl KvmEngine {
@@ -264,9 +271,11 @@ impl KvmEngine {
             peers: HashMap::new(),
             topology,
             pending_offers: HashMap::new(),
+            pending_offer_order: VecDeque::with_capacity(20),
             outgoing_file_drag: None,
             incoming_file_drag: None,
             transfers: HashMap::new(),
+            transfer_order: VecDeque::with_capacity(32),
             clipboard_history: VecDeque::with_capacity(32),
             vault: ClipboardVault::load_or_new(),
             logs: VecDeque::with_capacity(120),
@@ -292,6 +301,11 @@ impl KvmEngine {
             paused_atomic: Arc::new(AtomicBool::new(false)),
             hot_state_version: Arc::new(AtomicU64::new(1)),
             services_started: AtomicBool::new(false),
+            last_snapshot_emit_ms: AtomicU64::new(0),
+            snapshot_pending: AtomicBool::new(false),
+            last_transfer_emit_ms: AtomicU64::new(0),
+            cached_local_ip: RwLock::new((Instant::now(), local_lan_ipv4())),
+            cached_diagnostics: RwLock::new((Instant::now(), check_platform_diagnostics())),
         });
 
         engine.push_log("info", "CrossLink KVM 引擎初始化完成");
@@ -320,15 +334,58 @@ impl KvmEngine {
         *self.discovery.write() = Some(DiscoveryService::start(initial_beacon));
         self.start_clipboard_watcher();
 
-        // Periodic UI refresh for LAN discovery list updates.
+        // Periodic UI refresh ONLY when LAN discovery peers changed or Audio Bridge VU meters are live
+        // (eliminates constant idle JSON snapshot broadcasts and keeps idle WebView CPU near 0%).
         let eng = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            let mut last_disc_sig: Vec<(String, String, u16, DeviceRole)> = Vec::new();
             loop {
                 ticker.tick().await;
-                eng.emit_snapshot().await;
+                let audio_active = eng.audio_mixer.read().is_some();
+                let disc_opt = eng.discovery.read().as_ref().map(|d| d.peers_handle());
+                let cur_sig: Vec<(String, String, u16, DeviceRole)> = match disc_opt {
+                    Some(fut) => {
+                        let mut v: Vec<_> = fut
+                            .await
+                            .into_iter()
+                            .map(|p| (p.beacon.device_id, p.ip.to_string(), p.beacon.port, p.beacon.role))
+                            .collect();
+                        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                        v
+                    }
+                    None => Vec::new(),
+                };
+                if cur_sig != last_disc_sig || audio_active {
+                    last_disc_sig = cur_sig;
+                    eng.emit_snapshot().await;
+                }
             }
         });
+    }
+
+    fn cached_lan_ip(&self) -> String {
+        {
+            let r = self.cached_local_ip.read();
+            if r.0.elapsed() < Duration::from_secs(10) {
+                return r.1.clone();
+            }
+        }
+        let ip = local_lan_ipv4();
+        *self.cached_local_ip.write() = (Instant::now(), ip.clone());
+        ip
+    }
+
+    fn cached_platform_diagnostics(&self) -> PlatformDiagnostics {
+        {
+            let r = self.cached_diagnostics.read();
+            if r.0.elapsed() < Duration::from_secs(2) {
+                return r.1.clone();
+            }
+        }
+        let diag = check_platform_diagnostics();
+        *self.cached_diagnostics.write() = (Instant::now(), diag.clone());
+        diag
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -359,8 +416,9 @@ impl KvmEngine {
             None => Vec::new(),
         };
 
+        let local_ip = self.cached_lan_ip();
+        let diagnostics = self.cached_platform_diagnostics();
         let g = self.inner.read();
-        let local_ip = local_lan_ipv4();
         let (active_id, active_name) = match g.role {
             DeviceRole::Host => match &g.active_target {
                 ActiveTarget::Local => (g.config.device_id.clone(), g.config.device_name.clone()),
@@ -521,8 +579,12 @@ impl KvmEngine {
             }
         };
 
-        let mut transfers: Vec<TransferProgress> = g.transfers.values().cloned().collect();
-        transfers.reverse();
+        let mut transfers: Vec<TransferProgress> = Vec::with_capacity(g.transfer_order.len());
+        for tid in g.transfer_order.iter().rev() {
+            if let Some(tr) = g.transfers.get(tid) {
+                transfers.push(tr.clone());
+            }
+        }
 
         EngineSnapshot {
             role: g.role,
@@ -552,7 +614,7 @@ impl KvmEngine {
             clipboard_history: g.clipboard_history.iter().cloned().collect(),
             vault_items: g.vault.list_sorted(),
             logs: g.logs.iter().cloned().collect(),
-            diagnostics: check_platform_diagnostics(),
+            diagnostics,
             config: g.config.clone(),
         }
     }
@@ -598,12 +660,12 @@ impl KvmEngine {
     }
 
     fn broadcast_topology_sync(&self) {
+        let local_ip = self.cached_lan_ip();
         let (msg, senders) = {
             let g = self.inner.read();
             if g.role != DeviceRole::Host || g.peers.is_empty() {
                 return;
             }
-            let local_ip = local_lan_ipv4();
             let devices = Self::build_host_topology_devices(&g, &local_ip);
             let active_focus_device_id = match &g.active_target {
                 ActiveTarget::Local => g.config.device_id.clone(),
@@ -624,7 +686,28 @@ impl KvmEngine {
         }
     }
 
+    /// Coalesced snapshot emitter (max ~9 Hz) so rapid state bursts never flood Tauri WebView IPC.
     pub async fn emit_snapshot(self: &Arc<Self>) {
+        const MIN_INTERVAL_MS: u64 = 110;
+        let now = now_epoch_ms();
+        let last = self.last_snapshot_emit_ms.load(Ordering::Acquire);
+        if now.saturating_sub(last) < MIN_INTERVAL_MS {
+            if !self.snapshot_pending.swap(true, Ordering::AcqRel) {
+                let eng = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(MIN_INTERVAL_MS)).await;
+                    if eng.snapshot_pending.swap(false, Ordering::AcqRel) {
+                        eng.last_snapshot_emit_ms
+                            .store(now_epoch_ms(), Ordering::Release);
+                        let snap = eng.snapshot().await;
+                        let _ = eng.events_tx.send(EngineEvent::Snapshot(snap));
+                    }
+                });
+            }
+            return;
+        }
+        self.last_snapshot_emit_ms.store(now, Ordering::Release);
+        self.snapshot_pending.store(false, Ordering::Release);
         let snap = self.snapshot().await;
         let _ = self.events_tx.send(EngineEvent::Snapshot(snap));
     }
@@ -1402,13 +1485,19 @@ impl KvmEngine {
             }
             ControlMessage::Pong { timestamp_ms } => {
                 let rtt = now_epoch_ms().saturating_sub(timestamp_ms);
-                {
+                let changed = {
                     let mut g = self.inner.write();
                     if let Some(p) = g.peers.get_mut(peer_id) {
+                        let prev = p.rtt_ms;
                         p.rtt_ms = Some(rtt);
+                        prev.map(|old| old.abs_diff(rtt) >= 2).unwrap_or(true)
+                    } else {
+                        false
                     }
+                };
+                if changed {
+                    self.emit_snapshot().await;
                 }
-                self.emit_snapshot().await;
             }
             ControlMessage::ClipboardSync {
                 seq,
@@ -3502,11 +3591,16 @@ impl KvmEngine {
             }
             ControlMessage::AudioControl { enabled } => {
                 if enabled {
-                    if let Some(udp_arc) = self.client_udp_handle.read().clone() {
-                        match AudioLoopbackCapture::start(move |sr, ch, pcm| {
-                            let _ = udp_arc.send_audio_pcm(sr, ch, pcm);
-                        }) {
-                            Ok(cap) => {
+                    let udp_opt = self.client_udp_handle.read().clone();
+                    if let Some(udp_arc) = udp_opt {
+                        let res = tokio::task::spawn_blocking(move || {
+                            AudioLoopbackCapture::start(move |sr, ch, pcm| {
+                                let _ = udp_arc.send_audio_pcm(sr, ch, pcm);
+                            })
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(cap)) => {
                                 let src = cap.source_name().to_string();
                                 *self.audio_capture.write() = Some(cap);
                                 self.push_log(
@@ -3514,8 +3608,11 @@ impl KvmEngine {
                                     format!("已开启局域网音频回传至 {host_name}（采集源: {src}）"),
                                 );
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 self.push_log("warn", format!("开启本机音频回传失败: {err}"));
+                            }
+                            Err(err) => {
+                                self.push_log("warn", format!("启动音频回传任务异常: {err}"));
                             }
                         }
                     }
@@ -3538,16 +3635,22 @@ impl KvmEngine {
                     let bulk_tx_opt = self.inner.read().client_bulk_tx.clone();
                     if let Some(btx) = bulk_tx_opt {
                         let mon = monitor_index.unwrap_or(0);
-                        let streamer = ScreenStreamer::start(mon, quality, move |frame| {
-                            let _ = btx.try_send(BulkSendJob::ScreenFrame {
-                                device_id: local_id.clone(),
-                                monitor_index: frame.monitor_index,
-                                width: frame.width,
-                                height: frame.height,
-                                quality,
-                                jpeg_bytes: frame.jpeg_bytes,
-                            });
-                        });
+                        let btx_gate = btx.clone();
+                        let streamer = ScreenStreamer::start_gated(
+                            mon,
+                            quality,
+                            move || btx_gate.capacity() >= 28,
+                            move |frame| {
+                                let _ = btx.try_send(BulkSendJob::ScreenFrame {
+                                    device_id: local_id.clone(),
+                                    monitor_index: frame.monitor_index,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    quality,
+                                    jpeg_bytes: frame.jpeg_bytes,
+                                });
+                            },
+                        );
                         *self.screen_streamer.write() = Some(streamer);
                         self.push_log(
                             "info",
@@ -4101,28 +4204,56 @@ impl KvmEngine {
                     return;
                 }
                 let size_bytes = data.len() as u64;
-                if let Err(err) = self.clipboard.write_remote_image_png(&data, content_hash) {
-                    self.push_log("warn", format!("写入剪贴板图片失败: {err}"));
-                } else {
-                    let ts = now_hms();
-                    self.inner.write().vault.record_image(
-                        ts.clone(),
-                        sender_name.to_string(),
-                        width,
-                        height,
-                        data,
-                        content_hash,
-                    );
-                    self.push_clipboard_history(ClipboardHistoryEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: ts,
-                        source_device: sender_name.to_string(),
-                        kind: ClipboardEntryKind::Image,
-                        summary: format!("图片 {width}×{height}"),
-                        size_bytes,
-                        transfer_id: None,
-                    });
-                    self.emit_snapshot().await;
+                let write_data = data.clone();
+                let cb_ref = self.clipboard.clone();
+                let write_res = tokio::task::spawn_blocking(move || {
+                    let wr = cb_ref.write_remote_image_png(&write_data, content_hash);
+                    let thumb = if wr.is_ok() {
+                        make_png_thumbnail_data_url(&write_data)
+                    } else {
+                        None
+                    };
+                    (wr, thumb)
+                })
+                .await;
+                match write_res {
+                    Ok((Ok(()), thumb)) => {
+                        let ts = now_hms();
+                        let disk_job = {
+                            let mut g = self.inner.write();
+                            g.vault.record_image_with_thumb(
+                                ts.clone(),
+                                sender_name.to_string(),
+                                width,
+                                height,
+                                data,
+                                thumb,
+                                content_hash,
+                            );
+                            g.vault.prepare_disk_payload()
+                        };
+                        if let Some((path, json)) = disk_job {
+                            tokio::task::spawn_blocking(move || {
+                                ClipboardVault::write_disk_payload(path, json);
+                            });
+                        }
+                        self.push_clipboard_history(ClipboardHistoryEntry {
+                            id: Uuid::new_v4().to_string(),
+                            timestamp: ts,
+                            source_device: sender_name.to_string(),
+                            kind: ClipboardEntryKind::Image,
+                            summary: format!("图片 {width}×{height}"),
+                            size_bytes,
+                            transfer_id: None,
+                        });
+                        self.emit_snapshot().await;
+                    }
+                    Ok((Err(err), _)) => {
+                        self.push_log("warn", format!("写入剪贴板图片失败: {err}"));
+                    }
+                    Err(err) => {
+                        self.push_log("warn", format!("图片剪贴板处理任务异常: {err}"));
+                    }
                 }
             }
             ClipboardPayload::FileOffer {
@@ -4237,14 +4368,26 @@ impl KvmEngine {
                     png_bytes,
                     hash,
                 } => {
-                    engine.inner.write().vault.record_image(
-                        ts.clone(),
-                        local_label.clone(),
-                        *width,
-                        *height,
-                        png_bytes.clone(),
-                        *hash,
-                    );
+                    // Generate compact JPEG thumbnail BEFORE acquiring inner write lock!
+                    let thumb = make_png_thumbnail_data_url(png_bytes);
+                    let disk_job = {
+                        let mut g = engine.inner.write();
+                        g.vault.record_image_with_thumb(
+                            ts.clone(),
+                            local_label.clone(),
+                            *width,
+                            *height,
+                            png_bytes.clone(),
+                            thumb,
+                            *hash,
+                        );
+                        g.vault.prepare_disk_payload()
+                    };
+                    if let Some((path, json)) = disk_job {
+                        rt.spawn_blocking(move || {
+                            ClipboardVault::write_disk_payload(path, json);
+                        });
+                    }
                 }
                 LocalClipboardItem::Files { paths, hash } => {
                     let path_strs: Vec<String> = paths
@@ -4356,11 +4499,16 @@ impl KvmEngine {
                     }
                     let (offer_entries, total_bytes) = build_file_offers(&entries);
                     let transfer_id = Uuid::new_v4().to_string();
-                    engine
-                        .inner
-                        .write()
-                        .pending_offers
-                        .insert(transfer_id.clone(), entries);
+                    {
+                        let mut g = engine.inner.write();
+                        g.pending_offers.insert(transfer_id.clone(), entries);
+                        g.pending_offer_order.push_back(transfer_id.clone());
+                        while g.pending_offer_order.len() > 16 {
+                            if let Some(old_id) = g.pending_offer_order.pop_front() {
+                                g.pending_offers.remove(&old_id);
+                            }
+                        }
+                    }
                     let summary = format!("{} 个文件", offer_entries.len());
                     (
                         hash,
@@ -4401,26 +4549,43 @@ impl KvmEngine {
     }
 
     fn record_transfer_progress(&self, progress: TransferProgress) {
+        let is_terminal = !matches!(progress.status, TransferStatus::InProgress);
+        let now = now_epoch_ms();
+        let should_emit = if is_terminal {
+            self.last_transfer_emit_ms.store(now, Ordering::Release);
+            true
+        } else {
+            let prev = self.last_transfer_emit_ms.load(Ordering::Acquire);
+            if now.saturating_sub(prev) >= 100 {
+                self.last_transfer_emit_ms.store(now, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+
         let mut drag_badge: Option<(String, u8, Option<String>, Option<DropTargetKind>)> = None;
         {
             let mut g = self.inner.write();
             if let Some(ref mut d) = g.outgoing_file_drag {
                 if d.transfer_id == progress.transfer_id {
                     d.transferred_bytes = progress.transferred_bytes;
-                    let pct = if d.total_bytes > 0 {
-                        ((d.transferred_bytes * 100) / d.total_bytes).min(100) as u8
-                    } else {
-                        50
-                    };
-                    drag_badge = Some((
-                        format!(
-                            "向 {} 拖入 {} 个文件 · {}",
-                            d.target_device_name, d.file_count, d.summary
-                        ),
-                        pct,
-                        d.target_label.clone(),
-                        d.target_kind,
-                    ));
+                    if should_emit {
+                        let pct = if d.total_bytes > 0 {
+                            ((d.transferred_bytes * 100) / d.total_bytes).min(100) as u8
+                        } else {
+                            50
+                        };
+                        drag_badge = Some((
+                            format!(
+                                "向 {} 拖入 {} 个文件 · {}",
+                                d.target_device_name, d.file_count, d.summary
+                            ),
+                            pct,
+                            d.target_label.clone(),
+                            d.target_kind,
+                        ));
+                    }
                 }
             }
             if let Some(ref mut d) = g.incoming_file_drag {
@@ -4428,8 +4593,26 @@ impl KvmEngine {
                     d.transferred_bytes = progress.transferred_bytes;
                 }
             }
+            if !g.transfers.contains_key(&progress.transfer_id) {
+                g.transfer_order.push_back(progress.transfer_id.clone());
+            }
             g.transfers
                 .insert(progress.transfer_id.clone(), progress.clone());
+            // Keep transfer history strictly bounded (<= 24 items) to prevent unbounded RAM growth.
+            while g.transfer_order.len() > 24 {
+                if let Some(old_id) = g.transfer_order.pop_front() {
+                    let active = g
+                        .transfers
+                        .get(&old_id)
+                        .map(|t| matches!(t.status, TransferStatus::InProgress))
+                        .unwrap_or(false);
+                    if active {
+                        g.transfer_order.push_back(old_id);
+                        break;
+                    }
+                    g.transfers.remove(&old_id);
+                }
+            }
         }
         if let Some((summary, progress_pct, target_label, target_kind)) = drag_badge {
             self.emit_overlay(OverlayEffectEvent::DragBadge {
@@ -4440,9 +4623,11 @@ impl KvmEngine {
                 target_kind,
             });
         }
-        let _ = self
-            .events_tx
-            .send(EngineEvent::TransferProgress(progress));
+        if should_emit {
+            let _ = self
+                .events_tx
+                .send(EngineEvent::TransferProgress(progress));
+        }
     }
 
     /// Manually send files/folders to a connected peer (or to Host when in Client mode).
@@ -4727,6 +4912,25 @@ impl KvmEngine {
         Ok(())
     }
 
+    /// Ultra-fast live gain adjustment for Audio Mixer sliders (updates DAC mixer in memory
+    /// immediately at 60fps without disk I/O or full snapshot serialization on every pixel).
+    pub fn set_peer_audio_gain_live(&self, device_id: &str, volume: f32, muted: bool) {
+        let vol = volume.clamp(0.0, 1.5);
+        if let Some(mixer) = self.audio_mixer.read().as_ref() {
+            mixer.set_peer_gain(device_id, vol, muted);
+        }
+        let mut g = self.inner.write();
+        let peer_os = g
+            .peers
+            .get(device_id)
+            .map(|p| p.identity.os)
+            .unwrap_or(OsKind::Unknown);
+        let mut prof = g.config.profile_for(device_id, peer_os);
+        prof.audio_volume = vol;
+        prof.audio_muted = muted;
+        g.config.peer_profiles.insert(device_id.to_string(), prof);
+    }
+
     /// Enable or disable the encrypted UDP LAN Audio Bridge (listen to all connected peers
     /// through the Host's headphones/speakers simultaneously with per-peer mixer).
     pub async fn set_audio_bridge_enabled(
@@ -4753,7 +4957,9 @@ impl KvmEngine {
 
         if enabled {
             if self.audio_mixer.read().is_none() {
-                let mixer = AudioBridgeMixer::start()
+                let mixer = tokio::task::spawn_blocking(AudioBridgeMixer::start)
+                    .await
+                    .map_err(|e| format!("音频混音初始化任务异常: {e}"))?
                     .map_err(|e| format!("无法启动音频混音输出: {e}"))?;
                 let dev_name = mixer.device_name().to_string();
                 let mixer_arc = Arc::new(mixer);
@@ -4773,7 +4979,7 @@ impl KvmEngine {
 
         if role == DeviceRole::Host {
             for (_, _, tx, _) in peers_ctrl {
-                let _ = tx.send(ControlMessage::AudioControl { enabled }).await;
+                let _ = tx.try_send(ControlMessage::AudioControl { enabled });
             }
         }
         self.emit_snapshot().await;
@@ -4872,10 +5078,14 @@ impl KvmEngine {
             }
         };
 
-        let captured = tokio::task::spawn_blocking(capture_active_browser_url)
-            .await
-            .ok()
-            .flatten();
+        let captured = tokio::time::timeout(
+            Duration::from_millis(2500),
+            tokio::task::spawn_blocking(capture_active_browser_url),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten();
 
         let (kind, content) = if let Some(c) = captured {
             c
@@ -5194,13 +5404,11 @@ impl KvmEngine {
             g.peers.values().map(|p| p.control_tx.clone()).collect()
         };
         for tx in senders {
-            let _ = tx
-                .send(ControlMessage::ScreenStreamControl {
-                    enabled,
-                    quality: StreamQuality::OledThumb,
-                    monitor_index: Some(0),
-                })
-                .await;
+            let _ = tx.try_send(ControlMessage::ScreenStreamControl {
+                enabled,
+                quality: StreamQuality::OledThumb,
+                monitor_index: Some(0),
+            });
         }
         self.push_log(
             "info",
@@ -5269,16 +5477,22 @@ impl KvmEngine {
             }
         };
 
-        let streamer = ScreenStreamer::start(monitor_idx, StreamQuality::SidecarHd, move |frame| {
-            let _ = bulk_tx.try_send(BulkSendJob::ScreenFrame {
-                device_id: local_id.clone(),
-                monitor_index: frame.monitor_index,
-                width: frame.width,
-                height: frame.height,
-                quality: StreamQuality::SidecarHd,
-                jpeg_bytes: frame.jpeg_bytes,
-            });
-        });
+        let bulk_gate = bulk_tx.clone();
+        let streamer = ScreenStreamer::start_gated(
+            monitor_idx,
+            StreamQuality::SidecarHd,
+            move || bulk_gate.capacity() >= 28,
+            move |frame| {
+                let _ = bulk_tx.try_send(BulkSendJob::ScreenFrame {
+                    device_id: local_id.clone(),
+                    monitor_index: frame.monitor_index,
+                    width: frame.width,
+                    height: frame.height,
+                    quality: StreamQuality::SidecarHd,
+                    jpeg_bytes: frame.jpeg_bytes,
+                });
+            },
+        );
         *self.sidecar_streamer.write() = Some(streamer);
 
         {

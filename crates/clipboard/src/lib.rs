@@ -206,32 +206,41 @@ impl ClipboardManager {
                     }
                 };
 
-                // Seed initial clipboard hash so startup doesn't immediately broadcast stale clipboard.
-                if let Some(initial) = read_snapshot(cb.as_mut(), &options.lock()) {
+                // Seed initial clipboard hash & OS sequence counter so startup doesn't broadcast stale clipboard.
+                let mut last_seq = os_clipboard_change_count();
+                if let Some(initial) = read_snapshot(cb.as_mut(), &options.lock(), None) {
                     *last_observed.lock() = Some(initial.hash());
                 }
 
                 while running.load(Ordering::Acquire) {
                     let opts = options.lock().clone();
-                    thread::sleep(Duration::from_millis(opts.poll_interval_ms.max(150)));
+                    thread::sleep(Duration::from_millis(opts.poll_interval_ms.max(200)));
                     if !running.load(Ordering::Acquire) {
                         break;
+                    }
+
+                    // Fast-path OS sequence counter check (Windows GetClipboardSequenceNumber /
+                    // macOS NSPasteboard.changeCount): when unchanged, do ZERO clipboard locks,
+                    // ZERO bitmap copies, and ZERO PNG encoding (0% idle CPU!).
+                    if let Some(cur_seq) = os_clipboard_change_count() {
+                        if last_seq == Some(cur_seq) {
+                            continue;
+                        }
+                        last_seq = Some(cur_seq);
                     }
 
                     if cb.is_none() {
                         cb = Clipboard::new().ok();
                     }
 
-                    let Some(snapshot) = read_snapshot(cb.as_mut(), &opts) else {
+                    let prev_hash = *last_observed.lock();
+                    let Some(snapshot) = read_snapshot(cb.as_mut(), &opts, prev_hash) else {
                         continue;
                     };
                     let snap_hash = snapshot.hash();
 
-                    {
-                        let last = *last_observed.lock();
-                        if last == Some(snap_hash) {
-                            continue;
-                        }
+                    if prev_hash == Some(snap_hash) {
+                        continue;
                     }
 
                     // Check remote echo suppression window.
@@ -286,13 +295,37 @@ fn hash_file_paths(paths: &[PathBuf]) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn read_snapshot(cb: Option<&mut Clipboard>, opts: &ClipboardOptions) -> Option<LocalClipboardItem> {
+/// Fast O(1) OS-native clipboard generation counter so idle polling does ZERO allocations
+/// and ZERO PNG re-encoding when the clipboard has not changed.
+fn os_clipboard_change_count() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        Some(win_clipboard::sequence_number())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac_clipboard::change_count()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn read_snapshot(
+    cb: Option<&mut Clipboard>,
+    opts: &ClipboardOptions,
+    last_hash: Option<[u8; 32]>,
+) -> Option<LocalClipboardItem> {
     // 1. Check copied OS files first (Windows CF_HDROP).
     #[cfg(windows)]
     if opts.sync_files {
         if let Ok(paths) = win_clipboard::get_file_list() {
             if !paths.is_empty() {
                 let hash = hash_file_paths(&paths);
+                if last_hash == Some(hash) {
+                    return None;
+                }
                 return Some(LocalClipboardItem::Files { paths, hash });
             }
         }
@@ -300,23 +333,32 @@ fn read_snapshot(cb: Option<&mut Clipboard>, opts: &ClipboardOptions) -> Option<
 
     let cb = cb?;
 
-    // 2. Check text clipboard.
+    // 2. Check text clipboard (skip abnormally giant > 2 MB blobs to prevent OOM).
     if opts.sync_text {
         if let Ok(text) = cb.get_text() {
-            if !text.is_empty() {
+            if !text.is_empty() && text.len() <= 2 * 1024 * 1024 {
                 let hash = sha256_bytes(text.as_bytes());
+                if last_hash == Some(hash) {
+                    return None;
+                }
                 return Some(LocalClipboardItem::Text { text, hash });
             }
         }
     }
 
-    // 3. Check image clipboard.
+    // 3. Check image clipboard: compute hash BEFORE expensive PNG encoding so duplicate
+    //    screenshots never waste CPU or RAM!
     if opts.sync_image {
         if let Ok(img) = cb.get_image() {
             let width = img.width as u32;
             let height = img.height as u32;
-            if width > 0 && height > 0 {
+            // Safety guard against huge raw bitmaps (> 64 MB uncompressed RGBA).
+            let raw_len = img.bytes.len();
+            if width > 0 && height > 0 && raw_len <= 64 * 1024 * 1024 {
                 let raw_hash = hash_rgba(width, height, &img.bytes);
+                if last_hash == Some(raw_hash) {
+                    return None;
+                }
                 if let Some(rgba) =
                     ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, img.bytes.into_owned())
                 {
@@ -349,15 +391,19 @@ mod win_clipboard {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
     use std::ptr::{copy_nonoverlapping, null_mut};
-    use windows_sys::Win32::Foundation::{HANDLE, POINT};
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, POINT};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-        OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
     const CF_HDROP_FMT: u32 = 15;
+
+    pub fn sequence_number() -> u64 {
+        unsafe { GetClipboardSequenceNumber() as u64 }
+    }
 
     pub fn get_file_list() -> Result<Vec<PathBuf>, ClipboardError> {
         unsafe {
@@ -407,6 +453,7 @@ mod win_clipboard {
             }
             let ptr = GlobalLock(hglobal) as *mut u8;
             if ptr.is_null() {
+                GlobalFree(hglobal);
                 return Err(ClipboardError::Unavailable("GlobalLock failed".into()));
             }
 
@@ -425,12 +472,14 @@ mod win_clipboard {
             GlobalUnlock(hglobal);
 
             if OpenClipboard(null_mut()) == 0 {
+                GlobalFree(hglobal);
                 return Err(ClipboardError::Unavailable("OpenClipboard failed".into()));
             }
             EmptyClipboard();
             let ok = SetClipboardData(CF_HDROP_FMT, hglobal as HANDLE);
             CloseClipboard();
             if ok.is_null() {
+                GlobalFree(hglobal);
                 return Err(ClipboardError::Unavailable("SetClipboardData(CF_HDROP) failed".into()));
             }
             Ok(())
@@ -441,8 +490,41 @@ mod win_clipboard {
 #[cfg(target_os = "macos")]
 mod mac_clipboard {
     use super::ClipboardError;
+    use std::ffi::{c_char, c_void};
     use std::path::PathBuf;
     use std::process::Command;
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    /// Zero-allocation O(1) macOS `[[NSPasteboard generalPasteboard] changeCount]`.
+    pub fn change_count() -> Option<u64> {
+        unsafe {
+            let cls = objc_getClass(b"NSPasteboard\0".as_ptr() as *const c_char);
+            if cls.is_null() {
+                return None;
+            }
+            let sel_gen = sel_registerName(b"generalPasteboard\0".as_ptr() as *const c_char);
+            let msg0_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let pb = msg0_ptr(cls, sel_gen);
+            if pb.is_null() {
+                return None;
+            }
+            let sel_cc = sel_registerName(b"changeCount\0".as_ptr() as *const c_char);
+            let msg0_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+                std::mem::transmute(objc_msgSend as *const ());
+            let count = msg0_isize(pb, sel_cc);
+            Some(count as u64)
+        }
+    }
 
     const SET_FILES_APPLESCRIPT: &str = r#"
 use framework "AppKit"
