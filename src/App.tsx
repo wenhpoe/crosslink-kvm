@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -45,6 +45,7 @@ import { SettingsTab } from "./components/SettingsTab";
 import { PeerControlModal } from "./components/PeerControlModal";
 import { SpotlightCard } from "./components/SpotlightCard";
 import { PinKeycaps } from "./components/PinKeycaps";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { useAutoUpdater } from "./hooks/useAutoUpdater";
 
 type TabKey = "topology" | "clipboard" | "settings";
@@ -73,6 +74,13 @@ export const App: React.FC = () => {
   const [repairingPerms, setRepairingPerms] = useState(false);
   const [busyTool, setBusyTool] = useState<string | null>(null);
   const [liveAudioVols, setLiveAudioVols] = useState<Record<string, number>>({});
+  const bodyRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+  }, [activeTab]);
 
   const handleRepairMacAccessibility = async (forceResign = true) => {
     setErrorMsg(null);
@@ -720,34 +728,18 @@ export const App: React.FC = () => {
               title={theme === "light" ? "切换深色钛灰模式" : "切换浅色暖铝模式"}
               onClick={handleToggleTheme}
             >
-              <AnimatePresence mode="wait" initial={false}>
-                <motion.span
-                  key={theme}
-                  initial={{ opacity: 0, rotate: -65, scale: 0.7 }}
-                  animate={{ opacity: 1, rotate: 0, scale: 1 }}
-                  exit={{ opacity: 0, rotate: 65, scale: 0.7 }}
-                  transition={{ duration: 0.2 }}
-                  style={{ display: "inline-flex" }}
-                >
-                  {theme === "light" ? <Moon size={14} /> : <Sun size={14} color="#f25729" />}
-                </motion.span>
-              </AnimatePresence>
+              <span key={theme} className="theme-icon-swap" style={{ display: "inline-flex" }}>
+                {theme === "light" ? <Moon size={14} /> : <Sun size={14} color="#f25729" />}
+              </span>
             </button>
           </div>
         </header>
 
-        {/* Scrollable Bento Console Body */}
-        <main className="console-body">
-          <AnimatePresence mode="wait">
+        {/* Scrollable Bento Console Body (zero AnimatePresence mode="wait" deadlock on macOS WKWebView) */}
+        <main className="console-body" ref={bodyRef}>
+          <ErrorBoundary scope={activeTab.toUpperCase()} resetKey={activeTab}>
             {activeTab === "topology" && (
-              <motion.div
-                key="view-topology"
-                className="bento-container"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-              >
+              <div key="view-topology" className="bento-container tab-stage">
                 {(!snapshot.diagnostics.inject_ready || !snapshot.diagnostics.capture_ready) && (
                   <div
                     className="warn-callout"
@@ -1321,18 +1313,11 @@ export const App: React.FC = () => {
                     </div>
                   </SpotlightCard>
                 </div>
-              </motion.div>
+              </div>
             )}
 
             {activeTab === "clipboard" && (
-              <motion.div
-                key="view-clipboard"
-                className="bento-container"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-              >
+              <div key="view-clipboard" className="bento-container tab-stage">
                 <ClipboardTransfersTab
                   snapshot={snapshot}
                   onUpdateConfig={(cfg: AppConfig) =>
@@ -1358,17 +1343,11 @@ export const App: React.FC = () => {
                     runAction(() => invoke("clear_vault_unpinned"))
                   }
                 />
-              </motion.div>
+              </div>
             )}
 
             {activeTab === "settings" && (
-              <motion.div
-                key="view-settings"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-              >
+              <div key="view-settings" className="tab-stage">
                 <SettingsTab
                   snapshot={snapshot}
                   theme={theme}
@@ -1381,9 +1360,9 @@ export const App: React.FC = () => {
                     runAction(() => invoke("update_config", { config: cfg }))
                   }
                 />
-              </motion.div>
+              </div>
             )}
-          </AnimatePresence>
+          </ErrorBoundary>
         </main>
       </div>
     </>

@@ -333,12 +333,7 @@ export const TopologyCanvas: React.FC<Props> = ({
   const isInteracting = Boolean(drag?.moved || selectedId);
 
   return (
-    <motion.section
-      initial={{ opacity: 0, y: 12 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.36, ease: [0.22, 1, 0.36, 1] }}
-      className="oled-chassis-frame"
-    >
+    <section className="oled-chassis-frame panel-enter">
       <div className="oled-bezel-bar">
         <div>
           <div className="panel-eyebrow">SPATIAL MATRIX // 5×3 DISPLAY BAY</div>
@@ -518,7 +513,6 @@ export const TopologyCanvas: React.FC<Props> = ({
                   {dev ? (
                     <motion.div
                       layout
-                      layoutId={`oled-dev-${dev.device_id}`}
                       transition={{ type: "spring", stiffness: 400, damping: 30 }}
                       style={{
                         width: "100%",
@@ -775,6 +769,6 @@ export const TopologyCanvas: React.FC<Props> = ({
           </div>
         </div>
       )}
-    </motion.section>
+    </section>
   );
 };

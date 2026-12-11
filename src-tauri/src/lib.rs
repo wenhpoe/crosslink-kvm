@@ -130,12 +130,19 @@ async fn open_local_path(app: AppHandle, path: String) -> Result<(), String> {
 #[tauri::command]
 fn set_window_theme(app: AppHandle, theme: String) {
     if let Some(window) = app.get_webview_window("main") {
-        let target = if theme == "dark" {
+        let is_dark = theme == "dark";
+        let target = if is_dark {
             tauri::Theme::Dark
         } else {
             tauri::Theme::Light
         };
+        let bg = if is_dark {
+            Color(21, 22, 26, 255)
+        } else {
+            Color(232, 229, 222, 255)
+        };
         let _ = window.set_theme(Some(target));
+        let _ = window.set_background_color(Some(bg));
     }
 }
 
@@ -695,12 +702,19 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("main") {
                 let saved_theme = engine_setup.saved_theme();
-                let target = if saved_theme == "dark" {
+                let is_dark = saved_theme == "dark";
+                let target = if is_dark {
                     tauri::Theme::Dark
                 } else {
                     tauri::Theme::Light
                 };
+                let bg = if is_dark {
+                    Color(21, 22, 26, 255)
+                } else {
+                    Color(232, 229, 222, 255)
+                };
                 let _ = window.set_theme(Some(target));
+                let _ = window.set_background_color(Some(bg));
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();

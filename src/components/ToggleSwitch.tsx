@@ -1,5 +1,4 @@
 import React from "react";
-import { motion } from "framer-motion";
 
 interface ToggleSwitchProps {
   checked: boolean;
@@ -21,13 +20,12 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
       className={`machined-toggle ${checked ? "checked" : ""}`}
       onClick={() => onChange(!checked)}
     >
-      <motion.span
+      <span
         className="machined-thumb"
-        animate={{ x: checked ? 22 : 0 }}
-        transition={{ type: "spring", stiffness: 520, damping: 30 }}
+        style={{ transform: checked ? "translateX(22px)" : "translateX(0px)" }}
       >
         <span className="machined-thumb-led" />
-      </motion.span>
+      </span>
     </button>
   );
 };

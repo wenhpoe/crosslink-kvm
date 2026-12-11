@@ -37,17 +37,30 @@ export const SettingsTab: React.FC<Props> = ({
   onSaveConfig,
 }) => {
   const [draft, setDraft] = useState<AppConfig>(snapshot.config);
+  const [dirty, setDirty] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
+  const configSig = JSON.stringify(snapshot.config);
   useEffect(() => {
-    setDraft(snapshot.config);
-  }, [snapshot.config]);
+    if (!dirty) {
+      setDraft(snapshot.config);
+    }
+  }, [configSig, dirty]);
+
+  const updateDraft = (next: AppConfig) => {
+    setDirty(true);
+    setDraft(next);
+  };
 
   const handleSave = () => {
+    setDirty(false);
     onSaveConfig(draft);
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 1800);
   };
+
+  const warnings = snapshot.diagnostics?.warnings ?? [];
+  const logs = snapshot.logs ?? [];
 
   return (
     <div className="bento-container">
@@ -72,11 +85,11 @@ export const SettingsTab: React.FC<Props> = ({
               <input
                 className="recess-input"
                 value={draft.device_name}
-                onChange={(e) => setDraft({ ...draft, device_name: e.target.value })}
+                onChange={(e) => updateDraft({ ...draft, device_name: e.target.value })}
               />
             </div>
             <div className="field">
-              <label>主控监听端口 (TCP)</label>
+              <label>主控监听端口 (TCP/UDP)</label>
               <input
                 className="recess-input mono"
                 type="number"
@@ -84,7 +97,7 @@ export const SettingsTab: React.FC<Props> = ({
                 max={65535}
                 value={draft.port}
                 onChange={(e) =>
-                  setDraft({ ...draft, port: Number(e.target.value) || 24800 })
+                  updateDraft({ ...draft, port: Number(e.target.value) || 24800 })
                 }
               />
             </div>
@@ -97,7 +110,7 @@ export const SettingsTab: React.FC<Props> = ({
                 max={500}
                 value={draft.edge_switch_delay_ms}
                 onChange={(e) =>
-                  setDraft({ ...draft, edge_switch_delay_ms: Number(e.target.value) || 0 })
+                  updateDraft({ ...draft, edge_switch_delay_ms: Number(e.target.value) || 0 })
                 }
               />
             </div>
@@ -110,7 +123,7 @@ export const SettingsTab: React.FC<Props> = ({
                 max={200}
                 value={draft.corner_dead_zone_px}
                 onChange={(e) =>
-                  setDraft({ ...draft, corner_dead_zone_px: Number(e.target.value) || 0 })
+                  updateDraft({ ...draft, corner_dead_zone_px: Number(e.target.value) || 0 })
                 }
               />
             </div>
@@ -123,7 +136,7 @@ export const SettingsTab: React.FC<Props> = ({
                 max={200}
                 value={draft.edge_barrier_threshold_px}
                 onChange={(e) =>
-                  setDraft({
+                  updateDraft({
                     ...draft,
                     edge_barrier_threshold_px: Math.max(0, Number(e.target.value) || 0),
                   })
@@ -136,7 +149,7 @@ export const SettingsTab: React.FC<Props> = ({
                 className="styled-select"
                 value={draft.edge_modifier_gate}
                 onChange={(e) =>
-                  setDraft({
+                  updateDraft({
                     ...draft,
                     edge_modifier_gate: e.target.value as EdgeModifierGate,
                   })
@@ -153,7 +166,7 @@ export const SettingsTab: React.FC<Props> = ({
               <input
                 className="recess-input mono"
                 value={draft.receive_dir}
-                onChange={(e) => setDraft({ ...draft, receive_dir: e.target.value })}
+                onChange={(e) => updateDraft({ ...draft, receive_dir: e.target.value })}
               />
             </div>
           </div>
@@ -200,7 +213,7 @@ export const SettingsTab: React.FC<Props> = ({
               <ToggleSwitch
                 checked={draft.fullscreen_guard_enabled}
                 ariaLabel="全屏应用自动防护"
-                onChange={(next) => setDraft({ ...draft, fullscreen_guard_enabled: next })}
+                onChange={(next) => updateDraft({ ...draft, fullscreen_guard_enabled: next })}
               />
             </div>
 
@@ -214,7 +227,7 @@ export const SettingsTab: React.FC<Props> = ({
               <ToggleSwitch
                 checked={draft.overlay_effects_enabled}
                 ariaLabel="跨屏光学与声呐特效"
-                onChange={(next) => setDraft({ ...draft, overlay_effects_enabled: next })}
+                onChange={(next) => updateDraft({ ...draft, overlay_effects_enabled: next })}
               />
             </div>
 
@@ -228,7 +241,7 @@ export const SettingsTab: React.FC<Props> = ({
               <ToggleSwitch
                 checked={draft.swap_ctrl_meta_for_macos}
                 ariaLabel="互换 Ctrl 与 Cmd"
-                onChange={(next) => setDraft({ ...draft, swap_ctrl_meta_for_macos: next })}
+                onChange={(next) => updateDraft({ ...draft, swap_ctrl_meta_for_macos: next })}
               />
             </div>
 
@@ -242,7 +255,7 @@ export const SettingsTab: React.FC<Props> = ({
               <ToggleSwitch
                 checked={draft.minimize_to_tray_on_close}
                 ariaLabel="最小化到托盘"
-                onChange={(next) => setDraft({ ...draft, minimize_to_tray_on_close: next })}
+                onChange={(next) => updateDraft({ ...draft, minimize_to_tray_on_close: next })}
               />
             </div>
           </div>
@@ -342,7 +355,8 @@ export const SettingsTab: React.FC<Props> = ({
               <div className="tactile-row">
                 <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>运行平台</span>
                 <span className="mono" style={{ fontWeight: 650 }}>
-                  {snapshot.diagnostics.os.toUpperCase()} · {snapshot.diagnostics.display_server}
+                  {(snapshot.diagnostics?.os ?? "unknown").toUpperCase()} ·{" "}
+                  {snapshot.diagnostics?.display_server ?? "Native"}
                 </span>
               </div>
               <div className="tactile-row">
@@ -367,9 +381,9 @@ export const SettingsTab: React.FC<Props> = ({
               </div>
             </div>
 
-            {snapshot.diagnostics.warnings.length > 0 ? (
+            {warnings.length > 0 ? (
               <div className="list-stack">
-                {snapshot.diagnostics.warnings.map((w, i) => (
+                {warnings.map((w, i) => (
                   <div key={i} className="warn-callout">
                     <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
                     <span>{w}</span>
@@ -449,13 +463,13 @@ export const SettingsTab: React.FC<Props> = ({
                 <div className="panel-eyebrow">ENGINE TELEMETRY</div>
                 <h2 className="panel-title">实时运行日志</h2>
               </div>
-              <span className="tag-chip">{snapshot.logs.length} 条</span>
+              <span className="tag-chip">{logs.length} 条</span>
             </div>
             <div className="oled-log">
-              {snapshot.logs.length === 0 ? (
+              {logs.length === 0 ? (
                 <div style={{ color: "#71717a" }}>暂无运行日志</div>
               ) : (
-                snapshot.logs
+                logs
                   .slice()
                   .reverse()
                   .map((log, i) => (

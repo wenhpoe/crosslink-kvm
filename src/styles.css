@@ -88,14 +88,14 @@ html[data-transparent-window="true"] #root {
     linear-gradient(180deg, #edeae3 0%, #e4e0d7 100%);
 }
 
+/* Subtle pure-CSS anodized micro-grain (no SVG feTurbulence / mix-blend-mode, which corrupts macOS WKWebView GPU tiles!) */
 .chassis-grain {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 1;
-  opacity: 0.045;
-  mix-blend-mode: multiply;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 220 220' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-image: radial-gradient(rgba(23, 23, 21, 0.032) 0.75px, transparent 0.75px);
+  background-size: 6px 6px;
 }
 
 /* ============================================================
@@ -104,6 +104,7 @@ html[data-transparent-window="true"] #root {
 .console-shell {
   position: relative;
   z-index: 2;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -118,10 +119,13 @@ html[data-transparent-window="true"] #root {
   align-items: center;
   gap: 16px;
   border-bottom: 1px solid var(--hairline);
-  background: rgba(237, 234, 227, 0.72);
-  backdrop-filter: blur(18px);
+  background: rgba(237, 234, 227, 0.86);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
   box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.55);
   flex-shrink: 0;
+  position: relative;
+  z-index: 5;
 }
 
 .brand-stamp {
@@ -307,8 +311,86 @@ html[data-transparent-window="true"] #root {
    ============================================================ */
 .console-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 20px 24px 28px;
+  position: relative;
+  z-index: 2;
+}
+
+/* Pure-CSS deterministic tab & panel entrances (100% immune to WKWebView / Framer Motion mode="wait" black-screen lockups) */
+.tab-stage {
+  animation: tabStageIn 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes tabStageIn {
+  from {
+    opacity: 0.01;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.panel-enter {
+  animation: panelEnterIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes panelEnterIn {
+  from {
+    opacity: 0.01;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.pin-digit-flip {
+  display: inline-block;
+  animation: pinFlipIn 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes pinFlipIn {
+  from {
+    opacity: 0.2;
+    transform: rotateX(-75deg) translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: rotateX(0deg) translateY(0);
+  }
+}
+
+.theme-icon-swap {
+  animation: themeIconPop 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes themeIconPop {
+  from {
+    opacity: 0.2;
+    transform: rotate(-45deg) scale(0.75);
+  }
+  to {
+    opacity: 1;
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+.drop-badge-float {
+  animation: dropBadgeFloat 3s ease-in-out infinite;
+}
+
+@keyframes dropBadgeFloat {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
 }
 
 .bento-container {
@@ -953,6 +1035,7 @@ html[data-transparent-window="true"] #root {
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.28), inset 0 1px 0 #ffffff;
   display: grid;
   place-items: center;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .machined-thumb-led {
@@ -1323,12 +1406,11 @@ html[data-transparent-window="true"] #root {
 }
 
 :root[data-theme="dark"] .chassis-grain {
-  opacity: 0.032;
-  mix-blend-mode: overlay;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.032) 0.75px, transparent 0.75px);
 }
 
 :root[data-theme="dark"] .instrument-header {
-  background: rgba(21, 22, 26, 0.78);
+  background: rgba(21, 22, 26, 0.88);
   border-bottom-color: rgba(255, 255, 255, 0.075);
   box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.45);
 }

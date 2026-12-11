@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { motion } from "framer-motion";
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -55,19 +54,22 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
   const [vaultQuery, setVaultQuery] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const cfg = snapshot.config;
+  const peers = snapshot.peers ?? [];
+  const transfers = snapshot.transfers ?? [];
+  const vaultItems = snapshot.vault_items ?? [];
 
   const filteredVault = useMemo(() => {
     const q = vaultQuery.trim().toLowerCase();
-    const list = snapshot.vault_items.filter((item) => {
+    const list = vaultItems.filter((item) => {
       if (!q) return true;
       return (
-        item.summary.toLowerCase().includes(q) ||
+        (item.summary ?? "").toLowerCase().includes(q) ||
         (item.full_text && item.full_text.toLowerCase().includes(q)) ||
-        item.source_device.toLowerCase().includes(q)
+        (item.source_device ?? "").toLowerCase().includes(q)
       );
     });
     return list.sort((a, b) => Number(b.pinned) - Number(a.pinned));
-  }, [snapshot.vault_items, vaultQuery]);
+  }, [vaultItems, vaultQuery]);
 
   const handleCopyItem = (id: string) => {
     onCopyVaultItem(id);
@@ -78,7 +80,7 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
   };
 
   const canSend =
-    (snapshot.role === "host" && snapshot.peers.length > 0) ||
+    (snapshot.role === "host" && peers.length > 0) ||
     (snapshot.role === "client" && snapshot.client_connected_host !== null);
 
   return (
@@ -99,13 +101,9 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
         </div>
 
         <div className="drop-bay">
-          <motion.div
-            className="drop-badge-icon"
-            animate={{ y: [0, -4, 0] }}
-            transition={{ duration: 3, repeat: Infinity, ease: "easeInOut" }}
-          >
+          <div className="drop-badge-icon drop-badge-float">
             <FileUp size={22} />
-          </motion.div>
+          </div>
           <div style={{ fontWeight: 700, fontSize: 14, color: "var(--ink-primary)" }}>
             {canSend
               ? "选择本地文件发送，或直接拖入窗口"
@@ -116,13 +114,13 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
             className="input-row"
             style={{ maxWidth: 420, width: "100%", justifyContent: "center" }}
           >
-            {snapshot.role === "host" && snapshot.peers.length > 0 && (
+            {snapshot.role === "host" && peers.length > 0 && (
               <select
                 className="styled-select"
-                value={selectedPeer || snapshot.peers[0].device_id}
+                value={selectedPeer || peers[0].device_id}
                 onChange={(e) => setSelectedPeer(e.target.value)}
               >
-                {snapshot.peers.map((p) => (
+                {peers.map((p) => (
                   <option key={p.device_id} value={p.device_id}>
                     目标 · {p.device_name}
                   </option>
@@ -135,7 +133,7 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
               onClick={() =>
                 onPickAndSendFiles(
                   snapshot.role === "host"
-                    ? selectedPeer || snapshot.peers[0]?.device_id || null
+                    ? selectedPeer || peers[0]?.device_id || null
                     : null
                 )
               }
@@ -149,9 +147,9 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
           </div>
         </div>
 
-        {snapshot.transfers.length > 0 && (
+        {transfers.length > 0 && (
           <div className="list-stack" style={{ marginTop: 16 }}>
-            {snapshot.transfers.map((tr) => {
+            {transfers.map((tr) => {
               const pct =
                 tr.total_bytes > 0
                   ? Math.min(100, Math.round((tr.transferred_bytes / tr.total_bytes) * 100))
@@ -159,10 +157,8 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
                   ? 100
                   : 0;
               return (
-                <motion.div
+                <div
                   key={tr.transfer_id}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
                   className="tactile-row"
                   style={{ flexDirection: "column", alignItems: "stretch" }}
                 >
@@ -239,7 +235,7 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
                   <div className="meter-track">
                     <div className="meter-fill" style={{ width: `${pct}%` }} />
                   </div>
-                </motion.div>
+                </div>
               );
             })}
           </div>
@@ -316,9 +312,9 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
             }}
           >
             <div className="panel-eyebrow" style={{ margin: 0 }}>
-              UNIFIED VAULT HISTORY ({filteredVault.length}/{snapshot.vault_items.length})
+              UNIFIED VAULT HISTORY ({filteredVault.length}/{vaultItems.length})
             </div>
-            {snapshot.vault_items.length > 0 && (
+            {vaultItems.length > 0 && (
               <button
                 className="key-btn key-btn-sm"
                 style={{ padding: "3px 8px", fontSize: 11 }}
@@ -352,18 +348,15 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
 
           {filteredVault.length === 0 ? (
             <div style={{ color: "var(--ink-muted)", fontSize: 12, padding: "10px 0" }}>
-              {snapshot.vault_items.length === 0
+              {vaultItems.length === 0
                 ? "暂无剪贴板时光机记录，复制任意文字、截图或文件后将自动归档于此。"
                 : "没有匹配当前关键词的剪贴板记录。"}
             </div>
           ) : (
             <div className="list-stack" style={{ maxHeight: 330, overflowY: "auto", paddingRight: 2 }}>
-              {filteredVault.map((item, idx) => (
-                <motion.div
+              {filteredVault.map((item) => (
+                <div
                   key={item.id}
-                  initial={{ opacity: 0, x: -6 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  transition={{ delay: Math.min(idx * 0.02, 0.2) }}
                   className="tactile-row"
                   style={{
                     cursor: "pointer",
@@ -446,7 +439,7 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
                       <Trash2 size={12} />
                     </button>
                   </div>
-                </motion.div>
+                </div>
               ))}
             </div>
           )}

@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { OverlayWindow } from "./windows/OverlayWindow";
 import { VaultPopupWindow } from "./windows/VaultPopupWindow";
 import { PipWindow } from "./windows/PipWindow";
@@ -14,7 +15,11 @@ const RootView: React.FC = () => {
   if (hash.startsWith("#vault")) return <VaultPopupWindow />;
   if (hash.startsWith("#pip")) return <PipWindow />;
   if (hash.startsWith("#sidecar")) return <SidecarWindow />;
-  return <App />;
+  return (
+    <ErrorBoundary scope="CONSOLE">
+      <App />
+    </ErrorBoundary>
+  );
 };
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
