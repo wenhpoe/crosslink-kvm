@@ -1,9 +1,11 @@
 use crate::{
-    edge_entry_coords, maybe_swap_key, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
+    decode_file_uri_to_path, desktop_drop_target, edge_entry_coords, maybe_swap_key,
+    shorten_display_path, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
     InputInjector, ModifierState, PlatformDiagnostics,
 };
 use crosslink_protocol::{
-    Edge, HandoffKind, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind, ScreenInfo,
+    DropTargetInfo, DropTargetKind, Edge, HandoffKind, InputEvent, KeyCode, MonitorRect,
+    MouseButton, OsKind, ScreenInfo,
 };
 use libc::c_void;
 use parking_lot::Mutex;
@@ -13,7 +15,7 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::debug;
@@ -51,6 +53,11 @@ type CFDataRef = *const c_void;
 type CFURLRef = *const c_void;
 type PasteboardRef = *mut c_void;
 type PasteboardItemID = *mut c_void;
+type AXUIElementRef = *mut c_void;
+type AXValueRef = *const c_void;
+
+const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
+const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 
 type CGEventTapCallBack = unsafe extern "C" fn(
     proxy: CGEventTapProxy,
@@ -120,6 +127,9 @@ extern "C" {
     static kCGWindowBounds: CFStringRef;
     static kCGWindowAlpha: CFStringRef;
     static kCGWindowOwnerPID: CFStringRef;
+    static kCGWindowOwnerName: CFStringRef;
+    static kCGWindowName: CFStringRef;
+    static kCGWindowNumber: CFStringRef;
 
     fn CGMainDisplayID() -> u32;
     fn CGGetActiveDisplayList(
@@ -211,6 +221,17 @@ extern "C" {
         encoding: u32,
         is_external_representation: bool,
     ) -> CFStringRef;
+    fn CFStringGetCString(
+        the_string: CFStringRef,
+        buffer: *mut u8,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> bool;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFURLGetTypeID() -> usize;
+    fn CFURLGetString(an_url: CFURLRef) -> CFStringRef;
     fn CFDataGetLength(data: CFDataRef) -> isize;
     fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
     fn CFURLCreateWithBytes(
@@ -238,6 +259,19 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: *mut *const c_void,
+    ) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: *const c_void,
+    ) -> i32;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+    fn AXValueGetValue(value: AXValueRef, value_type: u32, value_ptr: *mut c_void) -> bool;
     fn PasteboardCreate(in_name: CFStringRef, out_pasteboard: *mut PasteboardRef) -> i32;
     fn PasteboardSynchronize(in_pasteboard: PasteboardRef) -> u32;
     fn PasteboardGetItemCount(in_pasteboard: PasteboardRef, out_item_count: *mut usize) -> i32;
@@ -398,83 +432,563 @@ pub fn check_diagnostics() -> PlatformDiagnostics {
     }
 }
 
-/// Detect whether the cursor is directly over the macOS Desktop (not covered by any normal
-/// layer-0 application window) using zero-permission CoreGraphics window list queries.
-pub fn is_cursor_over_desktop() -> bool {
-    unsafe {
-        let cur = MacInjector::current_cursor_pos();
-        let list = CGWindowListCopyWindowInfo(
-            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-            0,
-        );
-        if list.is_null() {
-            return false;
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
+
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const libc::c_char) -> *mut c_void;
+    fn sel_registerName(name: *const libc::c_char) -> *mut c_void;
+    fn objc_msgSend();
+}
+
+#[derive(Clone, Debug)]
+struct HitWindowInfo {
+    owner_pid: i32,
+    window_id: i32,
+    owner_name: String,
+    window_name: String,
+    bounds: CGRect,
+}
+
+struct FinderDirCache {
+    window_id: i32,
+    window_name: String,
+    at: Instant,
+    path: Option<PathBuf>,
+    applescript_denied: bool,
+}
+
+static FINDER_DIR_CACHE: OnceLock<Mutex<Option<FinderDirCache>>> = OnceLock::new();
+
+unsafe fn cf_str_create(s: &str) -> CFStringRef {
+    CFStringCreateWithBytes(
+        null(),
+        s.as_ptr(),
+        s.len() as isize,
+        K_CF_STRING_ENCODING_UTF8,
+        false,
+    )
+}
+
+unsafe fn cf_str_to_rust(cf: *const c_void) -> Option<String> {
+    if cf.is_null() || CFGetTypeID(cf) != CFStringGetTypeID() {
+        return None;
+    }
+    let mut buf = [0u8; 4096];
+    if CFStringGetCString(
+        cf as CFStringRef,
+        buf.as_mut_ptr(),
+        buf.len() as isize,
+        K_CF_STRING_ENCODING_UTF8,
+    ) {
+        if let Ok(cstr) = CStr::from_bytes_until_nul(&buf) {
+            return cstr.to_str().ok().map(|s| s.to_string());
         }
-        let count = CFArrayGetCount(list);
-        let mut covered = false;
-        for i in 0..count {
-            let dict = CFArrayGetValueAtIndex(list, i) as CFDictionaryRef;
-            if dict.is_null() {
-                continue;
-            }
-            let layer_val = CFDictionaryGetValue(dict, kCGWindowLayer);
-            if layer_val.is_null() {
-                continue;
-            }
-            let mut layer: i32 = -1;
-            if !CFNumberGetValue(
-                layer_val,
+    }
+    None
+}
+
+unsafe fn find_topmost_window_at(pt: CGPoint) -> Option<HitWindowInfo> {
+    let self_pid = std::process::id() as i32;
+    let list = CGWindowListCopyWindowInfo(
+        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        0,
+    );
+    if list.is_null() {
+        return None;
+    }
+    let count = CFArrayGetCount(list);
+    let mut found: Option<HitWindowInfo> = None;
+
+    for i in 0..count {
+        let dict = CFArrayGetValueAtIndex(list, i) as CFDictionaryRef;
+        if dict.is_null() {
+            continue;
+        }
+        let pid_val = CFDictionaryGetValue(dict, kCGWindowOwnerPID);
+        let mut pid: i32 = 0;
+        if !pid_val.is_null() {
+            let _ = CFNumberGetValue(
+                pid_val,
                 K_CF_NUMBER_SINT32_TYPE,
-                (&mut layer as *mut i32) as *mut c_void,
-            ) || layer != 0
+                (&mut pid as *mut i32) as *mut c_void,
+            );
+        }
+        // Skip CrossLink's own windows (including the transparent fullscreen Overlay HUD).
+        if pid == self_pid {
+            continue;
+        }
+
+        let layer_val = CFDictionaryGetValue(dict, kCGWindowLayer);
+        if layer_val.is_null() {
+            continue;
+        }
+        let mut layer: i32 = -1;
+        if !CFNumberGetValue(
+            layer_val,
+            K_CF_NUMBER_SINT32_TYPE,
+            (&mut layer as *mut i32) as *mut c_void,
+        ) || layer != 0
+        {
+            continue;
+        }
+
+        let alpha_val = CFDictionaryGetValue(dict, kCGWindowAlpha);
+        if !alpha_val.is_null() {
+            let mut alpha: f64 = 1.0;
+            if CFNumberGetValue(
+                alpha_val,
+                K_CF_NUMBER_FLOAT64_TYPE,
+                (&mut alpha as *mut f64) as *mut c_void,
+            ) && alpha <= 0.01
             {
                 continue;
-            }
-
-            let alpha_val = CFDictionaryGetValue(dict, kCGWindowAlpha);
-            if !alpha_val.is_null() {
-                let mut alpha: f64 = 1.0;
-                if CFNumberGetValue(
-                    alpha_val,
-                    K_CF_NUMBER_FLOAT64_TYPE,
-                    (&mut alpha as *mut f64) as *mut c_void,
-                ) && alpha <= 0.01
-                {
-                    continue;
-                }
-            }
-
-            let bounds_dict = CFDictionaryGetValue(dict, kCGWindowBounds) as CFDictionaryRef;
-            if bounds_dict.is_null() {
-                continue;
-            }
-            let mut rect = CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize {
-                    width: 0.0,
-                    height: 0.0,
-                },
-            };
-            if CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect)
-                && rect.size.width > 1.0
-                && rect.size.height > 1.0
-                && cur.x >= rect.origin.x
-                && cur.x <= rect.origin.x + rect.size.width
-                && cur.y >= rect.origin.y
-                && cur.y <= rect.origin.y + rect.size.height
-            {
-                covered = true;
-                break;
             }
         }
-        CFRelease(list);
-        !covered
+
+        let bounds_dict = CFDictionaryGetValue(dict, kCGWindowBounds) as CFDictionaryRef;
+        if bounds_dict.is_null() {
+            continue;
+        }
+        let mut rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        if !CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect)
+            || rect.size.width <= 1.0
+            || rect.size.height <= 1.0
+        {
+            continue;
+        }
+
+        if pt.x >= rect.origin.x
+            && pt.x <= rect.origin.x + rect.size.width
+            && pt.y >= rect.origin.y
+            && pt.y <= rect.origin.y + rect.size.height
+        {
+            let owner_name = cf_str_to_rust(CFDictionaryGetValue(dict, kCGWindowOwnerName))
+                .unwrap_or_default();
+            if matches!(
+                owner_name.as_str(),
+                "Window Server" | "Dock" | "Control Center" | "Notification Center"
+            ) {
+                continue;
+            }
+            let window_name =
+                cf_str_to_rust(CFDictionaryGetValue(dict, kCGWindowName)).unwrap_or_default();
+            let mut window_id: i32 = 0;
+            let num_val = CFDictionaryGetValue(dict, kCGWindowNumber);
+            if !num_val.is_null() {
+                let _ = CFNumberGetValue(
+                    num_val,
+                    K_CF_NUMBER_SINT32_TYPE,
+                    (&mut window_id as *mut i32) as *mut c_void,
+                );
+            }
+            found = Some(HitWindowInfo {
+                owner_pid: pid,
+                window_id,
+                owner_name,
+                window_name,
+                bounds: rect,
+            });
+            break;
+        }
+    }
+
+    CFRelease(list);
+    found
+}
+
+unsafe fn ax_copy_attr(elem: AXUIElementRef, attr_name: &str) -> *const c_void {
+    let key = cf_str_create(attr_name);
+    if key.is_null() {
+        return null();
+    }
+    let mut val: *const c_void = null();
+    let err = AXUIElementCopyAttributeValue(elem, key, &mut val);
+    CFRelease(key);
+    if err == 0 {
+        val
+    } else {
+        null()
     }
 }
 
+unsafe fn ax_value_to_path(val: *const c_void) -> Option<PathBuf> {
+    if val.is_null() {
+        return None;
+    }
+    if CFGetTypeID(val) == CFURLGetTypeID() {
+        let mut buf = [0u8; 4096];
+        if CFURLGetFileSystemRepresentation(
+            val as CFURLRef,
+            true,
+            buf.as_mut_ptr(),
+            buf.len() as isize,
+        ) {
+            if let Ok(cstr) = CStr::from_bytes_until_nul(&buf) {
+                if let Ok(s) = cstr.to_str() {
+                    return Some(PathBuf::from(s));
+                }
+            }
+        }
+        let sref = CFURLGetString(val as CFURLRef);
+        if let Some(s) = cf_str_to_rust(sref) {
+            return decode_file_uri_to_path(&s);
+        }
+        return None;
+    }
+    if let Some(s) = cf_str_to_rust(val) {
+        if let Some(p) = decode_file_uri_to_path(&s) {
+            return Some(p);
+        }
+        if s.starts_with('/') {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+unsafe fn find_matching_ax_window(
+    app_elem: AXUIElementRef,
+    hit: &HitWindowInfo,
+) -> Option<(AXUIElementRef, CFArrayRef)> {
+    let wins_val = ax_copy_attr(app_elem, "AXWindows");
+    if wins_val.is_null() || CFGetTypeID(wins_val) != CFArrayGetTypeID() {
+        if !wins_val.is_null() {
+            CFRelease(wins_val);
+        }
+        return None;
+    }
+    let count = CFArrayGetCount(wins_val as CFArrayRef);
+    let mut best_elem: AXUIElementRef = null_mut();
+    let mut best_score = f64::MAX;
+
+    for i in 0..count {
+        let win = CFArrayGetValueAtIndex(wins_val as CFArrayRef, i) as AXUIElementRef;
+        if win.is_null() {
+            continue;
+        }
+        let mut pos = CGPoint { x: 0.0, y: 0.0 };
+        let mut size = CGSize {
+            width: 0.0,
+            height: 0.0,
+        };
+        let pos_val = ax_copy_attr(win, "AXPosition");
+        let has_pos = if !pos_val.is_null() {
+            let ok = AXValueGetValue(
+                pos_val as AXValueRef,
+                K_AX_VALUE_CGPOINT_TYPE,
+                (&mut pos as *mut CGPoint) as *mut c_void,
+            );
+            CFRelease(pos_val);
+            ok
+        } else {
+            false
+        };
+        let size_val = ax_copy_attr(win, "AXSize");
+        let has_size = if !size_val.is_null() {
+            let ok = AXValueGetValue(
+                size_val as AXValueRef,
+                K_AX_VALUE_CGSIZE_TYPE,
+                (&mut size as *mut CGSize) as *mut c_void,
+            );
+            CFRelease(size_val);
+            ok
+        } else {
+            false
+        };
+
+        let mut score = 10_000.0;
+        if has_pos && has_size {
+            score = (pos.x - hit.bounds.origin.x).abs()
+                + (pos.y - hit.bounds.origin.y).abs()
+                + (size.width - hit.bounds.size.width).abs()
+                + (size.height - hit.bounds.size.height).abs();
+        }
+        if !hit.window_name.is_empty() {
+            let title_val = ax_copy_attr(win, "AXTitle");
+            if !title_val.is_null() {
+                if let Some(t) = cf_str_to_rust(title_val) {
+                    if t == hit.window_name {
+                        score -= 50.0;
+                    }
+                }
+                CFRelease(title_val);
+            }
+        }
+        if score < best_score {
+            best_score = score;
+            best_elem = win;
+        }
+    }
+
+    if !best_elem.is_null() {
+        Some((best_elem, wins_val as CFArrayRef))
+    } else {
+        CFRelease(wins_val);
+        None
+    }
+}
+
+unsafe fn ax_resolve_window_directory(hit: &HitWindowInfo) -> Option<PathBuf> {
+    if !AXIsProcessTrusted() || hit.owner_pid <= 0 {
+        return None;
+    }
+    let app_elem = AXUIElementCreateApplication(hit.owner_pid);
+    if app_elem.is_null() {
+        return None;
+    }
+
+    let mut resolved: Option<PathBuf> = None;
+    if let Some((win_elem, wins_arr)) = find_matching_ax_window(app_elem, hit) {
+        for attr in ["AXDocument", "AXURL"] {
+            let val = ax_copy_attr(win_elem, attr);
+            if !val.is_null() {
+                let candidate = ax_value_to_path(val);
+                CFRelease(val);
+                if let Some(p) = candidate {
+                    if p.is_dir() {
+                        resolved = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
+        CFRelease(wins_arr);
+    }
+
+    CFRelease(app_elem);
+    resolved
+}
+
+fn finder_applescript_dir_cached(hit: &HitWindowInfo, cur: CGPoint) -> Option<PathBuf> {
+    let cache = FINDER_DIR_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let g = cache.lock();
+        if let Some(ref c) = *g {
+            if c.applescript_denied {
+                return None;
+            }
+            if c.window_id == hit.window_id
+                && c.window_name == hit.window_name
+                && c.at.elapsed() < Duration::from_secs(2)
+            {
+                return c.path.clone();
+            }
+        }
+    }
+
+    let cx = cur.x.round() as i32;
+    let cy = cur.y.round() as i32;
+    let wid = hit.window_id;
+    let script = format!(
+        r#"
+tell application "Finder"
+    try
+        repeat with w in Finder windows
+            try
+                if (id of w) is {wid} then
+                    return POSIX path of (target of w as alias)
+                end if
+            end try
+        end repeat
+        repeat with w in Finder windows
+            try
+                set b to bounds of w
+                if (item 1 of b) <= {cx} and {cx} <= (item 3 of b) and (item 2 of b) <= {cy} and {cy} <= (item 4 of b) then
+                    return POSIX path of (target of w as alias)
+                end if
+            end try
+        end repeat
+        if (count of Finder windows) > 0 then
+            return POSIX path of (target of front Finder window as alias)
+        end if
+    end try
+end tell
+return ""
+"#
+    );
+
+    let out = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let denied = !out.status.success()
+        && (stderr.contains("-1743")
+            || stderr.contains("Not authorized")
+            || stderr.contains("not permitted"));
+
+    let path = if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            let trimmed = if s.len() > 1 {
+                s.trim_end_matches('/')
+            } else {
+                s.as_str()
+            };
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut g = cache.lock();
+    *g = Some(FinderDirCache {
+        window_id: hit.window_id,
+        window_name: hit.window_name.clone(),
+        at: Instant::now(),
+        path: path.clone(),
+        applescript_denied: denied,
+    });
+    path
+}
+
+fn is_macos_file_manager(owner_name: &str) -> bool {
+    matches!(
+        owner_name,
+        "Finder" | "访达" | "Path Finder" | "ForkLift" | "QSpace" | "QSpace Pro" | "Commander One" | "Marta"
+    )
+}
+
+/// Probe the exact macOS drop target under the cursor:
+/// Desktop (`~/Desktop`), open Finder/file-manager window directory (via zero-popup AXDocument
+/// + cached Finder AppleScript fallback), or another application window.
+pub fn probe_drop_target_at_cursor() -> DropTargetInfo {
+    let cur = MacInjector::current_cursor_pos();
+    let hit = unsafe { find_topmost_window_at(cur) };
+
+    let Some(hit) = hit else {
+        return desktop_drop_target("Finder");
+    };
+
+    // Finder's full-screen desktop icons surface occasionally appears with empty title.
+    if (hit.owner_name == "Finder" || hit.owner_name == "访达") && hit.window_name.is_empty() {
+        let main_rect = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        if hit.bounds.size.width >= main_rect.size.width - 4.0
+            && hit.bounds.size.height >= main_rect.size.height - 4.0
+        {
+            return desktop_drop_target("Finder");
+        }
+    }
+
+    if is_macos_file_manager(&hit.owner_name) {
+        let dir = unsafe { ax_resolve_window_directory(&hit) }.or_else(|| {
+            if hit.owner_name == "Finder" || hit.owner_name == "访达" {
+                finder_applescript_dir_cached(&hit, cur)
+            } else {
+                None
+            }
+        });
+        if let Some(dir) = dir {
+            return DropTargetInfo {
+                kind: DropTargetKind::Directory,
+                display_label: shorten_display_path(&dir),
+                directory_path: Some(dir.to_string_lossy().to_string()),
+                app_name: hit.owner_name,
+            };
+        }
+    }
+
+    let label = if !hit.owner_name.is_empty()
+        && !hit.window_name.is_empty()
+        && hit.window_name != hit.owner_name
+    {
+        let short_win: String = if hit.window_name.chars().count() > 18 {
+            format!("{}…", hit.window_name.chars().take(17).collect::<String>())
+        } else {
+            hit.window_name.clone()
+        };
+        format!("{} · {}", hit.owner_name, short_win)
+    } else if !hit.owner_name.is_empty() {
+        hit.owner_name.clone()
+    } else if !hit.window_name.is_empty() {
+        hit.window_name.clone()
+    } else {
+        "当前窗口".to_string()
+    };
+
+    DropTargetInfo {
+        kind: DropTargetKind::AppWindow,
+        directory_path: None,
+        display_label: label,
+        app_name: hit.owner_name,
+    }
+}
+
+/// Detect whether the cursor is directly over the macOS Desktop (not covered by any normal
+/// layer-0 application window) using zero-permission CoreGraphics window list queries.
+pub fn is_cursor_over_desktop() -> bool {
+    probe_drop_target_at_cursor().kind == DropTargetKind::Desktop
+}
+
+/// Bring the exact macOS application & window currently under the cursor to the front
+/// using `NSRunningApplication` + Accessibility `AXRaise`/`AXMain`, so Cmd+V lands inside
+/// the hovered window even if another app was previously active.
 pub fn focus_window_under_cursor() {
-    // On macOS, avoid synthetic clicks over arbitrary UI elements; the frontmost app
-    // or Finder window receives Cmd+V directly while Desktop drops copy directly to ~/Desktop.
+    let cur = MacInjector::current_cursor_pos();
+    unsafe {
+        let Some(hit) = find_topmost_window_at(cur) else {
+            return;
+        };
+        if hit.owner_pid <= 0 {
+            return;
+        }
+
+        // 1. Activate owning NSRunningApplication without stealing unrelated spaces unnecessarily.
+        let cls = objc_getClass(b"NSRunningApplication\0".as_ptr() as *const libc::c_char);
+        if !cls.is_null() {
+            let sel_by_pid = sel_registerName(
+                b"runningApplicationWithProcessIdentifier:\0".as_ptr() as *const libc::c_char,
+            );
+            let msg_by_pid: unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let running_app = msg_by_pid(cls, sel_by_pid, hit.owner_pid);
+            if !running_app.is_null() {
+                let sel_act =
+                    sel_registerName(b"activateWithOptions:\0".as_ptr() as *const libc::c_char);
+                let msg_act: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> u8 =
+                    std::mem::transmute(objc_msgSend as *const ());
+                // NSApplicationActivateIgnoringOtherApps = 1 << 1 = 2
+                let _ = msg_act(running_app, sel_act, 2);
+            }
+        }
+
+        // 2. Raise the exact window underneath the cursor via Accessibility API.
+        if AXIsProcessTrusted() {
+            let app_elem = AXUIElementCreateApplication(hit.owner_pid);
+            if !app_elem.is_null() {
+                if let Some((win_elem, wins_arr)) = find_matching_ax_window(app_elem, &hit) {
+                    let k_main = cf_str_create("AXMain");
+                    if !k_main.is_null() {
+                        let _ = AXUIElementSetAttributeValue(win_elem, k_main, kCFBooleanTrue);
+                        CFRelease(k_main);
+                    }
+                    let k_raise = cf_str_create("AXRaise");
+                    if !k_raise.is_null() {
+                        let _ = AXUIElementPerformAction(win_elem, k_raise);
+                        CFRelease(k_raise);
+                    }
+                    CFRelease(wins_arr);
+                }
+                CFRelease(app_elem);
+            }
+        }
+    }
 }
 
 pub fn get_cursor_position() -> (i32, i32) {

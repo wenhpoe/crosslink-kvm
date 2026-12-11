@@ -23,9 +23,10 @@ use crosslink_capture::{
 use crosslink_clipboard::{ClipboardManager, ClipboardOptions, LocalClipboardItem};
 use crosslink_input::{
     capture_active_browser_url, check_platform_diagnostics, create_injector, edge_entry_coords,
-    focus_window_under_cursor, get_cursor_position, get_screen_info, is_cursor_over_desktop,
-    is_foreground_fullscreen, lock_workstation, open_url_in_default_browser, start_capture,
-    CapturedEvent, GlobalHotkey, InputCaptureHandle, InputInjector,
+    focus_window_under_cursor, get_cursor_position, get_screen_info, is_foreground_fullscreen,
+    lock_workstation, open_url_in_default_browser, probe_drop_target_at_cursor,
+    shorten_display_path, start_capture, CapturedEvent, GlobalHotkey, InputCaptureHandle,
+    InputInjector,
 };
 use crosslink_net::crypto::compute_fingerprint;
 use crosslink_net::discovery::{local_lan_ipv4, DiscoveryService};
@@ -38,8 +39,8 @@ use crosslink_net::wol::{local_primary_mac_address, send_wol_magic_packet};
 use crosslink_net::{accept_handshake, connect_handshake, UdpFastClient, UdpFastHost, UdpPeerHandle};
 use crosslink_protocol::{
     ChannelKind, ClipboardPayload, ControlMessage, DeviceIdentity, DeviceRole, DiscoveryBeacon,
-    Edge, FileDropBehavior, HandoffKind, InputEvent, KeyCode, MouseButton, OsKind, ScreenInfo,
-    StreamQuality, TopologyDeviceSnapshot, PROTOCOL_VERSION,
+    DropTargetInfo, DropTargetKind, Edge, FileDropBehavior, HandoffKind, InputEvent, KeyCode,
+    MouseButton, OsKind, ScreenInfo, StreamQuality, TopologyDeviceSnapshot, PROTOCOL_VERSION,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -115,6 +116,8 @@ struct OutgoingFileDrag {
     summary: String,
     total_bytes: u64,
     transferred_bytes: u64,
+    target_kind: Option<DropTargetKind>,
+    target_label: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +130,9 @@ struct IncomingFileDrag {
     transferred_bytes: u64,
     dropped: bool,
     cancelled: bool,
+    target: DropTargetInfo,
+    drop_norm_pos: Option<(f32, f32)>,
+    reply_tx: Option<mpsc::Sender<ControlMessage>>,
     saved_paths: Option<(PathBuf, Vec<PathBuf>)>,
 }
 
@@ -470,6 +476,8 @@ impl KvmEngine {
                 summary: d.summary.clone(),
                 total_bytes: d.total_bytes,
                 transferred_bytes: d.transferred_bytes,
+                target_kind: d.target_kind,
+                target_label: d.target_label.clone(),
             })
         } else if let Some(ref d) = g.incoming_file_drag {
             if !d.cancelled {
@@ -481,6 +489,8 @@ impl KvmEngine {
                     summary: d.summary.clone(),
                     total_bytes: d.total_bytes,
                     transferred_bytes: d.transferred_bytes,
+                    target_kind: Some(d.target.kind),
+                    target_label: Some(d.target.display_label.clone()),
                 })
             } else {
                 None
@@ -1544,6 +1554,107 @@ impl KvmEngine {
                 self.bump_hot_version();
                 self.emit_snapshot().await;
             }
+            ControlMessage::FileDragTargetUpdate {
+                transfer_id,
+                target,
+            } => {
+                let badge = {
+                    let mut g = self.inner.write();
+                    if let Some(ref mut d) = g.outgoing_file_drag {
+                        if d.transfer_id == transfer_id {
+                            d.target_kind = Some(target.kind);
+                            d.target_label = Some(target.display_label.clone());
+                            let pct = if d.total_bytes > 0 {
+                                ((d.transferred_bytes * 100) / d.total_bytes).min(100) as u8
+                            } else {
+                                100
+                            };
+                            Some((
+                                format!(
+                                    "向 {} 拖入 {} 个文件 · {}",
+                                    d.target_device_name, d.file_count, d.summary
+                                ),
+                                pct,
+                                target.display_label,
+                                target.kind,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((summary, progress_pct, target_label, target_kind)) = badge {
+                    self.emit_overlay(OverlayEffectEvent::DragBadge {
+                        visible: true,
+                        summary,
+                        progress_pct,
+                        target_label: Some(target_label),
+                        target_kind: Some(target_kind),
+                    });
+                    self.emit_snapshot().await;
+                }
+            }
+            ControlMessage::FileDragResult {
+                transfer_id,
+                success,
+                file_count,
+                summary,
+                target_kind,
+                destination_label,
+                destination_path,
+                note,
+            } => {
+                {
+                    let mut g = self.inner.write();
+                    if g.outgoing_file_drag
+                        .as_ref()
+                        .map(|d| d.transfer_id == transfer_id)
+                        .unwrap_or(false)
+                    {
+                        g.outgoing_file_drag = None;
+                    }
+                }
+                self.emit_overlay(OverlayEffectEvent::DragBadge {
+                    visible: false,
+                    summary: String::new(),
+                    progress_pct: 100,
+                    target_label: None,
+                    target_kind: None,
+                });
+                let title = if success {
+                    match target_kind {
+                        DropTargetKind::Directory => {
+                            format!("已放入 {peer_name} 指定目录")
+                        }
+                        DropTargetKind::Desktop => format!("已放入 {peer_name} 桌面"),
+                        DropTargetKind::AppWindow => format!("已粘贴至 {peer_name} 目标窗口"),
+                        DropTargetKind::ReceiveDir => format!("已发送至 {peer_name} 接收目录"),
+                    }
+                } else {
+                    format!("已安全备份至 {peer_name}")
+                };
+                let subtitle = if let Some(ref extra) = note {
+                    format!("{file_count} 项 ({summary}) · {extra}")
+                } else {
+                    format!("{file_count} 项 ({summary}) → {destination_label}")
+                };
+                self.emit_overlay(OverlayEffectEvent::DragDropResult {
+                    success,
+                    norm_x: None,
+                    norm_y: None,
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
+                    destination_path: destination_path.clone(),
+                    target_kind,
+                });
+                self.push_log(
+                    if success { "info" } else { "warn" },
+                    format!("{title}：{subtitle}"),
+                );
+                self.emit_snapshot().await;
+            }
             ControlMessage::Disconnect { reason } => {
                 self.push_log("info", format!("{peer_name} 主动断开: {reason}"));
             }
@@ -1648,6 +1759,8 @@ impl KvmEngine {
                     visible: false,
                     summary: String::new(),
                     progress_pct: 0,
+                    target_label: None,
+                    target_kind: None,
                 });
                 let (prev_tx, cancelled_drag_id) = {
                     let mut g = self.inner.write();
@@ -1721,6 +1834,25 @@ impl KvmEngine {
                         let target_id = neighbor.device_id.clone();
                         let host_screen = g.local_screen.clone();
                         if let Some(peer) = g.peers.get(&target_id) {
+                            if !peer.inject_ready {
+                                let name = peer.identity.device_name.clone();
+                                drop(g);
+                                capture.set_remote_file_dragging(false);
+                                self.emit_overlay(OverlayEffectEvent::DragDropResult {
+                                    success: false,
+                                    norm_x: None,
+                                    norm_y: None,
+                                    title: format!("无法拖入 {name}"),
+                                    subtitle: "目标设备尚未授予辅助功能权限，请先在对方点击「一键修复签名并授权」".to_string(),
+                                    destination_path: None,
+                                    target_kind: DropTargetKind::ReceiveDir,
+                                });
+                                self.push_log(
+                                    "warn",
+                                    format!("已阻止跨屏拖入 {name}：对方尚未授予系统辅助功能权限"),
+                                );
+                                return;
+                            }
                             let peer_screen = peer.screen.clone();
                             let peer_name = peer.identity.device_name.clone();
                             let peer_os = peer.identity.os;
@@ -1748,6 +1880,8 @@ impl KvmEngine {
                                 summary: summary.clone(),
                                 total_bytes,
                                 transferred_bytes: 0,
+                                target_kind: None,
+                                target_label: None,
                             });
                             Some((
                                 target_id,
@@ -1834,6 +1968,8 @@ impl KvmEngine {
                     visible: true,
                     summary: format!("向 {peer_name} 拖入 {file_count} 个文件 · {summary}"),
                     progress_pct: 5,
+                    target_label: None,
+                    target_kind: None,
                 });
 
                 let _ = ctrl_tx.try_send(ControlMessage::FileDragStart {
@@ -1882,32 +2018,83 @@ impl KvmEngine {
                 });
             }
             CapturedEvent::EdgeFileDragDrop => {
-                self.emit_overlay(OverlayEffectEvent::DragBadge {
-                    visible: false,
-                    summary: String::new(),
-                    progress_pct: 100,
-                });
                 let drop_info = {
-                    let mut g = self.inner.write();
-                    g.outgoing_file_drag.take().map(|d| {
+                    let g = self.inner.read();
+                    g.outgoing_file_drag.as_ref().map(|d| {
                         let tx = g
                             .peers
                             .get(&d.target_device_id)
                             .map(|p| p.control_tx.clone());
-                        (d.transfer_id, d.target_device_name, tx)
+                        let pct = if d.total_bytes > 0 {
+                            ((d.transferred_bytes * 100) / d.total_bytes).min(100) as u8
+                        } else {
+                            100
+                        };
+                        (
+                            d.transfer_id.clone(),
+                            d.target_device_name.clone(),
+                            d.summary.clone(),
+                            d.target_label.clone(),
+                            d.target_kind,
+                            pct,
+                            tx,
+                        )
                     })
                 };
-                if let Some((transfer_id, peer_name, Some(tx))) = drop_info {
-                    let _ = tx.try_send(ControlMessage::FileDragDrop { transfer_id });
+                if let Some((transfer_id, peer_name, summary, target_label, target_kind, pct, Some(tx))) =
+                    drop_info
+                {
+                    self.emit_overlay(OverlayEffectEvent::DragBadge {
+                        visible: true,
+                        summary: format!("正在落盘至 {peer_name} · {summary}"),
+                        progress_pct: pct.max(92),
+                        target_label,
+                        target_kind,
+                    });
+                    let _ = tx.try_send(ControlMessage::FileDragDrop {
+                        transfer_id: transfer_id.clone(),
+                    });
                     self.push_log(
                         "info",
-                        format!("已释放鼠标，通知 {peer_name} 落盘跨屏拖入文件"),
+                        format!("已释放鼠标，正在等待 {peer_name} 写入目标位置..."),
                     );
-                    rt.spawn({
-                        let eng = self.clone();
-                        async move {
-                            eng.emit_snapshot().await;
+                    // Safety auto-cleanup in case a legacy peer (< v0.2.4) never sends FileDragResult
+                    let eng_fallback = self.clone();
+                    let tid_fallback = transfer_id.clone();
+                    rt.spawn(async move {
+                        eng_fallback.emit_snapshot().await;
+                        tokio::time::sleep(Duration::from_secs(12)).await;
+                        let still_pending = {
+                            let mut g = eng_fallback.inner.write();
+                            if g.outgoing_file_drag
+                                .as_ref()
+                                .map(|d| d.transfer_id == tid_fallback)
+                                .unwrap_or(false)
+                            {
+                                g.outgoing_file_drag = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if still_pending {
+                            eng_fallback.emit_overlay(OverlayEffectEvent::DragBadge {
+                                visible: false,
+                                summary: String::new(),
+                                progress_pct: 100,
+                                target_label: None,
+                                target_kind: None,
+                            });
+                            eng_fallback.emit_snapshot().await;
                         }
+                    });
+                } else {
+                    self.emit_overlay(OverlayEffectEvent::DragBadge {
+                        visible: false,
+                        summary: String::new(),
+                        progress_pct: 100,
+                        target_label: None,
+                        target_kind: None,
                     });
                 }
             }
@@ -2533,6 +2720,8 @@ impl KvmEngine {
                                 visible: false,
                                 summary: String::new(),
                                 progress_pct: 0,
+                                target_label: None,
+                                target_kind: None,
                             });
                             let _ = tx.try_send(ControlMessage::FileDragCancel { transfer_id });
                         }
@@ -2987,6 +3176,19 @@ impl KvmEngine {
                             s.stop();
                         }
                         eng.emit_ui_action(UiActionEvent::CloseSidecar);
+                        eng.emit_overlay(OverlayEffectEvent::DragCursor {
+                            visible: false,
+                            norm_x: 0.5,
+                            norm_y: 0.5,
+                            file_count: 0,
+                            summary: String::new(),
+                            progress_pct: 0,
+                            transfer_ready: false,
+                            dropping: false,
+                            target_kind: DropTargetKind::ReceiveDir,
+                            target_label: String::new(),
+                            target_path: None,
+                        });
                         let _ = conn_stop_tx.send(true);
                         let _ = injector_arc.release_all();
                         {
@@ -3130,11 +3332,14 @@ impl KvmEngine {
                 } else {
                     names
                 };
-                {
+                let initial_target = tokio::task::spawn_blocking(probe_drop_target_at_cursor)
+                    .await
+                    .unwrap_or_default();
+                let local_name = {
                     let mut g = self.inner.write();
                     g.client_is_focused = true;
                     g.incoming_file_drag = Some(IncomingFileDrag {
-                        transfer_id,
+                        transfer_id: transfer_id.clone(),
                         host_name: host_name.to_string(),
                         file_count,
                         summary: summary.clone(),
@@ -3142,24 +3347,52 @@ impl KvmEngine {
                         transferred_bytes: 0,
                         dropped: false,
                         cancelled: false,
+                        target: initial_target.clone(),
+                        drop_norm_pos: None,
+                        reply_tx: Some(reply_tx.clone()),
                         saved_paths: None,
                     });
-                }
+                    g.config.device_name.clone()
+                };
+                self.emit_overlay(OverlayEffectEvent::EdgePortal {
+                    edge,
+                    normalized_pos,
+                    target_name: local_name,
+                    incoming: true,
+                });
+                let _ = reply_tx.try_send(ControlMessage::FileDragTargetUpdate {
+                    transfer_id: transfer_id.clone(),
+                    target: initial_target,
+                });
+                self.spawn_client_drag_tracker(transfer_id, reply_tx.clone());
                 self.push_log(
                     "info",
-                    format!("正在跨屏拖入 {file_count} 个文件（{summary}），松开鼠标即可落盘"),
+                    format!("正在跨屏拖入 {file_count} 个文件（{summary}），松开鼠标即可放入目标位置"),
                 );
                 self.emit_snapshot().await;
             }
             ControlMessage::FileDragDrop { transfer_id } => {
+                // Capture the EXACT cursor coordinates & target folder/window at release time,
+                // so even if a large file is still transferring and the user moves the cursor away,
+                // it still lands precisely where the user let go!
+                let drop_norm = self.current_cursor_norm();
+                let drop_target = tokio::task::spawn_blocking(probe_drop_target_at_cursor)
+                    .await
+                    .unwrap_or_default();
+
                 let ready_delivery = {
                     let mut g = self.inner.write();
                     if let Some(ref mut drag) = g.incoming_file_drag {
                         if drag.transfer_id == transfer_id {
                             drag.dropped = true;
-                            if let Some(paths) = drag.saved_paths.take() {
+                            drag.drop_norm_pos = Some(drop_norm);
+                            drag.target = drop_target.clone();
+                            if let Some((dest_dir, saved_paths)) = drag.saved_paths.take() {
+                                let fc = drag.file_count;
+                                let sum = drag.summary.clone();
+                                let rtx = drag.reply_tx.clone();
                                 g.incoming_file_drag = None;
-                                Some(paths)
+                                Some((dest_dir, saved_paths, fc, sum, drop_target, Some(drop_norm), rtx))
                             } else {
                                 None
                             }
@@ -3170,11 +3403,23 @@ impl KvmEngine {
                         None
                     }
                 };
-                if let Some((dest_dir, saved_paths)) = ready_delivery {
-                    self.deliver_cross_screen_drop(dest_dir, saved_paths, Some(injector.clone()))
-                        .await;
+                if let Some((dest_dir, saved_paths, file_count, summary, target, norm_pos, rtx)) =
+                    ready_delivery
+                {
+                    self.deliver_cross_screen_drop(
+                        transfer_id,
+                        dest_dir,
+                        saved_paths,
+                        file_count,
+                        summary,
+                        target,
+                        norm_pos,
+                        rtx,
+                        Some(injector.clone()),
+                    )
+                    .await;
                 } else {
-                    self.push_log("info", "已松开鼠标，等待文件传输完成后自动落盘...");
+                    self.push_log("info", "已松开鼠标，等待文件传输完成后自动写入目标位置...");
                     self.emit_snapshot().await;
                 }
             }
@@ -3193,6 +3438,19 @@ impl KvmEngine {
                     }
                 };
                 if cleared {
+                    self.emit_overlay(OverlayEffectEvent::DragCursor {
+                        visible: false,
+                        norm_x: 0.5,
+                        norm_y: 0.5,
+                        file_count: 0,
+                        summary: String::new(),
+                        progress_pct: 0,
+                        transfer_ready: false,
+                        dropping: false,
+                        target_kind: DropTargetKind::ReceiveDir,
+                        target_label: String::new(),
+                        target_path: None,
+                    });
                     self.push_log("info", "已取消跨屏文件拖拽");
                     self.emit_snapshot().await;
                 }
@@ -3333,13 +3591,159 @@ impl KvmEngine {
         }
     }
 
+    fn current_cursor_norm(&self) -> (f32, f32) {
+        let (cx, cy) = get_cursor_position();
+        let s = self.inner.read().local_screen.clone();
+        let nx = ((cx - s.virtual_x) as f32 / s.virtual_width.max(1) as f32).clamp(0.0, 1.0);
+        let ny = ((cy - s.virtual_y) as f32 / s.virtual_height.max(1) as f32).clamp(0.0, 1.0);
+        (nx, ny)
+    }
+
+    /// Lightweight 30Hz Client-side tracker that powers the cursor-following Drop Ghost card
+    /// and live hovered folder/app detection while an incoming cross-screen file drag is active.
+    fn spawn_client_drag_tracker(
+        self: &Arc<Self>,
+        transfer_id: String,
+        reply_tx: mpsc::Sender<ControlMessage>,
+    ) {
+        let eng = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            let mut last_probe = Instant::now() - Duration::from_secs(1);
+            let mut last_probe_pos: (i32, i32) = (i32::MIN, i32::MIN);
+            let mut last_sent_target: Option<DropTargetInfo> = None;
+            let mut last_emitted_sig: Option<(i32, i32, u8, bool, bool, String)> = None;
+
+            loop {
+                ticker.tick().await;
+
+                let state_opt = {
+                    let g = eng.inner.read();
+                    g.incoming_file_drag.as_ref().and_then(|d| {
+                        if d.transfer_id == transfer_id && !d.cancelled {
+                            let pct = if d.saved_paths.is_some() {
+                                100
+                            } else if d.total_bytes > 0 {
+                                ((d.transferred_bytes * 100) / d.total_bytes).min(99) as u8
+                            } else {
+                                100
+                            };
+                            Some((
+                                d.file_count,
+                                d.summary.clone(),
+                                pct,
+                                d.saved_paths.is_some(),
+                                d.dropped,
+                                d.drop_norm_pos,
+                                d.target.clone(),
+                                g.local_screen.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                };
+
+                let Some((
+                    file_count,
+                    summary,
+                    progress_pct,
+                    transfer_ready,
+                    dropping,
+                    drop_norm_pos,
+                    mut target,
+                    screen,
+                )) = state_opt
+                else {
+                    // Drag finished or cancelled -> ensure cursor ghost is dismissed cleanly.
+                    eng.emit_overlay(OverlayEffectEvent::DragCursor {
+                        visible: false,
+                        norm_x: 0.5,
+                        norm_y: 0.5,
+                        file_count: 0,
+                        summary: String::new(),
+                        progress_pct: 0,
+                        transfer_ready: false,
+                        dropping: false,
+                        target_kind: DropTargetKind::ReceiveDir,
+                        target_label: String::new(),
+                        target_path: None,
+                    });
+                    break;
+                };
+
+                let (norm_x, norm_y) = if let Some((dnx, dny)) = drop_norm_pos {
+                    (dnx, dny)
+                } else {
+                    let (cx, cy) = get_cursor_position();
+                    let moved = (cx - last_probe_pos.0).abs() + (cy - last_probe_pos.1).abs() > 10;
+                    if !dropping
+                        && (last_probe.elapsed() >= Duration::from_millis(140)
+                            || (moved && last_probe.elapsed() >= Duration::from_millis(75)))
+                    {
+                        last_probe = Instant::now();
+                        last_probe_pos = (cx, cy);
+                        if let Ok(probed) = tokio::task::spawn_blocking(probe_drop_target_at_cursor).await {
+                            target = probed.clone();
+                            {
+                                let mut g = eng.inner.write();
+                                if let Some(ref mut d) = g.incoming_file_drag {
+                                    if d.transfer_id == transfer_id && !d.dropped {
+                                        d.target = probed.clone();
+                                    }
+                                }
+                            }
+                            if last_sent_target.as_ref() != Some(&probed) {
+                                last_sent_target = Some(probed.clone());
+                                let _ = reply_tx.try_send(ControlMessage::FileDragTargetUpdate {
+                                    transfer_id: transfer_id.clone(),
+                                    target: probed,
+                                });
+                            }
+                        }
+                    }
+                    let nx = ((cx - screen.virtual_x) as f32 / screen.virtual_width.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    let ny = ((cy - screen.virtual_y) as f32 / screen.virtual_height.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    (nx, ny)
+                };
+
+                let sig = (
+                    (norm_x * 1000.0).round() as i32,
+                    (norm_y * 1000.0).round() as i32,
+                    progress_pct,
+                    transfer_ready,
+                    dropping,
+                    target.display_label.clone(),
+                );
+                if last_emitted_sig.as_ref() != Some(&sig) {
+                    last_emitted_sig = Some(sig);
+                    eng.emit_overlay(OverlayEffectEvent::DragCursor {
+                        visible: true,
+                        norm_x,
+                        norm_y,
+                        file_count,
+                        summary,
+                        progress_pct,
+                        transfer_ready,
+                        dropping,
+                        target_kind: target.kind,
+                        target_label: target.display_label,
+                        target_path: target.directory_path,
+                    });
+                }
+            }
+        });
+    }
+
     async fn on_cross_screen_drag_files_ready(
         self: &Arc<Self>,
         transfer_id: String,
         dest_dir: PathBuf,
         saved_paths: Vec<PathBuf>,
     ) {
-        let should_deliver_now = {
+        let delivery = {
             let mut g = self.inner.write();
             if let Some(ref mut drag) = g.incoming_file_drag {
                 if drag.transfer_id == transfer_id {
@@ -3348,16 +3752,22 @@ impl KvmEngine {
                         return;
                     }
                     if drag.dropped {
+                        let fc = drag.file_count;
+                        let sum = drag.summary.clone();
+                        let target = drag.target.clone();
+                        let norm_pos = drag.drop_norm_pos;
+                        let rtx = drag.reply_tx.clone();
                         g.incoming_file_drag = None;
-                        true
+                        Some((fc, sum, target, norm_pos, rtx))
                     } else {
                         // Fast LAN transfer completed BEFORE user released left mouse button:
                         // hold paths until `FileDragDrop` arrives!
+                        drag.transferred_bytes = drag.total_bytes;
                         drag.saved_paths = Some((dest_dir.clone(), saved_paths.clone()));
-                        false
+                        None
                     }
                 } else {
-                    false
+                    None
                 }
             } else {
                 // Fallback: if drag metadata already cleared, still put onto clipboard safely.
@@ -3368,105 +3778,278 @@ impl KvmEngine {
                     "info",
                     format!("已接收跨屏拖入的 {} 个文件（已存入接收目录与剪贴板）", saved_paths.len()),
                 );
-                false
+                None
             }
         };
 
-        if should_deliver_now {
+        if let Some((file_count, summary, target, norm_pos, rtx)) = delivery {
             let inj = self.client_injector.read().clone();
-            self.deliver_cross_screen_drop(dest_dir, saved_paths, inj)
-                .await;
+            self.deliver_cross_screen_drop(
+                transfer_id,
+                dest_dir,
+                saved_paths,
+                file_count,
+                summary,
+                target,
+                norm_pos,
+                rtx,
+                inj,
+            )
+            .await;
         } else {
             self.emit_snapshot().await;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_cross_screen_drop(
         self: &Arc<Self>,
+        transfer_id: String,
         dest_dir: PathBuf,
         saved_paths: Vec<PathBuf>,
+        file_count: u32,
+        summary: String,
+        target: DropTargetInfo,
+        drop_norm_pos: Option<(f32, f32)>,
+        reply_tx: Option<mpsc::Sender<ControlMessage>>,
         injector: Option<Arc<Box<dyn InputInjector>>>,
     ) {
+        // Dismiss the live cursor ghost immediately before firing the completion ripple/toast.
+        self.emit_overlay(OverlayEffectEvent::DragCursor {
+            visible: false,
+            norm_x: 0.5,
+            norm_y: 0.5,
+            file_count: 0,
+            summary: String::new(),
+            progress_pct: 100,
+            transfer_ready: true,
+            dropping: false,
+            target_kind: target.kind,
+            target_label: String::new(),
+            target_path: None,
+        });
+
         if saved_paths.is_empty() {
             self.emit_snapshot().await;
             return;
         }
         let top_paths = resolve_top_level_paths(&dest_dir, &saved_paths);
+        let item_count = top_paths.len().max(1) as u32;
+        let display_count = file_count.max(item_count);
         let cb = self.clipboard.clone();
+        let dest_dir_clone = dest_dir.clone();
 
-        let outcome = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let over_desktop = is_cursor_over_desktop();
-            if over_desktop {
-                if let Some(desktop) = dirs::desktop_dir() {
-                    let mut placed = 0usize;
-                    for src in &top_paths {
-                        if copy_entry_to_desktop(src, &desktop).is_ok() {
-                            placed += 1;
+        struct DeliveryOutcome {
+            success: bool,
+            target_kind: DropTargetKind,
+            destination_label: String,
+            destination_path: Option<String>,
+            final_paths: Vec<PathBuf>,
+            title: String,
+            subtitle: String,
+            note: Option<String>,
+            log_msg: String,
+        }
+
+        let summary_for_task = summary.clone();
+        let outcome = tokio::task::spawn_blocking(move || -> DeliveryOutcome {
+            // 1. Direct-to-Directory / Desktop copy (open Finder / File Explorer folder OR Desktop!)
+            if matches!(target.kind, DropTargetKind::Directory | DropTargetKind::Desktop) {
+                if let Some(ref dir_str) = target.directory_path {
+                    let target_dir = PathBuf::from(dir_str);
+                    if target_dir.is_dir() {
+                        let mut placed_paths = Vec::new();
+                        let mut first_err: Option<String> = None;
+                        for src in &top_paths {
+                            match copy_entry_to_dir(src, &target_dir) {
+                                Ok(dst) => placed_paths.push(dst),
+                                Err(err) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(err.to_string());
+                                    }
+                                }
+                            }
                         }
-                    }
-                    if placed > 0 {
-                        let _ = cb.write_remote_files(&top_paths);
-                        return Ok(format!(
-                            "跨屏拖放成功：已直接放入桌面（共 {placed} 项，同时备份于接收目录）"
-                        ));
+                        if !placed_paths.is_empty() {
+                            // Also mirror final landed paths onto OS clipboard as convenient backup.
+                            let _ = cb.write_remote_files(&placed_paths);
+                            let short_dir = shorten_display_path(&target_dir);
+                            let (title, log_prefix) = if target.kind == DropTargetKind::Desktop {
+                                ("✓ 跨屏拖放成功 · 已放入桌面".to_string(), "已直接放入桌面")
+                            } else {
+                                (
+                                    format!("✓ 跨屏拖放成功 · 已放入目录 {short_dir}"),
+                                    "已直接放入打开的文件夹",
+                                )
+                            };
+                            let subtitle = format!("{display_count} 项 ({summary_for_task})");
+                            return DeliveryOutcome {
+                                success: true,
+                                target_kind: target.kind,
+                                destination_label: if target.kind == DropTargetKind::Desktop {
+                                    "桌面 (Desktop)".to_string()
+                                } else {
+                                    short_dir.clone()
+                                },
+                                destination_path: Some(target_dir.to_string_lossy().to_string()),
+                                final_paths: placed_paths,
+                                title,
+                                subtitle,
+                                note: None,
+                                log_msg: format!(
+                                    "跨屏拖放成功：{log_prefix}（{dir_str}，共 {display_count} 项）"
+                                ),
+                            };
+                        } else if let Some(err) = first_err {
+                            // Target directory was not writable (e.g. /System or C:\Windows) -> safe fallback!
+                            let _ = cb.write_remote_files(&top_paths);
+                            let short_recv = shorten_display_path(&dest_dir_clone);
+                            let note = format!("目标目录无写入权限（{err}），已安全保存至 {short_recv} 并复制到剪贴板");
+                            return DeliveryOutcome {
+                                success: false,
+                                target_kind: DropTargetKind::ReceiveDir,
+                                destination_label: short_recv,
+                                destination_path: Some(dest_dir_clone.to_string_lossy().to_string()),
+                                final_paths: top_paths,
+                                title: "目标目录只读 · 已安全备份至接收目录".to_string(),
+                                subtitle: format!("{display_count} 项 ({summary_for_task}) · 按粘贴键可直接粘贴"),
+                                note: Some(note.clone()),
+                                log_msg: format!("跨屏拖放回退：{note}"),
+                            };
+                        }
                     }
                 }
             }
 
-            // Cursor is over an app/Finder/Explorer window -> write native OS file clipboard & paste!
-            cb.write_remote_files(&top_paths)
-                .map_err(|e| format!("写入系统文件剪贴板失败: {e}"))?;
-            focus_window_under_cursor();
-            std::thread::sleep(Duration::from_millis(45));
+            // 2. Cursor is over a non-file-manager app window (WeChat, Chrome, VS Code, Notes, etc.)
+            //    -> focus that exact window under the cursor, write native OS file clipboard, and inject Cmd+V / Ctrl+V!
+            let cb_res = cb.write_remote_files(&top_paths);
+            if target.kind == DropTargetKind::AppWindow {
+                focus_window_under_cursor();
+                std::thread::sleep(Duration::from_millis(65));
 
-            if let Some(inj) = injector {
-                let mod_key = if OsKind::current() == OsKind::MacOS {
-                    KeyCode::MetaLeft
+                if let Some(inj) = injector {
+                    let mod_key = if OsKind::current() == OsKind::MacOS {
+                        KeyCode::MetaLeft
+                    } else {
+                        KeyCode::ControlLeft
+                    };
+                    let _ = inj.inject(
+                        InputEvent::Key {
+                            code: mod_key,
+                            pressed: true,
+                        },
+                        false,
+                    );
+                    let _ = inj.inject(
+                        InputEvent::Key {
+                            code: KeyCode::KeyV,
+                            pressed: true,
+                        },
+                        false,
+                    );
+                    std::thread::sleep(Duration::from_millis(24));
+                    let _ = inj.inject(
+                        InputEvent::Key {
+                            code: KeyCode::KeyV,
+                            pressed: false,
+                        },
+                        false,
+                    );
+                    let _ = inj.inject(
+                        InputEvent::Key {
+                            code: mod_key,
+                            pressed: false,
+                        },
+                        false,
+                    );
+                }
+
+                let app_label = if target.display_label.is_empty() {
+                    "当前窗口".to_string()
                 } else {
-                    KeyCode::ControlLeft
+                    target.display_label.clone()
                 };
-                let _ = inj.inject(
-                    InputEvent::Key {
-                        code: mod_key,
-                        pressed: true,
+                let ok = cb_res.is_ok();
+                let note = if ok {
+                    "已自动粘贴至目标窗口，并同步备份于接收目录与剪贴板".to_string()
+                } else {
+                    "写入系统文件剪贴板失败，文件已安全保存于接收目录".to_string()
+                };
+                return DeliveryOutcome {
+                    success: ok,
+                    target_kind: DropTargetKind::AppWindow,
+                    destination_label: app_label.clone(),
+                    destination_path: Some(dest_dir_clone.to_string_lossy().to_string()),
+                    final_paths: top_paths,
+                    title: if ok {
+                        format!("✓ 已粘贴至 {app_label}")
+                    } else {
+                        "文件已保存至接收目录".to_string()
                     },
-                    false,
-                );
-                let _ = inj.inject(
-                    InputEvent::Key {
-                        code: KeyCode::KeyV,
-                        pressed: true,
-                    },
-                    false,
-                );
-                std::thread::sleep(Duration::from_millis(20));
-                let _ = inj.inject(
-                    InputEvent::Key {
-                        code: KeyCode::KeyV,
-                        pressed: false,
-                    },
-                    false,
-                );
-                let _ = inj.inject(
-                    InputEvent::Key {
-                        code: mod_key,
-                        pressed: false,
-                    },
-                    false,
-                );
+                    subtitle: format!("{display_count} 项 ({summary_for_task}) · {note}"),
+                    note: Some(note),
+                    log_msg: format!(
+                        "跨屏拖放成功：已聚焦并自动粘贴至 {app_label}（共 {display_count} 项）"
+                    ),
+                };
             }
 
-            Ok(format!(
-                "跨屏拖放成功：已自动粘贴至当前窗口（共 {} 项，同时备份于接收目录）",
-                top_paths.len()
-            ))
+            // 3. ReceiveDir fallback
+            let short_recv = shorten_display_path(&dest_dir_clone);
+            DeliveryOutcome {
+                success: true,
+                target_kind: DropTargetKind::ReceiveDir,
+                destination_label: short_recv.clone(),
+                destination_path: Some(dest_dir_clone.to_string_lossy().to_string()),
+                final_paths: top_paths,
+                title: format!("✓ 跨屏接收成功 · 已保存至 {short_recv}"),
+                subtitle: format!("{display_count} 项 ({summary_for_task}) · 同时已复制至剪贴板"),
+                note: None,
+                log_msg: format!("跨屏拖放完成：已保存至接收目录 {short_recv}（共 {display_count} 项）"),
+            }
         })
         .await;
 
         match outcome {
-            Ok(Ok(msg)) => self.push_log("info", msg),
-            Ok(Err(err)) => self.push_log("warn", format!("跨屏拖放落盘提示: {err}")),
-            Err(err) => self.push_log("warn", format!("跨屏拖放任务异常: {err}")),
+            Ok(res) => {
+                // Update TransferProgress saved_paths so Transfer History links directly to the final folder!
+                {
+                    let mut g = self.inner.write();
+                    if let Some(tr) = g.transfers.get_mut(&transfer_id) {
+                        tr.saved_paths = res
+                            .final_paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect();
+                    }
+                }
+                self.emit_overlay(OverlayEffectEvent::DragDropResult {
+                    success: res.success,
+                    norm_x: drop_norm_pos.map(|p| p.0),
+                    norm_y: drop_norm_pos.map(|p| p.1),
+                    title: res.title,
+                    subtitle: res.subtitle,
+                    destination_path: res.destination_path.clone(),
+                    target_kind: res.target_kind,
+                });
+                if let Some(tx) = reply_tx {
+                    let _ = tx.try_send(ControlMessage::FileDragResult {
+                        transfer_id,
+                        success: res.success,
+                        file_count: display_count,
+                        summary,
+                        target_kind: res.target_kind,
+                        destination_label: res.destination_label,
+                        destination_path: res.destination_path,
+                        note: res.note,
+                    });
+                }
+                self.push_log(if res.success { "info" } else { "warn" }, res.log_msg);
+            }
+            Err(err) => {
+                self.push_log("warn", format!("跨屏拖放任务异常: {err}"));
+            }
         }
         self.emit_snapshot().await;
     }
@@ -3818,7 +4401,7 @@ impl KvmEngine {
     }
 
     fn record_transfer_progress(&self, progress: TransferProgress) {
-        let mut drag_badge: Option<(String, u8)> = None;
+        let mut drag_badge: Option<(String, u8, Option<String>, Option<DropTargetKind>)> = None;
         {
             let mut g = self.inner.write();
             if let Some(ref mut d) = g.outgoing_file_drag {
@@ -3830,8 +4413,13 @@ impl KvmEngine {
                         50
                     };
                     drag_badge = Some((
-                        format!("向 {} 拖入 {} 个文件 · {}", d.target_device_name, d.file_count, d.summary),
+                        format!(
+                            "向 {} 拖入 {} 个文件 · {}",
+                            d.target_device_name, d.file_count, d.summary
+                        ),
                         pct,
+                        d.target_label.clone(),
+                        d.target_kind,
                     ));
                 }
             }
@@ -3843,11 +4431,13 @@ impl KvmEngine {
             g.transfers
                 .insert(progress.transfer_id.clone(), progress.clone());
         }
-        if let Some((summary, progress_pct)) = drag_badge {
+        if let Some((summary, progress_pct, target_label, target_kind)) = drag_badge {
             self.emit_overlay(OverlayEffectEvent::DragBadge {
                 visible: true,
                 summary,
                 progress_pct,
+                target_label,
+                target_kind,
             });
         }
         let _ = self
@@ -4823,11 +5413,11 @@ fn deduplicate_desktop_path(dest: &Path) -> PathBuf {
     dest.to_path_buf()
 }
 
-fn copy_entry_to_desktop(src: &Path, desktop: &Path) -> std::io::Result<PathBuf> {
+fn copy_entry_to_dir(src: &Path, target_dir: &Path) -> std::io::Result<PathBuf> {
     let name = src
         .file_name()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?;
-    let target = deduplicate_desktop_path(&desktop.join(name));
+    let target = deduplicate_desktop_path(&target_dir.join(name));
     if src.is_dir() {
         copy_dir_recursive(src, &target)?;
     } else {

@@ -113,6 +113,21 @@ async fn open_receive_dir(app: AppHandle, state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
+async fn open_local_path(app: AppHandle, path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+    let target = if p.is_dir() {
+        p
+    } else if let Some(parent) = p.parent() {
+        parent.to_path_buf()
+    } else {
+        p
+    };
+    app.opener()
+        .open_path(target.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("无法打开所在目录: {e}"))
+}
+
+#[tauri::command]
 fn set_window_theme(app: AppHandle, theme: String) {
     if let Some(window) = app.get_webview_window("main") {
         let target = if theme == "dark" {
@@ -359,6 +374,7 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn show_overlay_no_activate(win: &tauri::WebviewWindow) {
+    let already_vis = win.is_visible().unwrap_or(false);
     let _ = win.set_ignore_cursor_events(true);
     #[cfg(windows)]
     {
@@ -379,20 +395,28 @@ fn show_overlay_no_activate(win: &tauri::WebviewWindow) {
                 if desired != ex {
                     SetWindowLongPtrW(h, GWL_EXSTYLE, desired);
                 }
-                SetWindowPos(
-                    h,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                if !already_vis {
+                    SetWindowPos(
+                        h,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
             }
             return;
         }
     }
-    let _ = win.show();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win.set_visible_on_all_workspaces(true);
+    }
+    if !already_vis {
+        let _ = win.show();
+    }
 }
 
 fn ensure_overlay_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
@@ -702,6 +726,7 @@ pub fn run() {
 
             let overlay_seq = Arc::new(AtomicU64::new(0));
             let drag_badge_pinned = Arc::new(AtomicBool::new(false));
+            let drag_cursor_pinned = Arc::new(AtomicBool::new(false));
 
             // Subscribe to engine events -> route to main, overlay, vault, pip & sidecar windows
             tauri::async_runtime::spawn(async move {
@@ -722,24 +747,44 @@ pub fn run() {
                             let _ = app_handle.emit("crosslink://screen-frame", frame);
                         }
                         Ok(EngineEvent::OverlayEffect(effect)) => {
+                            let mut hide_delay_ms: u64 = 2600;
+                            let mut should_show = true;
                             match &effect {
                                 OverlayEffectEvent::DragBadge { visible, .. } => {
                                     drag_badge_pinned.store(*visible, Ordering::Release);
+                                    if !*visible {
+                                        should_show = false;
+                                        hide_delay_ms = 420;
+                                    }
+                                }
+                                OverlayEffectEvent::DragCursor { visible, .. } => {
+                                    drag_cursor_pinned.store(*visible, Ordering::Release);
+                                    if !*visible {
+                                        should_show = false;
+                                        hide_delay_ms = 420;
+                                    }
+                                }
+                                OverlayEffectEvent::DragDropResult { .. } => {
+                                    hide_delay_ms = 4800;
                                 }
                                 _ => {}
                             }
-                            if let Some(win) = ensure_overlay_window(&app_handle) {
-                                show_overlay_no_activate(&win);
+                            if should_show {
+                                if let Some(win) = ensure_overlay_window(&app_handle) {
+                                    show_overlay_no_activate(&win);
+                                }
                             }
                             let _ = app_handle.emit("crosslink://overlay", effect);
                             let seq = overlay_seq.fetch_add(1, Ordering::AcqRel) + 1;
                             let seq_ref = overlay_seq.clone();
-                            let pin_ref = drag_badge_pinned.clone();
+                            let badge_pin_ref = drag_badge_pinned.clone();
+                            let cursor_pin_ref = drag_cursor_pinned.clone();
                             let app_hide = app_handle.clone();
                             tauri::async_runtime::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(2600)).await;
+                                tokio::time::sleep(Duration::from_millis(hide_delay_ms)).await;
                                 if seq_ref.load(Ordering::Acquire) == seq
-                                    && !pin_ref.load(Ordering::Acquire)
+                                    && !badge_pin_ref.load(Ordering::Acquire)
+                                    && !cursor_pin_ref.load(Ordering::Acquire)
                                 {
                                     if let Some(win) = app_hide.get_webview_window("overlay") {
                                         let _ = win.hide();
@@ -800,6 +845,7 @@ pub fn run() {
             regenerate_pin,
             send_files,
             open_receive_dir,
+            open_local_path,
             set_window_theme,
             update_peer_profile,
             set_audio_bridge_enabled,

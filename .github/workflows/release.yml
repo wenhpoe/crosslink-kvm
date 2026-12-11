@@ -70,17 +70,17 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — Windows Raw Input 零漂移切屏架构 + macOS 一键整包授权自愈
+            ## CrossLink KVM v__VERSION__ — 跨屏精准拖放指定目录 & 实时光效交互 HUD
 
-            ### 1. 彻底根治多次切屏后鼠标锁死在右上角 / 主控光标消失问题
-            - **Windows 主控端升级原生硬件 Raw Input (`WM_INPUT`)**：直接从 HID 鼠标/触控板驱动读取真实硬件相对位移（`lLastX / lLastY`），彻底摆脱 `SetCursorPos` 锚点竞态与屏幕边界夹紧误差——无论连续来回切屏几百次，鼠标都绝不可能漂移锁死在被控端角落
-            - **零竞态线程内光标归位 + 实时 `GetCursorPos` 兜底**：先原子锁定捕获状态再由 Hook 线程串行归位锚点；非 HID 虚拟设备自动回退实时 `GetCursorPos` 差分，永不叠加陈旧锚点偏移；返回本机时自动内缩 12px 保证主控指针立即可见
-            - **热路径坐标不丢失**：后台配置/权限版本更新时保留当前远程光标坐标，切换与状态刷新更稳定
+            ### 1. 精准识别被控端打开的文件管理器目录，松手直落该目录
+            - **macOS 访达 (Finder) 实时目录解析**：通过 CoreGraphics 窗口 Z 序命中 + Accessibility `AXDocument` + 缓存 AppleScript 兜底（含 `Info.plist` 友好授权说明），即使访达窗口未置顶，将文件拖到任意打开的访达文件夹上方松手即可直接写入该目录（同时支持桌面与其他第三方文件管理器）
+            - **Windows 文件资源管理器 (`CabinetWClass`) 实时目录解析**：纯 Rust COM `IShellWindows` + `IShellBrowser` 支持 Windows 10/11 多标签页资源管理器，毫秒级锁定当前悬停标签页对应的真实文件夹路径
+            - **其他应用窗口精准聚焦粘贴**：拖到微信、浏览器、VS Code、备忘录等普通应用窗口上方时，自动精准激活并置顶鼠标下方的目标窗口（补全 macOS `NSRunningApplication` + `AXRaise`），自动粘贴文件并备份于接收目录与剪贴板
 
-            ### 2. macOS 整包自动封签与一键权限自愈（含 `v0.2.2` 全部增强）
-            - **出厂自动整包封签**：正式启用 Tauri macOS `"signingIdentity": "-"`，每个 `.dmg` 与 OTA 更新包出厂即完整绑定 `dev.crosslink.kvm` 封签
-            - **启动自动自愈 + 前端一键按钮**：macOS 首次启动或升级后自动执行整包封签检查、`xattr -cr`、`tccutil reset` 与系统原生授权框；主界面提供 **「一键修复签名并授权」** 与 **「重启生效」** 按钮
-            - **主控防光标黑洞保护**：若被控端尚未完成系统权限授权，拓扑卡片显示 `需授权` 并自动阻止鼠标切入
+            ### 2. 全新跟手拖拽悬浮卡片 & 双向投放成功反馈 HUD
+            - **被控端跟手精准悬浮卡**：跨屏拖入瞬间在被控端光标旁实时跟随显示磁吸准星光环、文件数量/传输进度/就绪状态，以及**当前锁定投放目标**（`📁 松开放入目录 · ~/Documents/...`、`🖥️ 松开放入桌面`、`📋 松开粘贴至窗口`），松手前一目了然
+            - **双端明确成功确认**：松手落盘瞬间在投放坐标绽放翡翠绿扩散波纹，并在**被控端与主控端双屏**同步弹出带精确目标路径的成功提示卡（遇到只读目录则自动安全回退至接收目录并明确提示）
+            - **传输记录直达落盘目录**：已完成的跨屏文件记录展示真实落盘路径并提供一键 **「打开所在目录」** 按钮
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

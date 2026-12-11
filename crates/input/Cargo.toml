@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 crosslink-protocol.workspace = true
+dirs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

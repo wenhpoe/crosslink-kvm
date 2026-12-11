@@ -2,7 +2,9 @@ use crate::config::{AppConfig, GridPos, PeerProfile};
 use crate::vault::VaultItem;
 use crosslink_input::PlatformDiagnostics;
 use crosslink_net::transfer::TransferProgress;
-use crosslink_protocol::{DeviceRole, Edge, OsKind, ScreenInfo, StreamQuality, TopologyDeviceSnapshot};
+use crosslink_protocol::{
+    DeviceRole, DropTargetKind, Edge, OsKind, ScreenInfo, StreamQuality, TopologyDeviceSnapshot,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +39,10 @@ pub struct ActiveFileDragInfo {
     pub summary: String,
     pub total_bytes: u64,
     pub transferred_bytes: u64,
+    #[serde(default)]
+    pub target_kind: Option<DropTargetKind>,
+    #[serde(default)]
+    pub target_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +102,36 @@ pub enum OverlayEffectEvent {
         visible: bool,
         summary: String,
         progress_pct: u8,
+        #[serde(default)]
+        target_label: Option<String>,
+        #[serde(default)]
+        target_kind: Option<DropTargetKind>,
+    },
+    /// Cursor-following floating drag ghost shown on the receiving Client screen,
+    /// displaying live transfer progress and the exact folder/app target under the cursor.
+    DragCursor {
+        visible: bool,
+        norm_x: f32,
+        norm_y: f32,
+        file_count: u32,
+        summary: String,
+        progress_pct: u8,
+        transfer_ready: bool,
+        dropping: bool,
+        target_kind: DropTargetKind,
+        target_label: String,
+        target_path: Option<String>,
+    },
+    /// Unmistakable visual drop confirmation (optional ripple at drop coordinates + rich result card)
+    /// shown on both Client and Host screens once cross-screen file delivery finishes.
+    DragDropResult {
+        success: bool,
+        norm_x: Option<f32>,
+        norm_y: Option<f32>,
+        title: String,
+        subtitle: String,
+        destination_path: Option<String>,
+        target_kind: DropTargetKind,
     },
     HandoffToast {
         from_device: String,

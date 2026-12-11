@@ -1,6 +1,9 @@
-use crosslink_protocol::{Edge, HandoffKind, InputEvent, KeyCode, MouseButton, OsKind, ScreenInfo};
+use crosslink_protocol::{
+    DropTargetInfo, DropTargetKind, Edge, HandoffKind, InputEvent, KeyCode, MouseButton, OsKind,
+    ScreenInfo,
+};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use thiserror::Error;
 
@@ -224,6 +227,166 @@ pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
     }
 }
 
+/// Probe the exact drop target currently underneath the local mouse cursor:
+/// - Desktop wallpaper/icons -> `DropTargetKind::Desktop` with `~/Desktop` path
+/// - Open File Manager window (macOS Finder, Windows File Explorer, Linux FM) ->
+///   `DropTargetKind::Directory` with the resolved folder path
+/// - Any other application window -> `DropTargetKind::AppWindow` with app/window display label
+pub fn probe_drop_target_at_cursor() -> DropTargetInfo {
+    #[cfg(windows)]
+    {
+        windows::probe_drop_target_at_cursor()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::probe_drop_target_at_cursor()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::probe_drop_target_at_cursor()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        DropTargetInfo::default()
+    }
+}
+
+/// Decode an RFC 8089 `file://` URI (including UTF-8 percent-encoded non-ASCII paths,
+/// Windows drive URIs like `file:///C:/Users/admin/%E6%A1%8C%E9%9D%A2`, and UNC URIs
+/// like `file://server/share/folder`) into a native local `PathBuf`.
+pub fn decode_file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("file://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("FILE://") {
+        r
+    } else {
+        return None;
+    };
+
+    // Separate host vs path component:
+    // - `file:///Users/wen/Desktop` -> rest = `/Users/wen/Desktop` (empty host)
+    // - `file://localhost/Users/wen/Desktop` -> rest = `localhost/Users/wen/Desktop`
+    // - `file://fileserver/share/dir` -> UNC path on Windows
+    let (unc_host, raw_path) = if let Some(p) = rest.strip_prefix("localhost/") {
+        (None, format!("/{p}"))
+    } else if rest.starts_with('/') {
+        (None, rest.to_string())
+    } else if let Some(slash) = rest.find('/') {
+        (Some(&rest[..slash]), rest[slash..].to_string())
+    } else {
+        return None;
+    };
+
+    // Strip any query/fragment just in case
+    let raw_path = raw_path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&raw_path);
+
+    let decoded = percent_decode_utf8(raw_path)?;
+
+    if let Some(host) = unc_host {
+        if !host.is_empty() {
+            let unc = format!("\\\\{}{}", host, decoded.replace('/', "\\"));
+            return Some(PathBuf::from(unc));
+        }
+    }
+
+    // Handle Windows drive paths `/C:/foo/bar` -> `C:\foo\bar`
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        let win_str = decoded[1..].replace('/', "\\");
+        let cleaned = win_str.trim_end_matches('\\');
+        // Keep trailing slash on drive root like `C:\`
+        if cleaned.len() == 2 && cleaned.ends_with(':') {
+            return Some(PathBuf::from(format!("{cleaned}\\")));
+        }
+        return Some(PathBuf::from(cleaned));
+    }
+
+    // POSIX path: trim trailing slash except for root `/`
+    if decoded.len() > 1 && decoded.ends_with('/') {
+        Some(PathBuf::from(decoded.trim_end_matches('/')))
+    } else {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Produce a clean, readable compact label for a directory path in floating HUD cards,
+/// replacing the user home directory with `~` and middle-ellipsizing overly deep trees.
+pub fn shorten_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().to_string();
+    let mut display = raw.clone();
+    if let Some(home) = dirs::home_dir() {
+        let home_str = home.to_string_lossy().to_string();
+        if !home_str.is_empty() && raw.starts_with(&home_str) {
+            let tail = &raw[home_str.len()..];
+            if tail.is_empty() {
+                display = "~".to_string();
+            } else if tail.starts_with('/') || tail.starts_with('\\') {
+                display = format!("~{tail}");
+            }
+        }
+    }
+    let char_count = display.chars().count();
+    if char_count <= 40 {
+        return display;
+    }
+    let sep = if display.contains('\\') { '\\' } else { '/' };
+    let parts: Vec<&str> = display.split(sep).filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 3 {
+        let head = if display.starts_with('~') {
+            "~".to_string()
+        } else if display.starts_with('/') {
+            format!("/{}", parts[0])
+        } else {
+            parts[0].to_string()
+        };
+        let tail = format!("{}{}{}", parts[parts.len() - 2], sep, parts[parts.len() - 1]);
+        return format!("{head}{sep}…{sep}{tail}");
+    }
+    let kept: String = display
+        .chars()
+        .rev()
+        .take(37)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("…{kept}")
+}
+
+/// Helper to build a `DropTargetInfo` for Desktop when `dirs::desktop_dir()` exists.
+#[allow(dead_code)]
+pub(crate) fn desktop_drop_target(app_name: &str) -> DropTargetInfo {
+    let dir = dirs::desktop_dir();
+    DropTargetInfo {
+        kind: DropTargetKind::Desktop,
+        directory_path: dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+        display_label: "桌面 (Desktop)".to_string(),
+        app_name: app_name.to_string(),
+    }
+}
+
 /// Detect whether the cursor is currently directly over the OS Desktop wallpaper/icons
 /// (not covered by an application window), used to decide whether cross-screen dropped
 /// files should land directly onto the Desktop folder.
@@ -428,4 +591,51 @@ pub(crate) fn all_mouse_buttons() -> [MouseButton; 5] {
         MouseButton::Back,
         MouseButton::Forward,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_unix_and_unicode_file_uris() {
+        assert_eq!(
+            decode_file_uri_to_path("file:///Users/wen/Documents/My%20Folder/"),
+            Some(PathBuf::from("/Users/wen/Documents/My Folder"))
+        );
+        assert_eq!(
+            decode_file_uri_to_path("file:///Users/wen/%E9%A1%B9%E7%9B%AE%E7%B4%A0%E6%9D%90/"),
+            Some(PathBuf::from("/Users/wen/项目素材"))
+        );
+        assert_eq!(
+            decode_file_uri_to_path("file://localhost/tmp/test"),
+            Some(PathBuf::from("/tmp/test"))
+        );
+    }
+
+    #[test]
+    fn decodes_windows_drive_and_unc_file_uris() {
+        assert_eq!(
+            decode_file_uri_to_path("file:///C:/Users/admin/Documents/%E5%B7%A5%E4%BD%9C/2026"),
+            Some(PathBuf::from("C:\\Users\\admin\\Documents\\工作\\2026"))
+        );
+        assert_eq!(
+            decode_file_uri_to_path("file:///D:/work/"),
+            Some(PathBuf::from("D:\\work"))
+        );
+        assert_eq!(
+            decode_file_uri_to_path("file:///C:/"),
+            Some(PathBuf::from("C:\\"))
+        );
+        assert_eq!(
+            decode_file_uri_to_path("file://nas/media/clips"),
+            Some(PathBuf::from("\\\\nas\\media\\clips"))
+        );
+    }
+
+    #[test]
+    fn probe_drop_target_executes_safely() {
+        let info = probe_drop_target_at_cursor();
+        assert!(!info.display_label.is_empty());
+    }
 }

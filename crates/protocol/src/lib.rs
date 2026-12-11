@@ -240,6 +240,38 @@ pub enum StreamQuality {
     SidecarHd,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropTargetKind {
+    /// Directly over the OS Desktop wallpaper/icons -> copy straight into Desktop folder.
+    Desktop,
+    /// Directly over an open file manager window (Finder / File Explorer / Linux FM) with a resolved folder path.
+    Directory,
+    /// Directly over another app window (WeChat, Chrome, VS Code, etc.) -> focus + clipboard + paste.
+    AppWindow,
+    /// Fallback when no specific writable folder or target app could be resolved.
+    ReceiveDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropTargetInfo {
+    pub kind: DropTargetKind,
+    pub directory_path: Option<String>,
+    pub display_label: String,
+    pub app_name: String,
+}
+
+impl Default for DropTargetInfo {
+    fn default() -> Self {
+        Self {
+            kind: DropTargetKind::ReceiveDir,
+            directory_path: None,
+            display_label: "接收目录".to_string(),
+            app_name: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     ScreenUpdate(ScreenInfo),
@@ -334,6 +366,24 @@ pub enum ControlMessage {
     /// (e.g. macOS Accessibility) so Host never traps the cursor into an unauthorized Client.
     PermissionStatus {
         inject_ready: bool,
+    },
+    /// Client -> Host live update of the hovered drop destination (folder / Desktop / app window)
+    /// during an active cross-screen file drag.
+    FileDragTargetUpdate {
+        transfer_id: String,
+        target: DropTargetInfo,
+    },
+    /// Client -> Host final delivery confirmation after a cross-screen file drop completes
+    /// (or falls back), so Host can display an unmistakable completion toast with the exact destination.
+    FileDragResult {
+        transfer_id: String,
+        success: bool,
+        file_count: u32,
+        summary: String,
+        target_kind: DropTargetKind,
+        destination_label: String,
+        destination_path: Option<String>,
+        note: Option<String>,
     },
 }
 

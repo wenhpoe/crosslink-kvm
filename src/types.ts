@@ -3,6 +3,7 @@ export type DeviceRole = "stopped" | "host" | "client";
 export type Edge = "left" | "right" | "top" | "bottom";
 export type EdgeModifierGate = "none" | "ctrl" | "alt" | "shift";
 export type StreamQuality = "oledthumb" | "piplive" | "sidecarhd";
+export type DropTargetKind = "desktop" | "directory" | "app_window" | "receive_dir";
 
 export interface GridPos {
   x: number;
@@ -74,6 +75,8 @@ export interface ActiveFileDragInfo {
   summary: string;
   total_bytes: number;
   transferred_bytes: number;
+  target_kind?: DropTargetKind | null;
+  target_label?: string | null;
 }
 
 export interface TopologyDeviceSnapshot {
@@ -172,6 +175,32 @@ export type OverlayEffectEvent =
       visible: boolean;
       summary: string;
       progress_pct: number;
+      target_label?: string | null;
+      target_kind?: DropTargetKind | null;
+    }
+  | {
+      effect: "drag_cursor";
+      visible: boolean;
+      norm_x: number;
+      norm_y: number;
+      file_count: number;
+      summary: string;
+      progress_pct: number;
+      transfer_ready: boolean;
+      dropping: boolean;
+      target_kind: DropTargetKind;
+      target_label: string;
+      target_path?: string | null;
+    }
+  | {
+      effect: "drag_drop_result";
+      success: boolean;
+      norm_x?: number | null;
+      norm_y?: number | null;
+      title: string;
+      subtitle: string;
+      destination_path?: string | null;
+      target_kind: DropTargetKind;
     }
   | {
       effect: "handoff_toast";

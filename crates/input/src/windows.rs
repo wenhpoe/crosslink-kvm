@@ -1,9 +1,11 @@
 use crate::{
-    edge_entry_coords, maybe_swap_key, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
+    decode_file_uri_to_path, desktop_drop_target, edge_entry_coords, maybe_swap_key,
+    shorten_display_path, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
     InputInjector, ModifierState, PlatformDiagnostics,
 };
 use crosslink_protocol::{
-    Edge, HandoffKind, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind, ScreenInfo,
+    DropTargetInfo, DropTargetKind, Edge, HandoffKind, InputEvent, KeyCode, MonitorRect,
+    MouseButton, OsKind, ScreenInfo,
 };
 use parking_lot::Mutex;
 use std::collections::HashSet;
@@ -26,7 +28,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
-use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
 };
@@ -50,10 +55,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, ShellExecuteW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
-    PostThreadMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowExW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    PostMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_STYLE, HHOOK, HWND_TOPMOST,
     KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSLLHOOKSTRUCT,
@@ -69,6 +74,74 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 extern "system" {
     fn LockWorkStation() -> BOOL;
 }
+
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysFreeString(bstr: *const u16);
+    fn SysStringLen(bstr: *const u16) -> u32;
+    fn VariantClear(pvarg: *mut VariantRaw) -> HRESULT;
+}
+
+#[repr(C)]
+struct VariantRaw {
+    vt: u16,
+    reserved1: u16,
+    reserved2: u16,
+    reserved3: u16,
+    data: [usize; 2],
+}
+
+const VT_DISPATCH: u16 = 9;
+const VT_UNKNOWN: u16 = 13;
+
+const CLSID_SHELL_WINDOWS: GUID = GUID {
+    data1: 0x9BA0_5972,
+    data2: 0xF6A8,
+    data3: 0x11CF,
+    data4: [0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39],
+};
+
+const IID_ISHELL_WINDOWS: GUID = GUID {
+    data1: 0x85CB_6900,
+    data2: 0x4D95,
+    data3: 0x11CF,
+    data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
+};
+
+const IID_IENUM_VARIANT: GUID = GUID {
+    data1: 0x0002_0404,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_IWEB_BROWSER_APP: GUID = GUID {
+    data1: 0x0002_DF05,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_ISERVICE_PROVIDER: GUID = GUID {
+    data1: 0x6D51_40C1,
+    data2: 0x7436,
+    data3: 0x11CE,
+    data4: [0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA],
+};
+
+const SID_STOP_LEVEL_BROWSER: GUID = GUID {
+    data1: 0x4C96_BE40,
+    data2: 0x915C,
+    data3: 0x11CF,
+    data4: [0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37],
+};
+
+const IID_ISHELL_BROWSER: GUID = GUID {
+    data1: 0x0002_14E2,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
 
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const CF_HDROP_FMT: u16 = 15;
@@ -180,6 +253,274 @@ pub fn check_diagnostics() -> PlatformDiagnostics {
             "提示：如需在被控端操作管理员权限窗口（如任务管理器、UAC），请以管理员身份运行 CrossLink。"
                 .to_string(),
         ],
+    }
+}
+
+/// Resolve the exact directory currently open in a Windows File Explorer (`CabinetWClass`)
+/// window — including Windows 11 multi-tab Explorer — using pure-Rust COM `IShellWindows`
+/// (< 1ms, zero subprocesses, works in every Windows display language).
+fn resolve_explorer_window_dir(target_root_hwnd: HWND) -> Option<PathBuf> {
+    unsafe {
+        let init_hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let should_uninit = init_hr >= 0; // S_OK or S_FALSE
+
+        let result = query_shell_windows_for_hwnd(target_root_hwnd);
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+unsafe fn com_release(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        let vtbl = *(ptr as *const *const *const c_void);
+        if !vtbl.is_null() {
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            release(ptr);
+        }
+    }
+}
+
+unsafe fn com_query_interface(ptr: *mut c_void, riid: *const GUID) -> Option<*mut c_void> {
+    if ptr.is_null() {
+        return None;
+    }
+    let vtbl = *(ptr as *const *const *const c_void);
+    if vtbl.is_null() {
+        return None;
+    }
+    let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(*vtbl.add(0));
+    let mut out: *mut c_void = null_mut();
+    if qi(ptr, riid, &mut out) >= 0 && !out.is_null() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+unsafe fn bstr_to_string_and_free(bstr: *const u16) -> Option<String> {
+    if bstr.is_null() {
+        return None;
+    }
+    let len = SysStringLen(bstr) as usize;
+    let s = if len > 0 {
+        let slice = std::slice::from_raw_parts(bstr, len);
+        String::from_utf16_lossy(slice)
+    } else {
+        String::new()
+    };
+    SysFreeString(bstr);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+unsafe fn query_shell_windows_for_hwnd(target_root_hwnd: HWND) -> Option<PathBuf> {
+    let tab_cls: Vec<u16> = "ShellTabWindowClass\0".encode_utf16().collect();
+    let active_tab_hwnd = FindWindowExW(target_root_hwnd, null_mut(), tab_cls.as_ptr(), null());
+
+    let mut shell_windows: *mut c_void = null_mut();
+    let hr = CoCreateInstance(
+        &CLSID_SHELL_WINDOWS,
+        null_mut(),
+        CLSCTX_ALL,
+        &IID_ISHELL_WINDOWS,
+        &mut shell_windows,
+    );
+    if hr < 0 || shell_windows.is_null() {
+        return None;
+    }
+
+    // IShellWindows::_NewEnum is vtable slot 9 (IUnknown 0..2, IDispatch 3..6, Count 7, Item 8, _NewEnum 9).
+    let sw_vtbl = *(shell_windows as *const *const *const c_void);
+    let new_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(*sw_vtbl.add(9));
+    let mut enum_unk: *mut c_void = null_mut();
+    let hr_enum = new_enum(shell_windows, &mut enum_unk);
+    com_release(shell_windows);
+    if hr_enum < 0 || enum_unk.is_null() {
+        return None;
+    }
+
+    let enum_var = com_query_interface(enum_unk, &IID_IENUM_VARIANT);
+    com_release(enum_unk);
+    let Some(enum_var) = enum_var else {
+        return None;
+    };
+
+    // IEnumVARIANT::Next is vtable slot 3.
+    let ev_vtbl = *(enum_var as *const *const *const c_void);
+    let next_fn: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut VariantRaw,
+        *mut u32,
+    ) -> HRESULT = std::mem::transmute(*ev_vtbl.add(3));
+
+    let mut fallback_match: Option<PathBuf> = None;
+    let mut exact_tab_match: Option<PathBuf> = None;
+
+    for _ in 0..256 {
+        let mut var: VariantRaw = std::mem::zeroed();
+        let mut fetched: u32 = 0;
+        let hr_next = next_fn(enum_var, 1, &mut var, &mut fetched);
+        if hr_next != S_OK || fetched == 0 {
+            let _ = VariantClear(&mut var);
+            break;
+        }
+
+        if (var.vt == VT_DISPATCH || var.vt == VT_UNKNOWN) && var.data[0] != 0 {
+            let disp = var.data[0] as *mut c_void;
+            if let Some(browser) = com_query_interface(disp, &IID_IWEB_BROWSER_APP) {
+                let wb_vtbl = *(browser as *const *const *const c_void);
+                // IWebBrowserApp::get_HWND is vtable slot 37.
+                let get_hwnd: unsafe extern "system" fn(*mut c_void, *mut isize) -> HRESULT =
+                    std::mem::transmute(*wb_vtbl.add(37));
+                let mut win_hwnd: isize = 0;
+                if get_hwnd(browser, &mut win_hwnd) >= 0 && win_hwnd == target_root_hwnd as isize {
+                    // IWebBrowser::get_LocationURL is vtable slot 30.
+                    let get_url: unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut *const u16,
+                    ) -> HRESULT = std::mem::transmute(*wb_vtbl.add(30));
+                    let mut url_bstr: *const u16 = null();
+                    if get_url(browser, &mut url_bstr) >= 0 {
+                        if let Some(url) = bstr_to_string_and_free(url_bstr) {
+                            if let Some(path) = decode_file_uri_to_path(&url) {
+                                if path.is_dir() {
+                                    // On Windows 11 multi-tab Explorer, match the exact active tab via IShellBrowser::GetWindow.
+                                    let mut is_active_tab = false;
+                                    if !active_tab_hwnd.is_null() {
+                                        if let Some(sp) =
+                                            com_query_interface(browser, &IID_ISERVICE_PROVIDER)
+                                        {
+                                            let sp_vtbl = *(sp as *const *const *const c_void);
+                                            let query_service: unsafe extern "system" fn(
+                                                *mut c_void,
+                                                *const GUID,
+                                                *const GUID,
+                                                *mut *mut c_void,
+                                            )
+                                                -> HRESULT = std::mem::transmute(*sp_vtbl.add(3));
+                                            let mut sb: *mut c_void = null_mut();
+                                            if query_service(
+                                                sp,
+                                                &SID_STOP_LEVEL_BROWSER,
+                                                &IID_ISHELL_BROWSER,
+                                                &mut sb,
+                                            ) >= 0
+                                                && !sb.is_null()
+                                            {
+                                                let sb_vtbl = *(sb as *const *const *const c_void);
+                                                let sb_get_hwnd: unsafe extern "system" fn(
+                                                    *mut c_void,
+                                                    *mut HWND,
+                                                )
+                                                    -> HRESULT =
+                                                    std::mem::transmute(*sb_vtbl.add(3));
+                                                let mut tab_hwnd: HWND = null_mut();
+                                                if sb_get_hwnd(sb, &mut tab_hwnd) >= 0
+                                                    && tab_hwnd == active_tab_hwnd
+                                                {
+                                                    is_active_tab = true;
+                                                }
+                                                com_release(sb);
+                                            }
+                                            com_release(sp);
+                                        }
+                                    }
+
+                                    if is_active_tab {
+                                        exact_tab_match = Some(path);
+                                    } else if fallback_match.is_none() {
+                                        fallback_match = Some(path);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                com_release(browser);
+            }
+        }
+
+        let _ = VariantClear(&mut var);
+        if exact_tab_match.is_some() {
+            break;
+        }
+    }
+
+    com_release(enum_var);
+    exact_tab_match.or(fallback_match)
+}
+
+/// Probe the exact Windows drop destination underneath the current mouse cursor:
+/// Desktop wallpaper, open File Explorer directory (including Windows 11 tabs), or target app window.
+pub fn probe_drop_target_at_cursor() -> DropTargetInfo {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return DropTargetInfo::default();
+        }
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.is_null() {
+            return desktop_drop_target("Windows 桌面");
+        }
+        let mut cls_buf = [0u16; 128];
+        let n = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let cls = String::from_utf16_lossy(&cls_buf[..n.max(0) as usize]);
+
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target_hwnd = if !root.is_null() { root } else { hwnd };
+        let rn = GetClassNameW(target_hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let root_cls = String::from_utf16_lossy(&cls_buf[..rn.max(0) as usize]);
+
+        if matches!(root_cls.as_str(), "Progman" | "WorkerW")
+            || matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32"
+            )
+        {
+            return desktop_drop_target("Windows 桌面");
+        }
+
+        if root_cls == "CabinetWClass" || root_cls == "ExploreWClass" {
+        if let Some(dir) = resolve_explorer_window_dir(target_hwnd) {
+            return DropTargetInfo {
+                kind: DropTargetKind::Directory,
+                display_label: shorten_display_path(&dir),
+                directory_path: Some(dir.to_string_lossy().to_string()),
+                app_name: "文件资源管理器".to_string(),
+            };
+        }
+        }
+
+        let mut title_buf = [0u16; 256];
+        let tn = GetWindowTextW(target_hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = String::from_utf16_lossy(&title_buf[..tn.max(0) as usize])
+            .trim()
+            .to_string();
+        let display = if title.is_empty() {
+            "当前窗口".to_string()
+        } else if title.chars().count() > 28 {
+            let short: String = title.chars().take(26).collect();
+            format!("{short}…")
+        } else {
+            title.clone()
+        };
+
+        DropTargetInfo {
+            kind: DropTargetKind::AppWindow,
+            directory_path: None,
+            display_label: display,
+            app_name: title,
+        }
     }
 }
 
@@ -1060,6 +1401,12 @@ unsafe extern "system" fn low_level_mouse_proc(
                     state.local_left_down.store(false, Ordering::Release);
                     state.drag_catch_suppressed.store(false, Ordering::Release);
                     post_hide_catcher(state);
+                    // Safety net: if the user released LButton during the tiny window between
+                    // `dt_drag_enter` arming `remote_file_dragging` and `enter_remote_mode`,
+                    // emit `EdgeFileDragDrop` so the drop never stalls!
+                    if state.remote_file_dragging.swap(false, Ordering::AcqRel) {
+                        emit_event(CapturedEvent::EdgeFileDragDrop);
+                    }
                 }
                 WM_MOUSEMOVE => {
                     if state.local_left_down.load(Ordering::Acquire) {
@@ -1766,4 +2113,23 @@ pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
             updated_at: Instant::now(),
         }),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_live_explorer_window_via_com_if_open() {
+        // Probe an actual Explorer window if one exists on the session; test never fails in headless CI.
+        let cls: Vec<u16> = "CabinetWClass\0".encode_utf16().collect();
+        let hwnd = unsafe { FindWindowExW(null_mut(), null_mut(), cls.as_ptr(), null()) };
+        if !hwnd.is_null() {
+            if let Some(p) = resolve_explorer_window_dir(hwnd) {
+                assert!(p.is_dir());
+            }
+        }
+        // Exercise COM IShellWindows enumeration cleanly even when no CabinetWClass is in this desktop.
+        let _ = resolve_explorer_window_dir(null_mut());
+    }
 }

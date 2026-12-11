@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { motion } from "framer-motion";
 import {
   ArrowDownToLine,
@@ -201,6 +202,38 @@ export const ClipboardTransfersTab: React.FC<Props> = ({
                   {tr.current_file && tr.status === "inprogress" && (
                     <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
                       {tr.current_file} ({pct}%)
+                    </div>
+                  )}
+                  {tr.status === "completed" && tr.saved_paths && tr.saved_paths.length > 0 && (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        marginTop: 2,
+                      }}
+                    >
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 11,
+                          color: "var(--ink-secondary)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={tr.saved_paths[0]}
+                      >
+                        📁 {tr.saved_paths[0]}
+                      </span>
+                      <button
+                        className="key-btn key-btn-sm"
+                        style={{ flexShrink: 0, padding: "2px 8px", fontSize: 11 }}
+                        onClick={() => invoke("open_local_path", { path: tr.saved_paths[0] })}
+                      >
+                        <FolderOpen size={11.5} /> 打开所在目录
+                      </button>
                     </div>
                   )}
                   <div className="meter-track">

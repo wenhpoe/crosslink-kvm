@@ -297,7 +297,18 @@ export const App: React.FC = () => {
                     : `正在接收来自 ${snapshot.active_file_drag.peer_name} 的跨屏拖入（${snapshot.active_file_drag.file_count} 个文件）`}
                 </div>
                 <div style={{ fontSize: 11, color: "#a1a1aa" }}>
-                  {snapshot.active_file_drag.summary} · 松开鼠标即可直接放入桌面或当前窗口
+                  {snapshot.active_file_drag.summary}
+                  {snapshot.active_file_drag.target_label
+                    ? ` · 目标：${
+                        snapshot.active_file_drag.target_kind === "directory"
+                          ? "📁 "
+                          : snapshot.active_file_drag.target_kind === "desktop"
+                          ? "🖥️ "
+                          : snapshot.active_file_drag.target_kind === "app_window"
+                          ? "📋 "
+                          : ""
+                      }${snapshot.active_file_drag.target_label}`
+                    : " · 松开鼠标即可直接放入桌面、打开的文件夹或当前窗口"}
                 </div>
               </div>
               <span className="oled-pill orange" style={{ marginLeft: 6 }}>

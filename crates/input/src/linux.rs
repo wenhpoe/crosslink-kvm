@@ -1,14 +1,17 @@
 use crate::{
-    edge_entry_coords, maybe_swap_key, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
-    InputInjector, PlatformDiagnostics,
+    desktop_drop_target, edge_entry_coords, maybe_swap_key, shorten_display_path, CapturedEvent,
+    GlobalHotkey, InputCaptureHandle, InputError, InputInjector, PlatformDiagnostics,
 };
-use crosslink_protocol::{Edge, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind, ScreenInfo};
+use crosslink_protocol::{
+    DropTargetInfo, DropTargetKind, Edge, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind,
+    ScreenInfo,
+};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -846,11 +849,146 @@ pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
     }
 }
 
-pub fn is_cursor_over_desktop() -> bool {
-    false
+fn x11_window_string_prop(conn: &RustConnection, win: u32, atom: u32) -> Option<String> {
+    let reply = conn
+        .get_property(false, win, atom, x11rb::protocol::xproto::AtomEnum::ANY, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.value.is_empty() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&reply.value)
+        .trim_matches('\0')
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
-pub fn focus_window_under_cursor() {}
+pub fn probe_drop_target_at_cursor() -> DropTargetInfo {
+    if let Ok((conn, screen_num)) = RustConnection::connect(None) {
+        let root = conn.setup().roots[screen_num].root;
+        if let Ok(cookie) = conn.query_pointer(root) {
+            if let Ok(reply) = cookie.reply() {
+                let child = reply.child;
+                if child == 0 {
+                    return desktop_drop_target("Desktop");
+                }
+                let net_wm_name = conn
+                    .intern_atom(false, b"_NET_WM_NAME")
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| r.atom);
+                let title = net_wm_name
+                    .and_then(|a| x11_window_string_prop(&conn, child, a))
+                    .or_else(|| {
+                        x11_window_string_prop(
+                            &conn,
+                            child,
+                            u32::from(x11rb::protocol::xproto::AtomEnum::WM_NAME),
+                        )
+                    })
+                    .unwrap_or_default();
+                let wm_class = x11_window_string_prop(
+                    &conn,
+                    child,
+                    u32::from(x11rb::protocol::xproto::AtomEnum::WM_CLASS),
+                )
+                .unwrap_or_default();
+                let cls_lower = wm_class.to_lowercase();
+
+                if cls_lower.contains("xfdesktop")
+                    || cls_lower.contains("nautilus-desktop")
+                    || cls_lower.contains("nemo-desktop")
+                    || (cls_lower.contains("plasmashell") && title.to_lowercase().contains("desktop"))
+                {
+                    return desktop_drop_target("Desktop");
+                }
+
+                let is_fm = cls_lower.contains("nautilus")
+                    || cls_lower.contains("dolphin")
+                    || cls_lower.contains("thunar")
+                    || cls_lower.contains("nemo")
+                    || cls_lower.contains("pcmanfm")
+                    || cls_lower.contains("caja");
+                if is_fm && !title.is_empty() {
+                    let candidate_str = title
+                        .split(" — ")
+                        .next()
+                        .unwrap_or(&title)
+                        .split(" - ")
+                        .next()
+                        .unwrap_or(&title)
+                        .trim();
+                    let expanded = if let Some(rest) = candidate_str.strip_prefix("~/") {
+                        dirs::home_dir().map(|h| h.join(rest))
+                    } else if candidate_str == "~" {
+                        dirs::home_dir()
+                    } else if candidate_str.starts_with('/') {
+                        Some(PathBuf::from(candidate_str))
+                    } else {
+                        None
+                    };
+                    if let Some(dir) = expanded {
+                        if dir.is_dir() {
+                            return DropTargetInfo {
+                                kind: DropTargetKind::Directory,
+                                display_label: shorten_display_path(&dir),
+                                directory_path: Some(dir.to_string_lossy().to_string()),
+                                app_name: wm_class,
+                            };
+                        }
+                    }
+                }
+
+                let label = if !title.is_empty() {
+                    if title.chars().count() > 26 {
+                        format!("{}…", title.chars().take(25).collect::<String>())
+                    } else {
+                        title.clone()
+                    }
+                } else if !wm_class.is_empty() {
+                    wm_class.clone()
+                } else {
+                    "当前窗口".to_string()
+                };
+
+                return DropTargetInfo {
+                    kind: DropTargetKind::AppWindow,
+                    directory_path: None,
+                    display_label: label,
+                    app_name: wm_class,
+                };
+            }
+        }
+    }
+    DropTargetInfo::default()
+}
+
+pub fn is_cursor_over_desktop() -> bool {
+    probe_drop_target_at_cursor().kind == DropTargetKind::Desktop
+}
+
+pub fn focus_window_under_cursor() {
+    if let Ok((conn, screen_num)) = RustConnection::connect(None) {
+        let root = conn.setup().roots[screen_num].root;
+        if let Ok(cookie) = conn.query_pointer(root) {
+            if let Ok(reply) = cookie.reply() {
+                if reply.child != 0 {
+                    let _ = conn.set_input_focus(
+                        x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
+                        reply.child,
+                        x11rb::CURRENT_TIME,
+                    );
+                    let _ = conn.flush();
+                }
+            }
+        }
+    }
+}
 
 pub fn is_foreground_fullscreen() -> bool {
     false
