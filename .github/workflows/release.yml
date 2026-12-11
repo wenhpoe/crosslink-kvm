@@ -79,7 +79,7 @@ jobs:
             ### 2. Mac ↔ Windows 原生级键盘引擎（Mac 遵循 Mac 按键，Windows 遵循 Windows 按键）
             - **新增三模式跨系统按键策略（默认「遵循目标系统原生键位」）**：在「精工调校」中可随时一键切换并实时预览键位映射——默认控 Mac 严格遵循 Mac 键位（`Ctrl→⌃Control · Win→⌘Cmd · Alt→⌥Option`），控 Windows 严格遵循 Windows 键位（`Control→Ctrl · ⌘Cmd→Win · ⌥Option→Alt`，不再把 Mac 的 `Control+L/D/C` 误变成 `Win+L` 锁屏或弹窗）；同时可选「智能快捷键同步（Ctrl↔Cmd）」或「拇指物理位置对齐（Alt↔Cmd）」
             - **macOS 原生 `kCGEventFlagsChanged` 修饰键与 `CapsLock` 中英切换**：修复 macOS 注入器对所有修饰键（Shift / Control / Option / Command / CapsLock）发送原生 `kCGEventFlagsChanged` 及左右设备掩码，为方向键/功能键补全 `NumericPad | SecondaryFn` 标志，`Cmd+Tab / Cmd+Space / Cmd+方向键 / CapsLock 中英切换` 100% 还原原生 Mac 键盘体验
-            - **macOS 捕获 & Windows 注入深度增强**：Mac 主控捕获精确区分左右修饰键设备位，并将 Mac `CapsLock` 单次切换合成为完整按压+松开脉冲彻底杜绝 Windows 端卡键；Windows 注入器为所有修饰键、Win 键、CapsLock 及多媒体键注入完整 `wVk + wScan`，`Win+D/E/V/L`、`Alt+Tab`、`Shift/Ctrl+Space` 输入法切换全面原生支持
+            - **macOS 捕获 & Windows 注入深度增强**：Mac 主控捕获精确区分左右修饰键设备位，并将 Mac `CapsLock` 单次切换合成为完整按压+松开脉冲彻底杜绝 Windows 端卡键；Windows 注入器为所有修饰键、Win 键、CapsLock 及多媒体键注入完整 `wVk + wScan`，`Win+D/E/V/L`、`Alt+Tab`、`Shift/Ctrl+Space` 输入法切换全面原生支持；跨设备「反转垂直滚轮（自然滚动）」调整为**默认关闭**
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

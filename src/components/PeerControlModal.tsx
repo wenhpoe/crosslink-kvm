@@ -127,7 +127,7 @@ export const PeerControlModal: React.FC<Props> = ({
             <div>
               <div style={{ fontWeight: 650, fontSize: 12.5 }}>反转垂直滚轮（自然滚动）</div>
               <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-                跨 Windows ↔ macOS 自动保持上下滚动肌肉记忆一致
+                默认关闭，保持原始滚轮方向；需要镜像反转上下滚动时可手动开启
               </div>
             </div>
             <ToggleSwitch

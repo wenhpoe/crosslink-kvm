@@ -80,11 +80,10 @@ impl Default for PeerProfile {
 }
 
 impl PeerProfile {
-    pub fn default_for_os(local_os: OsKind, remote_os: OsKind) -> Self {
-        let cross_mac_win = (local_os == OsKind::MacOS) != (remote_os == OsKind::MacOS);
+    pub fn default_for_os(_local_os: OsKind, remote_os: OsKind) -> Self {
         Self {
             sensitivity: 1.0,
-            invert_scroll_y: cross_mac_win,
+            invert_scroll_y: false,
             invert_scroll_x: false,
             side_buttons_as_spaces: remote_os == OsKind::MacOS,
             audio_volume: 1.0,
