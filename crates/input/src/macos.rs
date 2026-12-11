@@ -1,6 +1,6 @@
 use crate::{
     decode_file_uri_to_path, desktop_drop_target, edge_entry_coords, maybe_swap_key,
-    shorten_display_path, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
+    shorten_display_path, CapturedEvent, GlobalHotkey, HotkeySpec, InputCaptureHandle, InputError,
     InputInjector, ModifierState, PlatformDiagnostics,
 };
 use crosslink_protocol::{
@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::ffi::CStr;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -120,6 +120,7 @@ const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
@@ -179,6 +180,7 @@ extern "C" {
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
     fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
     fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
     fn CGEventCreate(source: *const c_void) -> CGEventRef;
     fn CGEventCreateMouseEvent(
@@ -1176,6 +1178,11 @@ pub fn is_foreground_fullscreen() -> bool {
     }
 }
 
+/// Check whether the primary mouse button is physically held down on macOS.
+pub fn is_left_button_down() -> bool {
+    unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, 0) }
+}
+
 /// Lock macOS immediately via the universal `Control + Command + Q` shortcut (fallback `pmset displaysleepnow`).
 pub fn lock_workstation() -> Result<(), InputError> {
     const MAC_KEYCODE_Q: u16 = 12;
@@ -1365,6 +1372,8 @@ struct MacCaptureState {
     ctrl_down: AtomicBool,
     alt_down: AtomicBool,
     shift_down: AtomicBool,
+    meta_down: AtomicBool,
+    snip_hotkey_packed: AtomicU32,
     connected_edges_mask: AtomicU8,
     remote_file_dragging: AtomicBool,
     last_drag_trigger_ms: AtomicU64,
@@ -1507,6 +1516,23 @@ unsafe extern "C" fn event_tap_callback(
                 let flags = CGEventGetFlags(event);
                 let ctrl = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
                 let alt = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
+                let shift = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
+                let meta = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0;
+                if !code.is_modifier()
+                    && HotkeySpec::matches_packed(
+                        state.snip_hotkey_packed.load(Ordering::Relaxed),
+                        ctrl,
+                        alt,
+                        shift,
+                        meta,
+                        code,
+                    )
+                {
+                    let _ = state
+                        .tx
+                        .try_send(CapturedEvent::HotkeyTriggered(GlobalHotkey::TriggerSnip));
+                    return null_mut();
+                }
                 if ctrl && alt {
                     match code {
                         KeyCode::KeyV => {
@@ -1549,6 +1575,9 @@ unsafe extern "C" fn event_tap_callback(
                 state
                     .shift_down
                     .store((flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0, Ordering::Relaxed);
+                state
+                    .meta_down
+                    .store((flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -1663,7 +1692,30 @@ unsafe extern "C" fn event_tap_callback(
                 KeyCode::AltLeft | KeyCode::AltRight => {
                     state.alt_down.store(pressed, Ordering::Relaxed);
                 }
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                    state.shift_down.store(pressed, Ordering::Relaxed);
+                }
+                KeyCode::MetaLeft | KeyCode::MetaRight => {
+                    state.meta_down.store(pressed, Ordering::Relaxed);
+                }
                 _ => {}
+            }
+
+            if pressed
+                && !code.is_modifier()
+                && HotkeySpec::matches_packed(
+                    state.snip_hotkey_packed.load(Ordering::Relaxed),
+                    state.ctrl_down.load(Ordering::Relaxed),
+                    state.alt_down.load(Ordering::Relaxed),
+                    state.shift_down.load(Ordering::Relaxed),
+                    state.meta_down.load(Ordering::Relaxed),
+                    code,
+                )
+            {
+                let _ = state
+                    .tx
+                    .try_send(CapturedEvent::HotkeyTriggered(GlobalHotkey::TriggerSnip));
+                return null_mut();
             }
 
             if pressed
@@ -1726,6 +1778,9 @@ unsafe extern "C" fn event_tap_callback(
             state
                 .alt_down
                 .store((flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0, Ordering::Relaxed);
+            state
+                .meta_down
+                .store((flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0, Ordering::Relaxed);
 
             // macOS sends a single FLAGS_CHANGED toggle event on CapsLock (no separate key-up).
             // Synthesize a clean press+release tap so Windows/Linux toggles CapsLock/IME cleanly.
@@ -1900,6 +1955,12 @@ impl InputCaptureHandle for MacCaptureHandle {
         }
     }
 
+    fn set_snip_hotkey(&self, spec: Option<HotkeySpec>) {
+        self.state
+            .snip_hotkey_packed
+            .store(HotkeySpec::pack(spec), Ordering::Relaxed);
+    }
+
     fn stop(&self) {
         self.state.captured.store(false, Ordering::Release);
         self.state
@@ -1938,6 +1999,8 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         ctrl_down: AtomicBool::new(false),
         alt_down: AtomicBool::new(false),
         shift_down: AtomicBool::new(false),
+        meta_down: AtomicBool::new(false),
+        snip_hotkey_packed: AtomicU32::new(HotkeySpec::pack(Some(HotkeySpec::default_snip()))),
         connected_edges_mask: AtomicU8::new(0),
         remote_file_dragging: AtomicBool::new(false),
         last_drag_trigger_ms: AtomicU64::new(0),
@@ -2492,4 +2555,131 @@ pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
             updated_at: Instant::now(),
         }),
     }))
+}
+
+struct MacStandaloneState {
+    packed: AtomicU32,
+    suspended: AtomicBool,
+    tap_port: AtomicPtr<c_void>,
+    run_loop: AtomicPtr<c_void>,
+    on_trigger: Arc<dyn Fn() + Send + Sync>,
+}
+
+unsafe extern "C" fn standalone_tap_cb(
+    _proxy: CGEventTapProxy,
+    event_type: u32,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef {
+    let state = &*(user_info as *const MacStandaloneState);
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        let port = state.tap_port.load(Ordering::Acquire);
+        if !port.is_null() {
+            CGEventTapEnable(port, true);
+        }
+        return event;
+    }
+    if state.suspended.load(Ordering::Acquire) || event_type != K_CG_EVENT_KEY_DOWN {
+        return event;
+    }
+    if CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) == CROSSLINK_INJECTED_TAG {
+        return event;
+    }
+    let vk = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
+    let code = KeyCode::from_macos_keycode(vk);
+    if code.is_modifier() {
+        return event;
+    }
+    let flags = CGEventGetFlags(event);
+    let ctrl = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
+    let alt = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
+    let shift = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
+    let meta = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0;
+    if HotkeySpec::matches_packed(
+        state.packed.load(Ordering::Relaxed),
+        ctrl,
+        alt,
+        shift,
+        meta,
+        code,
+    ) {
+        (state.on_trigger)();
+    }
+    event
+}
+
+pub(crate) struct MacStandaloneHotkey {
+    state: Arc<MacStandaloneState>,
+}
+
+impl MacStandaloneHotkey {
+    pub fn start(spec: Option<HotkeySpec>, on_trigger: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let state = Arc::new(MacStandaloneState {
+            packed: AtomicU32::new(HotkeySpec::pack(spec)),
+            suspended: AtomicBool::new(false),
+            tap_port: AtomicPtr::new(null_mut()),
+            run_loop: AtomicPtr::new(null_mut()),
+            on_trigger,
+        });
+        let th_state = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("crosslink-mac-hotkey".into())
+            .spawn(move || unsafe {
+                if !AXIsProcessTrusted() {
+                    return;
+                }
+                let mask: u64 = 1 << K_CG_EVENT_KEY_DOWN;
+                let user_info = Arc::as_ptr(&th_state) as *mut c_void;
+                let tap = CGEventTapCreate(
+                    K_CG_SESSION_EVENT_TAP,
+                    K_CG_HEAD_INSERT_EVENT_TAP,
+                    K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                    mask,
+                    standalone_tap_cb,
+                    user_info,
+                );
+                if tap.is_null() {
+                    return;
+                }
+                let source = CFMachPortCreateRunLoopSource(null(), tap, 0);
+                if source.is_null() {
+                    CFRelease(tap);
+                    return;
+                }
+                let rl = CFRunLoopGetCurrent();
+                th_state.tap_port.store(tap, Ordering::Release);
+                th_state.run_loop.store(rl, Ordering::Release);
+                CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                CGEventTapEnable(tap, true);
+                CFRunLoopRun();
+                th_state.run_loop.store(null_mut(), Ordering::Release);
+                th_state.tap_port.store(null_mut(), Ordering::Release);
+                CFRelease(source);
+                CFRelease(tap);
+            });
+        Self { state }
+    }
+
+    pub fn set_hotkey(&self, spec: Option<HotkeySpec>) {
+        self.state
+            .packed
+            .store(HotkeySpec::pack(spec), Ordering::Relaxed);
+    }
+
+    pub fn set_suspended(&self, suspended: bool) {
+        self.state.suspended.store(suspended, Ordering::Release);
+    }
+}
+
+impl Drop for MacStandaloneHotkey {
+    fn drop(&mut self) {
+        unsafe {
+            let rl = self.state.run_loop.swap(null_mut(), Ordering::AcqRel);
+            if !rl.is_null() {
+                CFRunLoopStop(rl);
+            }
+        }
+    }
 }

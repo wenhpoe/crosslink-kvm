@@ -27,6 +27,7 @@ import {
   PowerOff,
   Radio,
   RefreshCw,
+  Scissors,
   Send,
   ShieldAlert,
   Sliders,
@@ -137,6 +138,10 @@ export const App: React.FC = () => {
       refresh();
     });
 
+    const unlistenSnipErr = listen<string>("crosslink://snip-error", (event) => {
+      setErrorMsg(event.payload);
+    });
+
     const unlistenTransfer = listen<TransferProgress>("crosslink://transfer", (event) => {
       setSnapshot((prev) => {
         if (!prev) return prev;
@@ -171,6 +176,7 @@ export const App: React.FC = () => {
     return () => {
       unlistenSnap.then((fn) => fn());
       unlistenMainFocus.then((fn) => fn());
+      unlistenSnipErr.then((fn) => fn());
       unlistenTransfer.then((fn) => fn());
       unlistenDrop.then((fn) => fn());
     };
@@ -688,7 +694,14 @@ export const App: React.FC = () => {
               </>
             )}
 
-            {/* Global v0.2.0 Flagship Quick Hardware Keys */}
+            {/* Global Flagship Quick Hardware Keys */}
+            <button
+              className="key-icon-btn"
+              title={`自由截图、标注与跨屏贴图 (${snapshot.config.snip_hotkey || "Ctrl+Alt+A"})`}
+              onClick={() => runAction(() => invoke("trigger_snip"))}
+            >
+              <Scissors size={13.5} />
+            </button>
             <button
               className="key-icon-btn"
               title="跨机剪贴板时光机悬浮窗 (Ctrl+Alt+V)"
@@ -1306,6 +1319,13 @@ export const App: React.FC = () => {
                         onClick={() => handlePickAndSendFiles(null)}
                       >
                         <FileUp size={14} /> 发送文件给已连设备
+                      </button>
+                      <button
+                        className="key-btn key-btn-orange"
+                        title={`全局快捷键 ${snapshot.config.snip_hotkey || "Ctrl+Alt+A"} · 支持标注与跨屏拖放贴图`}
+                        onClick={() => runAction(() => invoke("trigger_snip"))}
+                      >
+                        <Scissors size={13.5} /> 截图贴图
                       </button>
                       <button className="key-btn" onClick={() => setActiveTab("clipboard")}>
                         时光机记录

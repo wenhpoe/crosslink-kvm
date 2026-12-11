@@ -810,12 +810,16 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crosslink-app"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "crosslink-capture",
  "crosslink-engine",
  "crosslink-input",
  "crosslink-net",
  "crosslink-protocol",
+ "parking_lot",
  "serde",
  "serde_json",
  "tauri",
@@ -827,12 +831,13 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "crosslink-audio"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "parking_lot",
@@ -842,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-capture"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "crosslink-input",
  "crosslink-protocol",
@@ -857,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-clipboard"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "image",
@@ -870,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-engine"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -897,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-input"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "crosslink-protocol",
  "dirs 5.0.1",
@@ -912,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-net"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "crosslink-protocol",
@@ -934,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-protocol"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "serde",

@@ -134,6 +134,8 @@ pub struct AppConfig {
     pub minimize_to_tray_on_close: bool,
     pub theme: String,
     pub auto_check_updates: bool,
+    /// Customizable global screenshot hotkey (default `"Ctrl+Alt+A"`, hot-reloaded without restart).
+    pub snip_hotkey: String,
     pub peer_positions: HashMap<String, GridPos>,
     pub peer_profiles: HashMap<String, PeerProfile>,
     pub remembered_peers: Vec<RememberedPeer>,
@@ -177,6 +179,7 @@ impl Default for AppConfig {
             minimize_to_tray_on_close: true,
             theme: "light".to_string(),
             auto_check_updates: true,
+            snip_hotkey: "Ctrl+Alt+A".to_string(),
             peer_positions: HashMap::new(),
             peer_profiles: HashMap::new(),
             remembered_peers: Vec::new(),

@@ -4,7 +4,7 @@ use crosslink_engine::vault::ClipboardVault;
 use crosslink_net::crypto::compute_fingerprint;
 use crosslink_net::transfer::{
     collect_transfer_entries, receive_bulk_item, send_clipboard_image_bulk, send_files,
-    send_screen_frame_bulk, BulkReceivedItem,
+    send_pin_image_bulk, send_screen_frame_bulk, BulkReceivedItem,
 };
 use crosslink_net::{accept_handshake, connect_handshake};
 use crosslink_protocol::{
@@ -499,5 +499,131 @@ async fn e2e_v020_handoff_sidecar_screen_frame_and_vault() {
     assert_eq!(reloaded.items().len(), 1);
     assert_eq!(reloaded.items()[0].full_text.as_deref(), Some("pinned secret"));
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn e2e_v030_snip_start_and_cross_device_pin_handoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pin = "303099";
+
+    let host_id = DeviceIdentity {
+        device_id: "host-v030".into(),
+        device_name: "WinDesk".into(),
+        os: OsKind::Windows,
+        fingerprint: compute_fingerprint("host-v030"),
+    };
+    let client_id = DeviceIdentity {
+        device_id: "client-v030".into(),
+        device_name: "MacAir".into(),
+        os: OsKind::MacOS,
+        fingerprint: compute_fingerprint("client-v030"),
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("crosslink-v030-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let dst_dir = tmp_dir.clone();
+    let host_clone = host_id.clone();
+
+    let fake_png = vec![137u8, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4];
+    let expected_png = fake_png.clone();
+
+    let srv = tokio::spawn(async move {
+        let (s1, p1) = listener.accept().await.unwrap();
+        let mut ctrl = accept_handshake(s1, p1, host_clone.clone(), ScreenInfo::default(), pin)
+            .await
+            .unwrap();
+        ctrl.writer.send(&ControlMessage::SnipStart).await.unwrap();
+        ctrl.writer
+            .send(&ControlMessage::PinCarryDrop {
+                pin_id: "pin-abc".into(),
+            })
+            .await
+            .unwrap();
+
+        let (s2, p2) = listener.accept().await.unwrap();
+        let mut bulk = accept_handshake(s2, p2, host_clone, ScreenInfo::default(), pin)
+            .await
+            .unwrap();
+        match receive_bulk_item(&mut bulk.reader, "MacAir".into(), &dst_dir, |_| {})
+            .await
+            .unwrap()
+        {
+            BulkReceivedItem::PinImage {
+                pin_id,
+                target_device_id,
+                origin_device_name,
+                logical_width,
+                logical_height,
+                scale,
+                opacity,
+                entry_edge,
+                normalized_pos,
+                carry_mode,
+                png_bytes,
+            } => {
+                assert_eq!(pin_id, "pin-abc");
+                assert_eq!(target_device_id.as_deref(), Some("host-v030"));
+                assert_eq!(origin_device_name, "MacAir");
+                assert_eq!((logical_width, logical_height), (360, 240));
+                assert!((scale - 1.2).abs() < 1e-4);
+                assert!((opacity - 0.85).abs() < 1e-4);
+                assert_eq!(entry_edge, Some(Edge::Right));
+                assert!((normalized_pos - 0.35).abs() < 1e-4);
+                assert!(carry_mode);
+                assert_eq!(png_bytes, expected_png);
+            }
+            other => panic!("expected PinImage, got {other:?}"),
+        }
+    });
+
+    let mut cli_ctrl = connect_handshake(
+        &addr.to_string(),
+        ChannelKind::ControlInput,
+        client_id.clone(),
+        ScreenInfo::default(),
+        pin,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cli_ctrl.reader.recv::<ControlMessage>().await.unwrap(),
+        ControlMessage::SnipStart
+    );
+    assert_eq!(
+        cli_ctrl.reader.recv::<ControlMessage>().await.unwrap(),
+        ControlMessage::PinCarryDrop {
+            pin_id: "pin-abc".into()
+        }
+    );
+
+    let mut cli_bulk = connect_handshake(
+        &addr.to_string(),
+        ChannelKind::BulkTransfer,
+        client_id,
+        ScreenInfo::default(),
+        pin,
+    )
+    .await
+    .unwrap();
+    send_pin_image_bulk(
+        &mut cli_bulk.writer,
+        "pin-abc".into(),
+        Some("host-v030".into()),
+        "MacAir".into(),
+        360,
+        240,
+        1.2,
+        0.85,
+        Some(Edge::Right),
+        0.35,
+        true,
+        fake_png,
+    )
+    .await
+    .unwrap();
+
+    srv.await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

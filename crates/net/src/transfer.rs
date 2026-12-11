@@ -1,6 +1,6 @@
 use crate::{EncryptedReader, EncryptedWriter, NetError};
 use crosslink_protocol::{
-    BulkMessage, FileDropBehavior, FileOfferEntry, StreamQuality, FILE_CHUNK_SIZE,
+    BulkMessage, Edge, FileDropBehavior, FileOfferEntry, StreamQuality, FILE_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -179,6 +179,61 @@ pub enum BulkReceivedItem {
         quality: StreamQuality,
         jpeg_bytes: Vec<u8>,
     },
+    PinImage {
+        pin_id: String,
+        target_device_id: Option<String>,
+        origin_device_name: String,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f32,
+        opacity: f32,
+        entry_edge: Option<Edge>,
+        normalized_pos: f32,
+        carry_mode: bool,
+        png_bytes: Vec<u8>,
+    },
+}
+
+/// Maximum allowed PNG payload size for a floating sticky Pin image (16 MiB anti-OOM guardrail).
+pub const MAX_PIN_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Send a floating sticky Pin PNG image over the `BulkTransfer` stream.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_pin_image_bulk(
+    writer: &mut EncryptedWriter,
+    pin_id: String,
+    target_device_id: Option<String>,
+    origin_device_name: String,
+    logical_width: u32,
+    logical_height: u32,
+    scale: f32,
+    opacity: f32,
+    entry_edge: Option<Edge>,
+    normalized_pos: f32,
+    carry_mode: bool,
+    png_bytes: Vec<u8>,
+) -> Result<(), NetError> {
+    if png_bytes.is_empty() || png_bytes.len() > MAX_PIN_IMAGE_BYTES {
+        return Err(NetError::TransferCancelled(format!(
+            "贴图体积无效或超过 16MB 限制 ({} bytes)",
+            png_bytes.len()
+        )));
+    }
+    writer
+        .send(&BulkMessage::PinImage {
+            pin_id,
+            target_device_id,
+            origin_device_name,
+            logical_width,
+            logical_height,
+            scale,
+            opacity,
+            entry_edge,
+            normalized_pos,
+            carry_mode,
+            png_bytes,
+        })
+        .await
 }
 
 /// Send a Live OLED Peek / PiP / Sidecar JPEG display frame over the BulkTransfer stream.
@@ -388,6 +443,38 @@ where
                     height,
                     quality,
                     jpeg_bytes,
+                });
+            }
+            BulkMessage::PinImage {
+                pin_id,
+                target_device_id,
+                origin_device_name,
+                logical_width,
+                logical_height,
+                scale,
+                opacity,
+                entry_edge,
+                normalized_pos,
+                carry_mode,
+                png_bytes,
+            } => {
+                if png_bytes.is_empty() || png_bytes.len() > MAX_PIN_IMAGE_BYTES {
+                    return Err(NetError::TransferCancelled(
+                        "忽略超大或空白贴图数据包".into(),
+                    ));
+                }
+                return Ok(BulkReceivedItem::PinImage {
+                    pin_id,
+                    target_device_id,
+                    origin_device_name,
+                    logical_width,
+                    logical_height,
+                    scale,
+                    opacity,
+                    entry_edge,
+                    normalized_pos,
+                    carry_mode,
+                    png_bytes,
                 });
             }
             BulkMessage::FileHeader {

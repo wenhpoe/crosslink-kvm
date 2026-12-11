@@ -25,16 +25,16 @@ use crosslink_clipboard::{ClipboardManager, ClipboardOptions, LocalClipboardItem
 use crosslink_input::{
     capture_active_browser_url, check_platform_diagnostics, create_injector, edge_entry_coords,
     focus_window_under_cursor, get_cursor_position, get_screen_info, is_foreground_fullscreen,
-    lock_workstation, open_url_in_default_browser, probe_drop_target_at_cursor,
-    shorten_display_path, start_capture, CapturedEvent, GlobalHotkey, InputCaptureHandle,
-    InputInjector, PlatformDiagnostics,
+    is_left_button_down, lock_workstation, open_url_in_default_browser, parse_hotkey_string,
+    probe_drop_target_at_cursor, shorten_display_path, start_capture, CapturedEvent, GlobalHotkey,
+    InputCaptureHandle, InputInjector, PlatformDiagnostics, StandaloneHotkeyWatcher,
 };
 use crosslink_net::crypto::compute_fingerprint;
 use crosslink_net::discovery::{local_lan_ipv4, DiscoveryService};
 use crosslink_net::transfer::{
     build_file_offers, collect_transfer_entries, receive_bulk_item, send_clipboard_image_bulk,
-    send_files, send_screen_frame_bulk, BulkReceivedItem, TransferDirection, TransferProgress,
-    TransferStatus,
+    send_files, send_pin_image_bulk, send_screen_frame_bulk, BulkReceivedItem, TransferDirection,
+    TransferProgress, TransferStatus,
 };
 use crosslink_net::wol::{local_primary_mac_address, send_wol_magic_packet};
 use crosslink_net::{accept_handshake, connect_handshake, UdpFastClient, UdpFastHost, UdpPeerHandle};
@@ -119,6 +119,19 @@ enum BulkSendJob {
         height: u32,
         quality: StreamQuality,
         jpeg_bytes: Vec<u8>,
+    },
+    PinImage {
+        pin_id: String,
+        target_device_id: Option<String>,
+        origin_device_name: String,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f32,
+        opacity: f32,
+        entry_edge: Option<Edge>,
+        normalized_pos: f32,
+        carry_mode: bool,
+        png_bytes: Vec<u8>,
     },
 }
 
@@ -249,6 +262,8 @@ struct RuntimeInner {
     pending_offer_order: VecDeque<String>,
     outgoing_file_drag: Option<OutgoingFileDrag>,
     incoming_file_drag: Option<IncomingFileDrag>,
+    /// Active remote carry-mode sticky Pin handed off from Host -> `(target_device_id, pin_id)`.
+    carrying_pin: Option<(String, String)>,
     transfers: HashMap<String, TransferProgress>,
     transfer_order: VecDeque<String>,
     clipboard_history: VecDeque<ClipboardHistoryEntry>,
@@ -271,9 +286,12 @@ pub struct KvmEngine {
     screen_streamer: RwLock<Option<ScreenStreamer>>,
     sidecar_streamer: RwLock<Option<ScreenStreamer>>,
     virtual_display: RwLock<Option<VirtualDisplayHandle>>,
+    standalone_hotkey: RwLock<Option<StandaloneHotkeyWatcher>>,
     events_tx: broadcast::Sender<EngineEvent>,
     clipboard_seq: Arc<AtomicU64>,
     paused_atomic: Arc<AtomicBool>,
+    carrying_pin_active: Arc<AtomicBool>,
+    last_snip_trigger_ms: AtomicU64,
     hot_state_version: Arc<AtomicU64>,
     services_started: AtomicBool,
     last_snapshot_emit_ms: AtomicU64,
@@ -330,6 +348,7 @@ impl KvmEngine {
             pending_offer_order: VecDeque::with_capacity(20),
             outgoing_file_drag: None,
             incoming_file_drag: None,
+            carrying_pin: None,
             transfers: HashMap::new(),
             transfer_order: VecDeque::with_capacity(32),
             clipboard_history: VecDeque::with_capacity(32),
@@ -352,9 +371,12 @@ impl KvmEngine {
             screen_streamer: RwLock::new(None),
             sidecar_streamer: RwLock::new(None),
             virtual_display: RwLock::new(None),
+            standalone_hotkey: RwLock::new(None),
             events_tx,
             clipboard_seq: Arc::new(AtomicU64::new(1)),
             paused_atomic: Arc::new(AtomicBool::new(false)),
+            carrying_pin_active: Arc::new(AtomicBool::new(false)),
+            last_snip_trigger_ms: AtomicU64::new(0),
             hot_state_version: Arc::new(AtomicU64::new(1)),
             services_started: AtomicBool::new(false),
             last_snapshot_emit_ms: AtomicU64::new(0),
@@ -389,6 +411,28 @@ impl KvmEngine {
         };
         *self.discovery.write() = Some(DiscoveryService::start(initial_beacon));
         self.start_clipboard_watcher();
+
+        // Start standalone global screenshot hotkey watcher (active in Standby & Client modes;
+        // automatically suspended while Host mode's low-level keyboard hook is active).
+        {
+            let (snip_hotkey_str, is_host) = {
+                let g = self.inner.read();
+                (g.config.snip_hotkey.clone(), g.role == DeviceRole::Host)
+            };
+            let rt_hk = tokio::runtime::Handle::current();
+            let eng_hk = self.clone();
+            let watcher = StandaloneHotkeyWatcher::start(
+                parse_hotkey_string(&snip_hotkey_str),
+                move || {
+                    let e = eng_hk.clone();
+                    rt_hk.spawn(async move {
+                        e.trigger_snip().await;
+                    });
+                },
+            );
+            watcher.set_suspended(is_host);
+            *self.standalone_hotkey.write() = Some(watcher);
+        }
 
         // Periodic UI refresh ONLY when LAN discovery peers changed or Audio Bridge VU meters are live
         // (eliminates constant idle JSON snapshot broadcasts and keeps idle WebView CPU near 0%).
@@ -878,7 +922,11 @@ impl KvmEngine {
     /// Stop active Host or Client session cleanly.
     pub async fn stop(self: &Arc<Self>) {
         self.paused_atomic.store(false, Ordering::Release);
+        self.carrying_pin_active.store(false, Ordering::Release);
         self.bump_hot_version();
+        if let Some(w) = self.standalone_hotkey.read().as_ref() {
+            w.set_suspended(false);
+        }
         *self.client_injector.write() = None;
         *self.host_injector.write() = None;
         if let Some(m) = self.audio_mixer.write().take() {
@@ -923,6 +971,7 @@ impl KvmEngine {
             g.active_target = ActiveTarget::Local;
             g.outgoing_file_drag = None;
             g.incoming_file_drag = None;
+            g.carrying_pin = None;
             g.sidecar_active_peer_id = None;
             g.sidecar_is_virtual = false;
             g.client_connected_host = None;
@@ -946,16 +995,31 @@ impl KvmEngine {
     pub async fn start_host(self: &Arc<Self>) -> Result<(), String> {
         self.stop().await;
 
-        let (port, want_audio) = {
+        let (port, want_audio, snip_hotkey_str) = {
             let g = self.inner.read();
-            (g.config.port, g.config.audio_bridge_enabled)
+            (
+                g.config.port,
+                g.config.audio_bridge_enabled,
+                g.config.snip_hotkey.clone(),
+            )
         };
         let listener = TcpListener::bind(("0.0.0.0", port))
             .await
             .map_err(|e| format!("无法监听端口 {port}: {e}"))?;
 
-        let (capture_handle, event_rx) =
-            start_capture().map_err(|e| format!("无法启动本机输入捕获: {e}"))?;
+        if let Some(w) = self.standalone_hotkey.read().as_ref() {
+            w.set_suspended(true);
+        }
+        let (capture_handle, event_rx) = match start_capture() {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Some(w) = self.standalone_hotkey.read().as_ref() {
+                    w.set_suspended(false);
+                }
+                return Err(format!("无法启动本机输入捕获: {e}"));
+            }
+        };
+        capture_handle.set_snip_hotkey(parse_hotkey_string(&snip_hotkey_str));
         let capture_arc = Arc::new(capture_handle);
 
         // Optional local injector on Host so Sidecar remote inputs & Vault auto-paste work seamlessly.
@@ -1544,6 +1608,35 @@ impl KvmEngine {
                                 )
                                 .await
                             }
+                            BulkSendJob::PinImage {
+                                pin_id,
+                                target_device_id,
+                                origin_device_name,
+                                logical_width,
+                                logical_height,
+                                scale,
+                                opacity,
+                                entry_edge,
+                                normalized_pos,
+                                carry_mode,
+                                png_bytes,
+                            } => {
+                                send_pin_image_bulk(
+                                    &mut bulk_writer,
+                                    pin_id,
+                                    target_device_id,
+                                    origin_device_name,
+                                    logical_width,
+                                    logical_height,
+                                    scale,
+                                    opacity,
+                                    entry_edge,
+                                    normalized_pos,
+                                    carry_mode,
+                                    png_bytes,
+                                )
+                                .await
+                            }
                         };
                         if let Err(err) = res {
                             eng_send.push_log("error", format!("向 {peer_name_send} 传输 Bulk 数据失败: {err}"));
@@ -1663,6 +1756,36 @@ impl KvmEngine {
                                 data_url,
                             }));
                         }
+                        Ok(BulkReceivedItem::PinImage {
+                            pin_id,
+                            target_device_id,
+                            origin_device_name,
+                            logical_width,
+                            logical_height,
+                            scale,
+                            opacity,
+                            entry_edge,
+                            normalized_pos,
+                            carry_mode,
+                            png_bytes,
+                        }) => {
+                            self.handle_host_received_pin(
+                                &peer_id,
+                                &peer_name,
+                                pin_id,
+                                target_device_id,
+                                origin_device_name,
+                                logical_width,
+                                logical_height,
+                                scale,
+                                opacity,
+                                entry_edge,
+                                normalized_pos,
+                                carry_mode,
+                                png_bytes,
+                            )
+                            .await;
+                        }
                         Err(_) => break,
                     }
                 }
@@ -1716,6 +1839,12 @@ impl KvmEngine {
                     norm_y,
                     label,
                 });
+            }
+            ControlMessage::SnipStart => {
+                self.emit_ui_action(UiActionEvent::OpenSnip);
+            }
+            ControlMessage::PinCarryDrop { pin_id } => {
+                self.emit_ui_action(UiActionEvent::PinCarryDropped { pin_id });
             }
             ControlMessage::SidecarInput {
                 monitor_index,
@@ -2087,10 +2216,16 @@ impl KvmEngine {
                             let _ = eng.sync_lock_all().await;
                         });
                     }
+                    GlobalHotkey::TriggerSnip => {
+                        rt.spawn(async move {
+                            eng.trigger_snip().await;
+                        });
+                    }
                 }
             }
             CapturedEvent::EmergencyRelease => {
                 *hot_remote = None;
+                self.carrying_pin_active.store(false, Ordering::Release);
                 self.bump_hot_version();
                 self.emit_overlay(OverlayEffectEvent::DragBadge {
                     visible: false,
@@ -2108,6 +2243,7 @@ impl KvmEngine {
                         ActiveTarget::Local => None,
                     };
                     let drag_id = g.outgoing_file_drag.take().map(|d| d.transfer_id);
+                    g.carrying_pin = None;
                     g.active_target = ActiveTarget::Local;
                     Self::sync_udp_focus_locked(&g);
                     (tx, drag_id)
@@ -2752,6 +2888,13 @@ impl KvmEngine {
                                 ));
                                 return;
                             }
+                            InputEvent::MouseButton {
+                                button: MouseButton::Left,
+                                pressed: false,
+                            } if self.carrying_pin_active.swap(false, Ordering::AcqRel) => {
+                                self.complete_host_pin_carry_drop();
+                                return;
+                            }
                             other => {
                                 let _ = hr.control_tx.try_send(ControlMessage::Input(other));
                                 return;
@@ -3021,6 +3164,19 @@ impl KvmEngine {
                                     pressed,
                                 },
                             ));
+                        }
+                        InputEvent::MouseButton {
+                            button: MouseButton::Left,
+                            pressed: false,
+                        } if self.carrying_pin_active.swap(false, Ordering::AcqRel) => {
+                            if let Some((pid, pin_id)) = g.carrying_pin.take() {
+                                if let Some(peer) = g.peers.get(&pid) {
+                                    let _ = peer
+                                        .control_tx
+                                        .try_send(ControlMessage::PinCarryDrop { pin_id });
+                                }
+                            }
+                            return;
                         }
                         other => {
                             refreshed_hot = Some(HotRemoteState {
@@ -3341,6 +3497,34 @@ impl KvmEngine {
                                                                 jpeg_bytes,
                                                             ).await
                                                         }
+                                                        BulkSendJob::PinImage {
+                                                            pin_id,
+                                                            target_device_id,
+                                                            origin_device_name,
+                                                            logical_width,
+                                                            logical_height,
+                                                            scale,
+                                                            opacity,
+                                                            entry_edge,
+                                                            normalized_pos,
+                                                            carry_mode,
+                                                            png_bytes,
+                                                        } => {
+                                                            send_pin_image_bulk(
+                                                                &mut b_writer,
+                                                                pin_id,
+                                                                target_device_id,
+                                                                origin_device_name,
+                                                                logical_width,
+                                                                logical_height,
+                                                                scale,
+                                                                opacity,
+                                                                entry_edge,
+                                                                normalized_pos,
+                                                                carry_mode,
+                                                                png_bytes,
+                                                            ).await
+                                                        }
                                                     };
                                                     if res.is_err() {
                                                         break;
@@ -3444,6 +3628,41 @@ impl KvmEngine {
                                                                 data_url,
                                                             }),
                                                         );
+                                                    }
+                                                    Ok(BulkReceivedItem::PinImage {
+                                                        pin_id,
+                                                        target_device_id: _,
+                                                        origin_device_name,
+                                                        logical_width,
+                                                        logical_height,
+                                                        scale,
+                                                        opacity,
+                                                        entry_edge,
+                                                        normalized_pos,
+                                                        carry_mode,
+                                                        png_bytes,
+                                                    }) => {
+                                                        eng_bulk.push_log(
+                                                            "info",
+                                                            format!(
+                                                                "收到来自 {} 的跨屏贴图（{}×{}）",
+                                                                origin_device_name,
+                                                                logical_width,
+                                                                logical_height
+                                                            ),
+                                                        );
+                                                        eng_bulk.emit_ui_action(UiActionEvent::OpenPin {
+                                                            pin_id,
+                                                            origin_device_name,
+                                                            logical_width,
+                                                            logical_height,
+                                                            scale,
+                                                            opacity,
+                                                            entry_edge,
+                                                            normalized_pos,
+                                                            carry_mode,
+                                                            png_bytes,
+                                                        });
                                                     }
                                                     Err(_) => break,
                                                 }
@@ -3643,6 +3862,12 @@ impl KvmEngine {
                     norm_y,
                     label,
                 });
+            }
+            ControlMessage::SnipStart => {
+                self.emit_ui_action(UiActionEvent::OpenSnip);
+            }
+            ControlMessage::PinCarryDrop { pin_id } => {
+                self.emit_ui_action(UiActionEvent::PinCarryDropped { pin_id });
             }
             ControlMessage::FileDragStart {
                 transfer_id,
@@ -5150,6 +5375,13 @@ impl KvmEngine {
             g.config = new_cfg.clone();
         }
         self.bump_hot_version();
+        let snip_spec = parse_hotkey_string(&new_cfg.snip_hotkey);
+        if let Some(cap) = self.inner.read().capture_handle.clone() {
+            cap.set_snip_hotkey(snip_spec);
+        }
+        if let Some(w) = self.standalone_hotkey.read().as_ref() {
+            w.set_hotkey(snip_spec);
+        }
         self.clipboard.update_options(ClipboardOptions {
             sync_text: new_cfg.clipboard_sync_text,
             sync_image: new_cfg.clipboard_sync_image,
@@ -5879,6 +6111,653 @@ impl KvmEngine {
             }
             other => other,
         }
+    }
+
+    // =========================================================================
+    // v0.3.0 Cross-Device Free Snip, Annotations & Floating Sticky Pin API
+    // =========================================================================
+
+    pub fn local_device_name(&self) -> String {
+        self.inner.read().config.device_name.clone()
+    }
+
+    pub fn local_role(&self) -> DeviceRole {
+        self.inner.read().role
+    }
+
+    pub fn receive_dir(&self) -> PathBuf {
+        PathBuf::from(self.inner.read().config.receive_dir.clone())
+    }
+
+    /// Return connected neighbor `(device_id, device_name)` on each of `[Left, Right, Top, Bottom]`
+    /// for the current machine (works symmetrically on Host and Client!).
+    pub fn connected_neighbor_edges(&self) -> [Option<(String, String)>; 4] {
+        let g = self.inner.read();
+        let edges = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+        let mut out: [Option<(String, String)>; 4] = [None, None, None, None];
+        match g.role {
+            DeviceRole::Host => {
+                for (i, edge) in edges.into_iter().enumerate() {
+                    if let Some(n) = g.topology.neighbor_of(HOST_NODE_ID, edge) {
+                        if let Some(peer) = g.peers.get(&n.device_id) {
+                            out[i] = Some((
+                                peer.identity.device_id.clone(),
+                                peer.identity.device_name.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+            DeviceRole::Client => {
+                let my_id = &g.config.device_id;
+                if let Some(me) = g
+                    .client_topology_devices
+                    .iter()
+                    .find(|d| &d.device_id == my_id)
+                {
+                    let (mx, my) = (me.grid_x, me.grid_y);
+                    let deltas = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+                    for (i, (dx, dy)) in deltas.into_iter().enumerate() {
+                        if let Some(nb) = g
+                            .client_topology_devices
+                            .iter()
+                            .find(|d| d.grid_x == mx + dx && d.grid_y == my + dy)
+                        {
+                            out[i] = Some((nb.device_id.clone(), nb.device_name.clone()));
+                        }
+                    }
+                }
+            }
+            DeviceRole::Stopped => {}
+        }
+        out
+    }
+
+    /// Trigger the free-region screenshot overlay (`#snip`) on whichever machine currently holds
+    /// active cursor focus (Host locally, or remote focused Client via `ControlMessage::SnipStart`).
+    pub async fn trigger_snip(self: &Arc<Self>) {
+        let now = now_epoch_ms();
+        let prev = self.last_snip_trigger_ms.load(Ordering::Acquire);
+        if now.saturating_sub(prev) < 250 {
+            return;
+        }
+        self.last_snip_trigger_ms.store(now, Ordering::Release);
+
+        let remote_tx = {
+            let g = self.inner.read();
+            if g.role == DeviceRole::Host && !g.paused {
+                match &g.active_target {
+                    ActiveTarget::Remote {
+                        device_id,
+                        device_name,
+                        ..
+                    } => g
+                        .peers
+                        .get(device_id)
+                        .map(|p| (p.control_tx.clone(), device_name.clone())),
+                    ActiveTarget::Local => None,
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((tx, peer_name)) = remote_tx {
+            let _ = tx.send(ControlMessage::SnipStart).await;
+            self.push_log("info", format!("已在对端 {peer_name} 唤起自由截图"));
+        } else {
+            self.emit_ui_action(UiActionEvent::OpenSnip);
+        }
+    }
+
+    fn complete_host_pin_carry_drop(&self) {
+        let mut g = self.inner.write();
+        if let Some((pid, pin_id)) = g.carrying_pin.take() {
+            if let Some(peer) = g.peers.get(&pid) {
+                let _ = peer
+                    .control_tx
+                    .try_send(ControlMessage::PinCarryDrop { pin_id });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_host_received_pin(
+        self: &Arc<Self>,
+        sender_id: &str,
+        sender_name: &str,
+        pin_id: String,
+        target_device_id: Option<String>,
+        origin_device_name: String,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f32,
+        opacity: f32,
+        entry_edge: Option<Edge>,
+        normalized_pos: f32,
+        carry_mode: bool,
+        png_bytes: Vec<u8>,
+    ) {
+        // 1. Check if this Pin is addressed to ANOTHER connected Client (multi-machine relay: Client A -> Host -> Client B).
+        let relay_target = {
+            let g = self.inner.read();
+            target_device_id.as_deref().and_then(|tid| {
+                if tid != g.config.device_id && tid != HOST_NODE_ID && tid != sender_id {
+                    g.peers.get(tid).and_then(|p| {
+                        p.bulk_tx.clone().map(|btx| {
+                            (
+                                tid.to_string(),
+                                p.identity.device_name.clone(),
+                                p.identity.os,
+                                p.screen.clone(),
+                                p.control_tx.clone(),
+                                btx,
+                                p.inject_ready,
+                            )
+                        })
+                    })
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some((
+            tid,
+            tname,
+            tos,
+            tscreen,
+            tctrl_tx,
+            tbulk_tx,
+            tinject_ready,
+        )) = relay_target
+        {
+            if carry_mode && tinject_ready {
+                let edge_in = entry_edge.unwrap_or(Edge::Left);
+                let (cx, cy) = edge_entry_coords(&tscreen, edge_in, normalized_pos);
+                let leave_tx = {
+                    let mut g = self.inner.write();
+                    let prev_tx = g.peers.get(sender_id).map(|p| p.control_tx.clone());
+                    g.active_target = ActiveTarget::Remote {
+                        device_id: tid.clone(),
+                        device_name: tname.clone(),
+                        os: tos,
+                        screen: tscreen,
+                        cursor_x: cx,
+                        cursor_y: cy,
+                    };
+                    g.carrying_pin = Some((tid.clone(), pin_id.clone()));
+                    Self::sync_udp_focus_locked(&g);
+                    prev_tx
+                };
+                self.carrying_pin_active.store(true, Ordering::Release);
+                self.bump_hot_version();
+                if let Some(ltx) = leave_tx {
+                    let _ = ltx.try_send(ControlMessage::Leave);
+                }
+                let _ = tctrl_tx.try_send(ControlMessage::Enter {
+                    edge: edge_in,
+                    normalized_pos,
+                });
+                self.broadcast_topology_sync();
+            }
+
+            let _ = tbulk_tx
+                .send(BulkSendJob::PinImage {
+                    pin_id: pin_id.clone(),
+                    target_device_id: None,
+                    origin_device_name: origin_device_name.clone(),
+                    logical_width,
+                    logical_height,
+                    scale,
+                    opacity,
+                    entry_edge,
+                    normalized_pos,
+                    carry_mode,
+                    png_bytes,
+                })
+                .await;
+            if carry_mode && !is_left_button_down() && self.carrying_pin_active.swap(false, Ordering::AcqRel) {
+                self.complete_host_pin_carry_drop();
+            }
+            self.push_log(
+                "info",
+                format!("已中继来自 {sender_name} 的跨屏贴图至 {tname}"),
+            );
+            self.emit_snapshot().await;
+            return;
+        }
+
+        // 2. Otherwise, the Pin is landing on Host!
+        // If `carry_mode` is true and Host's mouse is currently controlling the sender Client,
+        // seamlessly pull cursor focus back to Host at the exact opposite edge coordinates!
+        if carry_mode {
+            let return_info = {
+                let mut g = self.inner.write();
+                if matches!(&g.active_target, ActiveTarget::Remote { device_id, .. } if device_id == sender_id)
+                {
+                    let leave_tx = g.peers.get(sender_id).map(|p| p.control_tx.clone());
+                    let edge_in = entry_edge.unwrap_or(Edge::Right);
+                    let (rx, ry) = reentry_coords(&g.local_screen, edge_in, normalized_pos);
+                    let local_name = g.config.device_name.clone();
+                    g.active_target = ActiveTarget::Local;
+                    g.carrying_pin = None;
+                    Self::sync_udp_focus_locked(&g);
+                    Some((leave_tx, g.capture_handle.clone(), rx, ry, edge_in, local_name))
+                } else {
+                    None
+                }
+            };
+            if let Some((leave_tx, cap_opt, rx, ry, edge_in, local_name)) = return_info {
+                self.carrying_pin_active.store(false, Ordering::Release);
+                self.bump_hot_version();
+                if let Some(ltx) = leave_tx {
+                    let _ = ltx.try_send(ControlMessage::Leave);
+                }
+                if let Some(cap) = cap_opt {
+                    cap.exit_remote_mode(rx, ry);
+                }
+                self.emit_overlay(OverlayEffectEvent::EdgePortal {
+                    edge: edge_in,
+                    normalized_pos,
+                    target_name: local_name,
+                    incoming: true,
+                });
+                self.broadcast_topology_sync();
+                self.emit_snapshot().await;
+            }
+        }
+
+        self.push_log(
+            "info",
+            format!("收到来自 {origin_device_name} 的跨屏贴图（{logical_width}×{logical_height}）"),
+        );
+        self.emit_ui_action(UiActionEvent::OpenPin {
+            pin_id,
+            origin_device_name,
+            logical_width,
+            logical_height,
+            scale,
+            opacity,
+            entry_edge,
+            normalized_pos,
+            carry_mode,
+            png_bytes,
+        });
+    }
+
+    /// 1-click "Pin to Peer": send a floating sticky Pin image directly onto a target peer's screen
+    /// (works Host -> Client, Client -> Host, and Client A -> Client B via Host relay).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_pin_to_peer(
+        self: &Arc<Self>,
+        target_device_id: Option<String>,
+        pin_id: String,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f32,
+        opacity: f32,
+        png_bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        let (bulk_tx, forward_target, target_name, local_name) = {
+            let g = self.inner.read();
+            let local_name = g.config.device_name.clone();
+            match g.role {
+                DeviceRole::Host => {
+                    let peer = if let Some(ref id) = target_device_id {
+                        g.peers.get(id)
+                    } else if let ActiveTarget::Remote { ref device_id, .. } = g.active_target {
+                        g.peers.get(device_id)
+                    } else {
+                        g.peers.values().next()
+                    }
+                    .ok_or_else(|| "当前没有已连接的对端设备".to_string())?;
+                    let btx = peer
+                        .bulk_tx
+                        .clone()
+                        .ok_or_else(|| "对端高速传输通道尚未就绪".to_string())?;
+                    (btx, None, peer.identity.device_name.clone(), local_name)
+                }
+                DeviceRole::Client => {
+                    let btx = g
+                        .client_bulk_tx
+                        .clone()
+                        .ok_or_else(|| "尚未连接到主控端高速传输通道".to_string())?;
+                    let target_name = target_device_id
+                        .as_deref()
+                        .and_then(|tid| {
+                            g.client_topology_devices
+                                .iter()
+                                .find(|d| d.device_id == tid)
+                                .map(|d| d.device_name.clone())
+                        })
+                        .or_else(|| g.client_connected_host.clone())
+                        .unwrap_or_else(|| "主控端".to_string());
+                    (btx, target_device_id, target_name, local_name)
+                }
+                DeviceRole::Stopped => return Err("请先启动主控或被控模式并连接设备".to_string()),
+            }
+        };
+
+        bulk_tx
+            .send(BulkSendJob::PinImage {
+                pin_id,
+                target_device_id: forward_target,
+                origin_device_name: local_name,
+                logical_width,
+                logical_height,
+                scale,
+                opacity,
+                entry_edge: None,
+                normalized_pos: 0.5,
+                carry_mode: false,
+                png_bytes,
+            })
+            .await
+            .map_err(|_| "发送贴图失败：传输通道已关闭".to_string())?;
+
+        self.push_log("info", format!("已将贴图瞬移至 {target_name}"));
+        self.emit_snapshot().await;
+        Ok(target_name)
+    }
+
+    /// Drag-to-edge seamless Pin handoff: transmits the Pin to the neighbor across `edge`,
+    /// switches cursor focus across the edge in lockstep, and spawns the Pin in live carry mode.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handoff_pin_across_edge(
+        self: &Arc<Self>,
+        pin_id: String,
+        edge: Edge,
+        normalized_pos: f32,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f32,
+        opacity: f32,
+        png_bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        let role = self.inner.read().role;
+        match role {
+            DeviceRole::Host => {
+                let setup = {
+                    let mut g = self.inner.write();
+                    let Some(neighbor) = g.topology.neighbor_of(HOST_NODE_ID, edge) else {
+                        return Err("该屏幕边缘没有连接相邻设备".to_string());
+                    };
+                    let target_id = neighbor.device_id.clone();
+                    let Some(peer) = g.peers.get(&target_id) else {
+                        return Err("目标设备未连接".to_string());
+                    };
+                    if !peer.inject_ready {
+                        return Err(format!(
+                            "无法拖入 {}：对方尚未授予系统辅助功能权限",
+                            peer.identity.device_name
+                        ));
+                    }
+                    let Some(btx) = peer.bulk_tx.clone() else {
+                        return Err(format!(
+                            "{} 的传输通道尚未就绪",
+                            peer.identity.device_name
+                        ));
+                    };
+                    let peer_name = peer.identity.device_name.clone();
+                    let peer_os = peer.identity.os;
+                    let peer_screen = peer.screen.clone();
+                    let ctrl_tx = peer.control_tx.clone();
+                    let host_screen = g.local_screen.clone();
+                    let local_name = g.config.device_name.clone();
+                    let cap_opt = g.capture_handle.clone();
+                    let (cx, cy) =
+                        edge_entry_coords(&peer_screen, edge.opposite(), normalized_pos);
+
+                    g.active_target = ActiveTarget::Remote {
+                        device_id: target_id.clone(),
+                        device_name: peer_name.clone(),
+                        os: peer_os,
+                        screen: peer_screen,
+                        cursor_x: cx,
+                        cursor_y: cy,
+                    };
+                    g.carrying_pin = Some((target_id, pin_id.clone()));
+                    Self::sync_udp_focus_locked(&g);
+                    (
+                        peer_name,
+                        local_name,
+                        ctrl_tx,
+                        btx,
+                        host_screen,
+                        cap_opt,
+                    )
+                };
+
+                let (peer_name, local_name, ctrl_tx, bulk_tx, host_screen, cap_opt) = setup;
+                self.carrying_pin_active.store(true, Ordering::Release);
+                self.bump_hot_version();
+
+                // Enter remote cursor capture immediately and beam the Pin over BulkTransfer.
+                let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
+                let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
+                let _ = ctrl_tx.try_send(ControlMessage::Enter {
+                    edge: edge.opposite(),
+                    normalized_pos,
+                });
+                if let Some(cap) = cap_opt {
+                    cap.enter_remote_mode(anchor_x, anchor_y);
+                }
+
+                // Race guard: if user already released physical LButton right as edge triggered,
+                // mark carry_mode = false (or emit PinCarryDrop immediately) so it never gets stuck!
+                let still_holding = is_left_button_down();
+                if !still_holding {
+                    self.carrying_pin_active.store(false, Ordering::Release);
+                    self.inner.write().carrying_pin = None;
+                }
+
+                self.emit_overlay(OverlayEffectEvent::EdgePortal {
+                    edge,
+                    normalized_pos,
+                    target_name: peer_name.clone(),
+                    incoming: false,
+                });
+
+                bulk_tx
+                    .send(BulkSendJob::PinImage {
+                        pin_id: pin_id.clone(),
+                        target_device_id: None,
+                        origin_device_name: local_name,
+                        logical_width,
+                        logical_height,
+                        scale,
+                        opacity,
+                        entry_edge: Some(edge.opposite()),
+                        normalized_pos,
+                        carry_mode: still_holding,
+                        png_bytes,
+                    })
+                    .await
+                    .map_err(|_| "跨屏拖入贴图失败：通道已断开".to_string())?;
+
+                // Re-check after async send in case button was released during the ~2ms channel send
+                if still_holding
+                    && !is_left_button_down()
+                    && self.carrying_pin_active.swap(false, Ordering::AcqRel)
+                {
+                    self.complete_host_pin_carry_drop();
+                }
+
+                self.push_log("info", format!("已将悬浮贴图跨屏拖入 {peer_name}"));
+                self.broadcast_topology_sync();
+                self.emit_snapshot().await;
+                Ok(peer_name)
+            }
+            DeviceRole::Client => {
+                let edges = self.connected_neighbor_edges();
+                let edge_idx = match edge {
+                    Edge::Left => 0,
+                    Edge::Right => 1,
+                    Edge::Top => 2,
+                    Edge::Bottom => 3,
+                };
+                let Some((target_id, target_name)) = edges[edge_idx].clone() else {
+                    return Err("该屏幕边缘没有连接相邻设备".to_string());
+                };
+                let (bulk_tx, local_name) = {
+                    let g = self.inner.read();
+                    let btx = g
+                        .client_bulk_tx
+                        .clone()
+                        .ok_or_else(|| "传输通道尚未就绪".to_string())?;
+                    (btx, g.config.device_name.clone())
+                };
+
+                self.emit_overlay(OverlayEffectEvent::EdgePortal {
+                    edge,
+                    normalized_pos,
+                    target_name: target_name.clone(),
+                    incoming: false,
+                });
+
+                bulk_tx
+                    .send(BulkSendJob::PinImage {
+                        pin_id,
+                        target_device_id: Some(target_id),
+                        origin_device_name: local_name,
+                        logical_width,
+                        logical_height,
+                        scale,
+                        opacity,
+                        entry_edge: Some(edge.opposite()),
+                        normalized_pos,
+                        carry_mode: true,
+                        png_bytes,
+                    })
+                    .await
+                    .map_err(|_| "跨屏拖出贴图失败：传输通道已关闭".to_string())?;
+
+                self.push_log("info", format!("已将悬浮贴图跨屏拖至 {target_name}"));
+                self.emit_snapshot().await;
+                Ok(target_name)
+            }
+            DeviceRole::Stopped => Err("未连接到任何设备".to_string()),
+        }
+    }
+
+    /// Write a PNG image (e.g. from Snip or Pin) directly to local OS clipboard, record it into
+    /// Clipboard Vault, and broadcast it to all connected peers!
+    pub async fn write_png_to_clipboard(
+        self: &Arc<Self>,
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let hash = crosslink_clipboard::sha256_bytes(&png_bytes);
+        let cb_ref = self.clipboard.clone();
+        let data_for_cb = png_bytes.clone();
+        let (wr, thumb) = tokio::task::spawn_blocking(move || {
+            let wr = cb_ref.write_remote_image_png(&data_for_cb, hash);
+            let thumb = if wr.is_ok() {
+                make_png_thumbnail_data_url(&data_for_cb)
+            } else {
+                None
+            };
+            (wr, thumb)
+        })
+        .await
+        .map_err(|e| format!("剪贴板任务异常: {e}"))?;
+
+        wr.map_err(|e| format!("写入剪贴板图片失败: {e}"))?;
+
+        let (local_id, local_name, targets, disk_job) = {
+            let mut g = self.inner.write();
+            let ts = now_hms();
+            let label = format!("{} (截图)", g.config.device_name);
+            g.vault.record_image_with_thumb(
+                ts.clone(),
+                label.clone(),
+                width,
+                height,
+                png_bytes.clone(),
+                thumb,
+                hash,
+            );
+            let disk = g.vault.prepare_disk_payload();
+            if g.clipboard_history.len() >= 25 {
+                g.clipboard_history.pop_back();
+            }
+            g.clipboard_history.push_front(ClipboardHistoryEntry {
+                id: Uuid::new_v4().to_string(),
+                timestamp: ts,
+                source_device: label,
+                kind: ClipboardEntryKind::Image,
+                summary: format!("截图 {width}×{height}"),
+                size_bytes: png_bytes.len() as u64,
+                transfer_id: None,
+            });
+            let list: Vec<(Option<mpsc::Sender<BulkSendJob>>, mpsc::Sender<ControlMessage>)> =
+                if g.paused || !g.config.clipboard_sync_image {
+                    Vec::new()
+                } else {
+                    match g.role {
+                        DeviceRole::Host => g
+                            .peers
+                            .values()
+                            .map(|p| (p.bulk_tx.clone(), p.control_tx.clone()))
+                            .collect(),
+                        DeviceRole::Client => g
+                            .client_control_tx
+                            .iter()
+                            .map(|ctx| (g.client_bulk_tx.clone(), ctx.clone()))
+                            .collect(),
+                        DeviceRole::Stopped => Vec::new(),
+                    }
+                };
+            (g.config.device_id.clone(), g.config.device_name.clone(), list, disk)
+        };
+
+        if let Some((path, json)) = disk_job {
+            tokio::task::spawn_blocking(move || {
+                ClipboardVault::write_disk_payload(path, json);
+            });
+        }
+
+        if !targets.is_empty() {
+            let seq = self.clipboard_seq.fetch_add(1, Ordering::Relaxed);
+            let offload = png_bytes.len() > CLIPBOARD_IMAGE_BULK_THRESHOLD;
+            for (btx, ctx) in targets {
+                if offload {
+                    if let Some(tx) = btx {
+                        let _ = tx
+                            .send(BulkSendJob::ClipboardImage {
+                                origin_device_id: local_id.clone(),
+                                content_hash: hash,
+                                width,
+                                height,
+                                png_bytes: png_bytes.clone(),
+                            })
+                            .await;
+                        continue;
+                    }
+                }
+                let _ = ctx
+                    .send(ControlMessage::ClipboardSync {
+                        seq,
+                        origin_device_id: local_id.clone(),
+                        content_hash: hash,
+                        payload: ClipboardPayload::ImagePng {
+                            width,
+                            height,
+                            data: png_bytes.clone(),
+                        },
+                    })
+                    .await;
+            }
+        }
+
+        self.push_log(
+            "info",
+            format!("{local_name} 截图已复制到剪贴板（{width}×{height}）并同步至联机设备"),
+        );
+        self.emit_snapshot().await;
+        Ok(())
     }
 }
 

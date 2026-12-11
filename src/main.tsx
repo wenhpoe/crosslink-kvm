@@ -6,6 +6,8 @@ import { OverlayWindow } from "./windows/OverlayWindow";
 import { VaultPopupWindow } from "./windows/VaultPopupWindow";
 import { PipWindow } from "./windows/PipWindow";
 import { SidecarWindow } from "./windows/SidecarWindow";
+import { SnipWindow } from "./windows/SnipWindow";
+import { PinWindow } from "./windows/PinWindow";
 import "./styles.css";
 
 const hash = window.location.hash;
@@ -15,6 +17,8 @@ const RootView: React.FC = () => {
   if (hash.startsWith("#vault")) return <VaultPopupWindow />;
   if (hash.startsWith("#pip")) return <PipWindow />;
   if (hash.startsWith("#sidecar")) return <SidecarWindow />;
+  if (hash.startsWith("#snip")) return <SnipWindow />;
+  if (hash.startsWith("#pin")) return <PinWindow />;
   return (
     <ErrorBoundary scope="CONSOLE">
       <App />

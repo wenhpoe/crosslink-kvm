@@ -1,7 +1,8 @@
-use crosslink_input::get_screen_info;
+use crosslink_input::{get_cursor_position, get_screen_info};
 use crosslink_protocol::{MonitorRect, StreamQuality};
 use image::codecs::jpeg::JpegEncoder;
-use image::ColorType;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::{ColorType, ImageEncoder};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
@@ -25,6 +26,22 @@ pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
     pub jpeg_bytes: Vec<u8>,
+}
+
+/// Full-resolution lossless frozen monitor screenshot used by CrossLink's free-region Snip tool.
+#[derive(Debug, Clone)]
+pub struct SnipCaptureResult {
+    pub monitor_index: u32,
+    /// Native OS monitor coordinates (physical px on Windows/Linux, logical points on macOS).
+    pub monitor_x: i32,
+    pub monitor_y: i32,
+    pub monitor_width: i32,
+    pub monitor_height: i32,
+    /// Actual captured PNG dimensions in native pixels (e.g. 2x Retina on macOS).
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    /// Fast lossless PNG payload.
+    pub png_bytes: Vec<u8>,
 }
 
 pub fn quality_params(quality: StreamQuality) -> (u32, u8, u64) {
@@ -69,6 +86,92 @@ fn encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<V
     enc.encode(rgb, width, height, ColorType::Rgb8.into())
         .map_err(|e| CaptureError::Failed(format!("JPEG encode failed: {e}")))?;
     Ok(out)
+}
+
+/// Fast lossless RGB PNG encoder from strided 32-bit BGRA pixels (30-50ms for 1080p/Retina).
+#[allow(dead_code)]
+fn encode_bgra_strided_fast_png(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+) -> Result<Vec<u8>, CaptureError> {
+    if width == 0 || height == 0 {
+        return Err(CaptureError::Failed("Empty capture dimensions".into()));
+    }
+    let stride = bytes_per_row.max(width * 4);
+    let mut rgb = vec![0u8; width * height * 3];
+    for y in 0..height {
+        let src_row = y * stride;
+        let dst_row = y * width * 3;
+        for x in 0..width {
+            let sp = src_row + x * 4;
+            let dp = dst_row + x * 3;
+            if sp + 2 < bgra.len() {
+                rgb[dp] = bgra[sp + 2];
+                rgb[dp + 1] = bgra[sp + 1];
+                rgb[dp + 2] = bgra[sp];
+            }
+        }
+    }
+    let mut out = Vec::with_capacity((width * height / 3).max(16384));
+    let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Sub);
+    enc.write_image(&rgb, width as u32, height as u32, ColorType::Rgb8.into())
+        .map_err(|e| CaptureError::Failed(format!("PNG encode failed: {e}")))?;
+    Ok(out)
+}
+
+fn select_monitor_at_cursor() -> (u32, MonitorRect) {
+    let (cx, cy) = get_cursor_position();
+    let info = get_screen_info();
+    for (idx, m) in info.monitors.iter().enumerate() {
+        if cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height {
+            return (idx as u32, m.clone());
+        }
+    }
+    for (idx, m) in info.monitors.iter().enumerate() {
+        if m.is_primary {
+            return (idx as u32, m.clone());
+        }
+    }
+    if let Some(first) = info.monitors.into_iter().next() {
+        return (0, first);
+    }
+    (
+        0,
+        MonitorRect {
+            x: info.virtual_x,
+            y: info.virtual_y,
+            width: info.virtual_width.max(1),
+            height: info.virtual_height.max(1),
+            scale_factor: 1.0,
+            is_primary: true,
+        },
+    )
+}
+
+/// Capture a full-resolution lossless PNG freeze-frame of whichever monitor currently contains
+/// the mouse cursor (multi-monitor & HiDPI/Retina safe).
+pub fn capture_monitor_at_cursor_png() -> Result<SnipCaptureResult, CaptureError> {
+    let (monitor_index, mon) = select_monitor_at_cursor();
+
+    #[cfg(windows)]
+    {
+        win_capture::capture_rect_png(&mon, monitor_index)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac_capture::capture_rect_png(&mon, monitor_index)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_capture::capture_rect_png(&mon, monitor_index)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (monitor_index, mon);
+        Err(CaptureError::Failed("Unsupported OS".into()))
+    }
 }
 
 /// Fast single-pass strided BGRA -> scaled RGB downsampler writing into a reusable buffer
@@ -323,7 +426,8 @@ pub fn open_sidecar_display(width: u32, height: u32, fps: u32) -> Result<Virtual
 #[cfg(windows)]
 mod win_capture {
     use super::{
-        downscale_bgra_strided_to_rgb, encode_rgb_jpeg, CaptureError, CaptureScratch, CapturedFrame,
+        downscale_bgra_strided_to_rgb, encode_bgra_strided_fast_png, encode_rgb_jpeg, CaptureError,
+        CaptureScratch, CapturedFrame, SnipCaptureResult,
     };
     use crosslink_protocol::MonitorRect;
     use std::ffi::c_void;
@@ -418,6 +522,83 @@ mod win_capture {
             })
         }
     }
+
+    pub fn capture_rect_png(
+        mon: &MonitorRect,
+        monitor_index: u32,
+    ) -> Result<SnipCaptureResult, CaptureError> {
+        let w = mon.width.max(1);
+        let h = mon.height.max(1);
+
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return Err(CaptureError::Failed("GetDC(NULL) returned null".into()));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(CaptureError::Failed("CreateCompatibleDC failed".into()));
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(CaptureError::Failed("CreateCompatibleBitmap failed".into()));
+            }
+
+            let old = SelectObject(mem_dc, bmp);
+            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, mon.x, mon.y, SRCCOPY);
+            if ok == 0 {
+                SelectObject(mem_dc, old);
+                DeleteObject(bmp);
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err(CaptureError::Failed("BitBlt failed".into()));
+            }
+
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            let lines = GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                h as u32,
+                bgra.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+
+            if lines == 0 {
+                return Err(CaptureError::Failed("GetDIBits returned 0".into()));
+            }
+
+            let png_bytes =
+                encode_bgra_strided_fast_png(&bgra, w as usize, h as usize, (w as usize) * 4)?;
+            Ok(SnipCaptureResult {
+                monitor_index,
+                monitor_x: mon.x,
+                monitor_y: mon.y,
+                monitor_width: w,
+                monitor_height: h,
+                pixel_width: w as u32,
+                pixel_height: h as u32,
+                png_bytes,
+            })
+        }
+    }
 }
 
 // =========================================================================
@@ -427,7 +608,8 @@ mod win_capture {
 #[cfg(target_os = "macos")]
 mod mac_capture {
     use super::{
-        downscale_bgra_strided_to_rgb, encode_rgb_jpeg, CaptureError, CaptureScratch, CapturedFrame,
+        downscale_bgra_strided_to_rgb, encode_bgra_strided_fast_png, encode_rgb_jpeg, CaptureError,
+        CaptureScratch, CapturedFrame, SnipCaptureResult,
     };
     use crosslink_protocol::MonitorRect;
     use image::imageops::FilterType;
@@ -595,6 +777,127 @@ mod mac_capture {
             width: w,
             height: h,
             jpeg_bytes,
+        })
+    }
+
+    fn parse_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+        if png.len() >= 24 && &png[0..8] == b"\x89PNG\r\n\x1a\n" {
+            let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+            let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        None
+    }
+
+    fn capture_in_memory_cg_png(
+        mon: &MonitorRect,
+        monitor_index: u32,
+    ) -> Option<SnipCaptureResult> {
+        unsafe {
+            let mut displays = [0u32; 16];
+            let mut count = 0u32;
+            let disp_id = if CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) == 0
+                && count > 0
+            {
+                displays
+                    .get(monitor_index as usize)
+                    .copied()
+                    .unwrap_or(displays[0])
+            } else {
+                CGMainDisplayID()
+            };
+
+            let img = CGDisplayCreateImage(disp_id);
+            if img.is_null() {
+                return None;
+            }
+            let w = CGImageGetWidth(img);
+            let h = CGImageGetHeight(img);
+            let bpr = CGImageGetBytesPerRow(img);
+            let bpp = CGImageGetBitsPerPixel(img);
+            if w == 0 || h == 0 || bpp != 32 {
+                CGImageRelease(img);
+                return None;
+            }
+            let provider = CGImageGetDataProvider(img);
+            if provider.is_null() {
+                CGImageRelease(img);
+                return None;
+            }
+            let cf_data = CGDataProviderCopyData(provider);
+            if cf_data.is_null() {
+                CGImageRelease(img);
+                return None;
+            }
+            let len = CFDataGetLength(cf_data).max(0) as usize;
+            let ptr = CFDataGetBytePtr(cf_data);
+            let res = if !ptr.is_null() && len >= bpr * h {
+                let bgra = std::slice::from_raw_parts(ptr, len);
+                encode_bgra_strided_fast_png(bgra, w, h, bpr)
+                    .ok()
+                    .map(|png_bytes| SnipCaptureResult {
+                        monitor_index,
+                        monitor_x: mon.x,
+                        monitor_y: mon.y,
+                        monitor_width: mon.width.max(1),
+                        monitor_height: mon.height.max(1),
+                        pixel_width: w as u32,
+                        pixel_height: h as u32,
+                        png_bytes,
+                    })
+            } else {
+                None
+            };
+            CFRelease(cf_data);
+            CGImageRelease(img);
+            res
+        }
+    }
+
+    pub fn capture_rect_png(
+        mon: &MonitorRect,
+        monitor_index: u32,
+    ) -> Result<SnipCaptureResult, CaptureError> {
+        if let Some(res) = capture_in_memory_cg_png(mon, monitor_index) {
+            return Ok(res);
+        }
+
+        // macOS 15+ safe fallback via `/usr/sbin/screencapture -x -t png` (zero re-encode!).
+        let tmp = TempFileGuard(
+            std::env::temp_dir().join(format!("crosslink-snip-{}.png", uuid::Uuid::new_v4())),
+        );
+        let rect_arg = format!(
+            "{},{},{},{}",
+            mon.x,
+            mon.y,
+            mon.width.max(1),
+            mon.height.max(1)
+        );
+        let status = Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-t", "png", "-R", &rect_arg])
+            .arg(&tmp.0)
+            .status()
+            .map_err(|e| CaptureError::Failed(format!("screencapture launch failed: {e}")))?;
+        if !status.success() {
+            return Err(CaptureError::Failed(
+                "截图失败：请在 macOS「系统设置 -> 隐私与安全性 -> 录屏与系统录音」允许 CrossLink KVM".into(),
+            ));
+        }
+        let png_bytes = std::fs::read(&tmp.0)
+            .map_err(|e| CaptureError::Failed(format!("read capture png failed: {e}")))?;
+        let (pw, ph) = parse_png_dimensions(&png_bytes)
+            .unwrap_or((mon.width.max(1) as u32, mon.height.max(1) as u32));
+        Ok(SnipCaptureResult {
+            monitor_index,
+            monitor_x: mon.x,
+            monitor_y: mon.y,
+            monitor_width: mon.width.max(1),
+            monitor_height: mon.height.max(1),
+            pixel_width: pw,
+            pixel_height: ph,
+            png_bytes,
         })
     }
 }
@@ -767,7 +1070,8 @@ mod mac_virtual_display {
 #[cfg(target_os = "linux")]
 mod linux_capture {
     use super::{
-        downscale_bgra_strided_to_rgb, encode_rgb_jpeg, CaptureError, CaptureScratch, CapturedFrame,
+        downscale_bgra_strided_to_rgb, encode_bgra_strided_fast_png, encode_rgb_jpeg, CaptureError,
+        CaptureScratch, CapturedFrame, SnipCaptureResult,
     };
     use crosslink_protocol::MonitorRect;
     use x11rb::connection::Connection;
@@ -806,6 +1110,47 @@ mod linux_capture {
             width: dst_w,
             height: dst_h,
             jpeg_bytes,
+        })
+    }
+
+    pub fn capture_rect_png(
+        mon: &MonitorRect,
+        monitor_index: u32,
+    ) -> Result<SnipCaptureResult, CaptureError> {
+        let (conn, screen_num) = RustConnection::connect(None)
+            .map_err(|e| CaptureError::Failed(format!("X11 connect failed: {e}")))?;
+        let root = conn.setup().roots[screen_num].root;
+        let w = mon.width.max(1) as u16;
+        let h = mon.height.max(1) as u16;
+        let reply = conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                root,
+                mon.x as i16,
+                mon.y as i16,
+                w,
+                h,
+                !0,
+            )
+            .map_err(|e| CaptureError::Failed(format!("X11 get_image failed: {e}")))?
+            .reply()
+            .map_err(|e| CaptureError::Failed(format!("X11 get_image reply failed: {e}")))?;
+
+        let png_bytes = encode_bgra_strided_fast_png(
+            &reply.data,
+            w as usize,
+            h as usize,
+            (w as usize) * 4,
+        )?;
+        Ok(SnipCaptureResult {
+            monitor_index,
+            monitor_x: mon.x,
+            monitor_y: mon.y,
+            monitor_width: w as i32,
+            monitor_height: h as i32,
+            pixel_width: w as u32,
+            pixel_height: h as u32,
+            png_bytes,
         })
     }
 }

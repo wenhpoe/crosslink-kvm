@@ -385,6 +385,13 @@ pub enum ControlMessage {
         destination_path: Option<String>,
         note: Option<String>,
     },
+    /// Host -> Client: trigger local free-region screenshot overlay (`#snip`) on the focused peer.
+    SnipStart,
+    /// Host -> Client: user released the physical mouse button while carrying a cross-screen Pin,
+    /// anchoring the floating Pin at its current cursor position.
+    PinCarryDrop {
+        pin_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +443,24 @@ pub enum BulkMessage {
         height: u32,
         quality: StreamQuality,
         jpeg_bytes: Vec<u8>,
+    },
+    /// Transfer a floating sticky Pin image (either via 1-click "Pin to Peer" or live drag-to-edge handoff).
+    PinImage {
+        pin_id: String,
+        /// Optional final destination peer ID when relayed through Host (Client A -> Host -> Client B).
+        target_device_id: Option<String>,
+        origin_device_name: String,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f32,
+        opacity: f32,
+        /// Screen edge on the RECEIVER where the Pin entered (e.g. Left if dragged off sender's Right).
+        entry_edge: Option<Edge>,
+        /// Normalized coordinate along `entry_edge` (`0.0..=1.0`).
+        normalized_pos: f32,
+        /// When true, receiver spawns the Pin attached to the live cursor until mouse-up / click.
+        carry_mode: bool,
+        png_bytes: Vec<u8>,
     },
 }
 
@@ -539,5 +564,34 @@ mod tests {
         assert_eq!(KeyCode::AltLeft.swap_alt_meta(), KeyCode::MetaLeft);
         assert_eq!(KeyCode::MetaLeft.swap_alt_meta(), KeyCode::AltLeft);
         assert_eq!(KeyCode::ControlLeft.swap_alt_meta(), KeyCode::ControlLeft);
+    }
+
+    #[test]
+    fn snip_and_pin_messages_roundtrip() {
+        let ctrl = ControlMessage::PinCarryDrop {
+            pin_id: "pin-123".into(),
+        };
+        let raw = encode_message(&ctrl).unwrap();
+        assert_eq!(decode_message::<ControlMessage>(&raw).unwrap(), ctrl);
+
+        let snip = ControlMessage::SnipStart;
+        let raw_snip = encode_message(&snip).unwrap();
+        assert_eq!(decode_message::<ControlMessage>(&raw_snip).unwrap(), snip);
+
+        let bulk = BulkMessage::PinImage {
+            pin_id: "pin-123".into(),
+            target_device_id: Some("dev-b".into()),
+            origin_device_name: "MacBook".into(),
+            logical_width: 420,
+            logical_height: 260,
+            scale: 1.25,
+            opacity: 0.9,
+            entry_edge: Some(Edge::Left),
+            normalized_pos: 0.42,
+            carry_mode: true,
+            png_bytes: vec![137, 80, 78, 71, 13, 10, 26, 10],
+        };
+        let raw_bulk = encode_message(&bulk).unwrap();
+        assert_eq!(decode_message::<BulkMessage>(&raw_bulk).unwrap(), bulk);
     }
 }

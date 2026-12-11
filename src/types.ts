@@ -245,6 +245,7 @@ export interface AppConfig {
   minimize_to_tray_on_close: boolean;
   theme: string;
   auto_check_updates: boolean;
+  snip_hotkey: string;
   peer_positions: Record<string, GridPos>;
   peer_profiles: Record<string, PeerProfile>;
   remembered_peers: RememberedPeer[];

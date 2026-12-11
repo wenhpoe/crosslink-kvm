@@ -1,6 +1,6 @@
 use crate::{
     decode_file_uri_to_path, desktop_drop_target, edge_entry_coords, maybe_swap_key,
-    shorten_display_path, CapturedEvent, GlobalHotkey, InputCaptureHandle, InputError,
+    shorten_display_path, CapturedEvent, GlobalHotkey, HotkeySpec, InputCaptureHandle, InputError,
     InputInjector, ModifierState, PlatformDiagnostics,
 };
 use crosslink_protocol::{
@@ -47,11 +47,13 @@ use windows_sys::Win32::UI::Input::{
     RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
+    INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE,
+    VK_LBUTTON,
 };
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, ShellExecuteW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -63,8 +65,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_STYLE, HHOOK, HWND_TOPMOST,
     KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSLLHOOKSTRUCT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_HOTKEY,
+    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
@@ -583,6 +585,10 @@ pub fn get_cursor_position() -> (i32, i32) {
     }
 }
 
+pub fn is_left_button_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+}
+
 /// Detect whether the foreground Windows window is a true borderless/exclusive fullscreen app
 /// (game, fullscreen video, PPT) while ignoring our own windows and normal maximized desktop apps.
 pub fn is_foreground_fullscreen() -> bool {
@@ -848,6 +854,8 @@ struct HookSharedState {
     ctrl_down: AtomicBool,
     alt_down: AtomicBool,
     shift_down: AtomicBool,
+    meta_down: AtomicBool,
+    snip_hotkey_packed: AtomicU32,
     // Cross-screen file drag state
     local_left_down: AtomicBool,
     remote_file_dragging: AtomicBool,
@@ -885,6 +893,8 @@ fn shared_hook_state() -> &'static Arc<HookSharedState> {
             ctrl_down: AtomicBool::new(false),
             alt_down: AtomicBool::new(false),
             shift_down: AtomicBool::new(false),
+            meta_down: AtomicBool::new(false),
+            snip_hotkey_packed: AtomicU32::new(HotkeySpec::pack(Some(HotkeySpec::default_snip()))),
             local_left_down: AtomicBool::new(false),
             remote_file_dragging: AtomicBool::new(false),
             connected_edges_mask: AtomicU8::new(0),
@@ -1599,11 +1609,32 @@ unsafe extern "system" fn low_level_keyboard_proc(
             KeyCode::ShiftLeft | KeyCode::ShiftRight => {
                 state.shift_down.store(pressed, Ordering::Relaxed);
             }
+            KeyCode::MetaLeft | KeyCode::MetaRight => {
+                state.meta_down.store(pressed, Ordering::Relaxed);
+            }
             _ => {}
         }
 
         let ctrl = state.ctrl_down.load(Ordering::Relaxed);
         let alt = state.alt_down.load(Ordering::Relaxed);
+        let shift = state.shift_down.load(Ordering::Relaxed);
+        let meta = state.meta_down.load(Ordering::Relaxed);
+
+        // Customizable global screenshot hotkey (works seamlessly in both local & remote focus).
+        if pressed
+            && !code.is_modifier()
+            && HotkeySpec::matches_packed(
+                state.snip_hotkey_packed.load(Ordering::Relaxed),
+                ctrl,
+                alt,
+                shift,
+                meta,
+                code,
+            )
+        {
+            emit_event(CapturedEvent::HotkeyTriggered(GlobalHotkey::TriggerSnip));
+            return 1;
+        }
 
         if pressed && ctrl && alt {
             match code {
@@ -1726,6 +1757,12 @@ impl InputCaptureHandle for WindowsCaptureHandle {
         }
     }
 
+    fn set_snip_hotkey(&self, spec: Option<HotkeySpec>) {
+        shared_hook_state()
+            .snip_hotkey_packed
+            .store(HotkeySpec::pack(spec), Ordering::Relaxed);
+    }
+
     fn stop(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -1760,6 +1797,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         state.ctrl_down.store(false, Ordering::Relaxed);
         state.alt_down.store(false, Ordering::Relaxed);
         state.shift_down.store(false, Ordering::Relaxed);
+        state.meta_down.store(false, Ordering::Relaxed);
         state.local_left_down.store(false, Ordering::Release);
         state.remote_file_dragging.store(false, Ordering::Release);
         state.drag_catch_suppressed.store(false, Ordering::Release);
@@ -2155,6 +2193,199 @@ pub fn create_injector() -> Result<Box<dyn InputInjector>, InputError> {
             updated_at: Instant::now(),
         }),
     }))
+}
+
+fn keycode_to_win_hotkey_vk(code: KeyCode) -> Option<u32> {
+    Some(match code {
+        KeyCode::KeyA => b'A' as u32,
+        KeyCode::KeyB => b'B' as u32,
+        KeyCode::KeyC => b'C' as u32,
+        KeyCode::KeyD => b'D' as u32,
+        KeyCode::KeyE => b'E' as u32,
+        KeyCode::KeyF => b'F' as u32,
+        KeyCode::KeyG => b'G' as u32,
+        KeyCode::KeyH => b'H' as u32,
+        KeyCode::KeyI => b'I' as u32,
+        KeyCode::KeyJ => b'J' as u32,
+        KeyCode::KeyK => b'K' as u32,
+        KeyCode::KeyL => b'L' as u32,
+        KeyCode::KeyM => b'M' as u32,
+        KeyCode::KeyN => b'N' as u32,
+        KeyCode::KeyO => b'O' as u32,
+        KeyCode::KeyP => b'P' as u32,
+        KeyCode::KeyQ => b'Q' as u32,
+        KeyCode::KeyR => b'R' as u32,
+        KeyCode::KeyS => b'S' as u32,
+        KeyCode::KeyT => b'T' as u32,
+        KeyCode::KeyU => b'U' as u32,
+        KeyCode::KeyV => b'V' as u32,
+        KeyCode::KeyW => b'W' as u32,
+        KeyCode::KeyX => b'X' as u32,
+        KeyCode::KeyY => b'Y' as u32,
+        KeyCode::KeyZ => b'Z' as u32,
+        KeyCode::Digit0 => b'0' as u32,
+        KeyCode::Digit1 => b'1' as u32,
+        KeyCode::Digit2 => b'2' as u32,
+        KeyCode::Digit3 => b'3' as u32,
+        KeyCode::Digit4 => b'4' as u32,
+        KeyCode::Digit5 => b'5' as u32,
+        KeyCode::Digit6 => b'6' as u32,
+        KeyCode::Digit7 => b'7' as u32,
+        KeyCode::Digit8 => b'8' as u32,
+        KeyCode::Digit9 => b'9' as u32,
+        KeyCode::F1 => 0x70,
+        KeyCode::F2 => 0x71,
+        KeyCode::F3 => 0x72,
+        KeyCode::F4 => 0x73,
+        KeyCode::F5 => 0x74,
+        KeyCode::F6 => 0x75,
+        KeyCode::F7 => 0x76,
+        KeyCode::F8 => 0x77,
+        KeyCode::F9 => 0x78,
+        KeyCode::F10 => 0x79,
+        KeyCode::F11 => 0x7A,
+        KeyCode::F12 => 0x7B,
+        KeyCode::Space => 0x20,
+        KeyCode::PrintScreen => 0x2C,
+        KeyCode::Insert => 0x2D,
+        KeyCode::Delete => 0x2E,
+        KeyCode::Home => 0x24,
+        KeyCode::End => 0x23,
+        KeyCode::PageUp => 0x21,
+        KeyCode::PageDown => 0x22,
+        KeyCode::ArrowLeft => 0x25,
+        KeyCode::ArrowUp => 0x26,
+        KeyCode::ArrowRight => 0x27,
+        KeyCode::ArrowDown => 0x28,
+        KeyCode::Minus => 0xBD,
+        KeyCode::Equal => 0xBB,
+        KeyCode::BracketLeft => 0xDB,
+        KeyCode::BracketRight => 0xDD,
+        KeyCode::Backslash => 0xDC,
+        KeyCode::Semicolon => 0xBA,
+        KeyCode::Quote => 0xDE,
+        KeyCode::Backquote => 0xC0,
+        KeyCode::Comma => 0xBC,
+        KeyCode::Period => 0xBE,
+        KeyCode::Slash => 0xBF,
+        _ => return None,
+    })
+}
+
+const WM_APP_RELOAD_HOTKEY: u32 = WM_APP + 51;
+const STANDALONE_HOTKEY_ID: i32 = 0x434C; // "CL"
+
+struct WinStandaloneState {
+    spec: Mutex<Option<HotkeySpec>>,
+    suspended: AtomicBool,
+    thread_id: AtomicU32,
+}
+
+pub(crate) struct WinStandaloneHotkey {
+    state: Arc<WinStandaloneState>,
+}
+
+impl WinStandaloneHotkey {
+    pub fn start(spec: Option<HotkeySpec>, on_trigger: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let state = Arc::new(WinStandaloneState {
+            spec: Mutex::new(spec),
+            suspended: AtomicBool::new(false),
+            thread_id: AtomicU32::new(0),
+        });
+        let th_state = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("crosslink-win-hotkey".into())
+            .spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                th_state.thread_id.store(tid, Ordering::Release);
+
+                // Force thread message queue creation before registering hotkey
+                let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG = std::mem::zeroed();
+                let mut registered = false;
+
+                let apply = |registered: &mut bool| {
+                    if *registered {
+                        let _ = UnregisterHotKey(null_mut(), STANDALONE_HOTKEY_ID);
+                        *registered = false;
+                    }
+                    if th_state.suspended.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let cur = *th_state.spec.lock();
+                    if let Some(s) = cur {
+                        if let Some(vk) = keycode_to_win_hotkey_vk(s.key) {
+                            let mut mods: u32 = MOD_NOREPEAT;
+                            if s.alt {
+                                mods |= MOD_ALT;
+                            }
+                            if s.ctrl {
+                                mods |= MOD_CONTROL;
+                            }
+                            if s.shift {
+                                mods |= MOD_SHIFT;
+                            }
+                            if s.meta {
+                                mods |= MOD_WIN;
+                            }
+                            if RegisterHotKey(null_mut(), STANDALONE_HOTKEY_ID, mods, vk) != 0 {
+                                *registered = true;
+                            } else {
+                                debug!("Standalone RegisterHotKey busy/unavailable for {:?}", s);
+                            }
+                        }
+                    }
+                };
+
+                apply(&mut registered);
+
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_HOTKEY && msg.wParam as i32 == STANDALONE_HOTKEY_ID {
+                        if !th_state.suspended.load(Ordering::Acquire) {
+                            on_trigger();
+                        }
+                    } else if msg.message == WM_APP_RELOAD_HOTKEY {
+                        apply(&mut registered);
+                    }
+                }
+
+                if registered {
+                    let _ = UnregisterHotKey(null_mut(), STANDALONE_HOTKEY_ID);
+                }
+            });
+
+        Self { state }
+    }
+
+    pub fn set_hotkey(&self, spec: Option<HotkeySpec>) {
+        *self.state.spec.lock() = spec;
+        let tid = self.state.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_APP_RELOAD_HOTKEY, 0, 0);
+            }
+        }
+    }
+
+    pub fn set_suspended(&self, suspended: bool) {
+        self.state.suspended.store(suspended, Ordering::Release);
+        let tid = self.state.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_APP_RELOAD_HOTKEY, 0, 0);
+            }
+        }
+    }
+}
+
+impl Drop for WinStandaloneHotkey {
+    fn drop(&mut self) {
+        let tid = self.state.thread_id.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

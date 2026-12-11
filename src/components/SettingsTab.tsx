@@ -6,7 +6,9 @@ import {
   Keyboard,
   Moon,
   RefreshCw,
+  RotateCcw,
   Save,
+  Scissors,
   Sun,
   Wrench,
 } from "lucide-react";
@@ -26,6 +28,69 @@ interface Props {
   onSaveConfig: (cfg: AppConfig) => void;
 }
 
+const MODIFIER_CODES = new Set([
+  "ControlLeft",
+  "ControlRight",
+  "AltLeft",
+  "AltRight",
+  "ShiftLeft",
+  "ShiftRight",
+  "MetaLeft",
+  "MetaRight",
+]);
+
+function domEventToHotkeyString(e: KeyboardEvent): string | null {
+  if (MODIFIER_CODES.has(e.code)) return null;
+  let keyToken: string | null = null;
+  if (/^Key([A-Z])$/.test(e.code)) {
+    keyToken = e.code.slice(3);
+  } else if (/^Digit([0-9])$/.test(e.code)) {
+    keyToken = e.code.slice(5);
+  } else if (/^F([1-9]|1[0-2])$/.test(e.code)) {
+    keyToken = e.code;
+  } else {
+    const map: Record<string, string> = {
+      Space: "Space",
+      PrintScreen: "PrintScreen",
+      Insert: "Insert",
+      Delete: "Delete",
+      Home: "Home",
+      End: "End",
+      PageUp: "PageUp",
+      PageDown: "PageDown",
+      ArrowUp: "Up",
+      ArrowDown: "Down",
+      ArrowLeft: "Left",
+      ArrowRight: "Right",
+      Minus: "-",
+      Equal: "=",
+      BracketLeft: "[",
+      BracketRight: "]",
+      Backslash: "\\",
+      Semicolon: ";",
+      Quote: "'",
+      Backquote: "`",
+      Comma: ",",
+      Period: ".",
+      Slash: "/",
+    };
+    keyToken = map[e.code] ?? null;
+  }
+  if (!keyToken) return null;
+
+  const isStandaloneFn = /^F([1-9]|1[0-2])$/.test(keyToken) || keyToken === "PrintScreen";
+  const hasMod = e.ctrlKey || e.altKey || e.shiftKey || e.metaKey;
+  if (!hasMod && !isStandaloneFn) return null;
+
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Meta");
+  parts.push(keyToken);
+  return parts.join("+");
+}
+
 export const SettingsTab: React.FC<Props> = ({
   snapshot,
   theme,
@@ -39,6 +104,8 @@ export const SettingsTab: React.FC<Props> = ({
   const [draft, setDraft] = useState<AppConfig>(snapshot.config);
   const [dirty, setDirty] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [recordingSnipKey, setRecordingSnipKey] = useState(false);
+  const [hotkeyHint, setHotkeyHint] = useState<string | null>(null);
 
   const configSig = JSON.stringify(snapshot.config);
   useEffect(() => {
@@ -46,6 +113,35 @@ export const SettingsTab: React.FC<Props> = ({
       setDraft(snapshot.config);
     }
   }, [configSig, dirty]);
+
+  useEffect(() => {
+    if (!recordingSnipKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingSnipKey(false);
+        setHotkeyHint(null);
+        return;
+      }
+      if (MODIFIER_CODES.has(e.code)) return;
+      const combo = domEventToHotkeyString(e);
+      if (!combo) {
+        setHotkeyHint("请搭配 Ctrl / Alt / Shift / Cmd 修饰键，或使用 F1–F12 功能键");
+        return;
+      }
+      setRecordingSnipKey(false);
+      setHotkeyHint(null);
+      const updated: AppConfig = { ...draft, snip_hotkey: combo };
+      setDraft(updated);
+      setDirty(false);
+      onSaveConfig(updated);
+      setSavedNotice(true);
+      window.setTimeout(() => setSavedNotice(false), 1800);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [draft, onSaveConfig, recordingSnipKey]);
 
   const updateDraft = (next: AppConfig) => {
     setDirty(true);
@@ -311,6 +407,57 @@ export const SettingsTab: React.FC<Props> = ({
               </div>
             </div>
 
+            <div className="switch-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                <div>
+                  <div style={{ fontWeight: 650, display: "flex", alignItems: "center", gap: 6 }}>
+                    <Scissors size={13.5} color="var(--signal-orange)" />
+                    全局自由截图与跨屏贴图快捷键
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                    默认 Ctrl+Alt+A，自动在当前鼠标所在电脑触发；点击右侧按钮按下组合键即时生效
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className={`key-btn key-btn-sm mono ${
+                      recordingSnipKey ? "key-btn-orange" : ""
+                    }`}
+                    style={{ minWidth: 126, justifyContent: "center" }}
+                    onClick={() => {
+                      setHotkeyHint(null);
+                      setRecordingSnipKey((v) => !v);
+                    }}
+                  >
+                    {recordingSnipKey
+                      ? "请按下组合键..."
+                      : draft.snip_hotkey || "已停用"}
+                  </button>
+                  <button
+                    type="button"
+                    className="key-btn key-btn-sm"
+                    title="恢复默认 Ctrl+Alt+A"
+                    onClick={() => {
+                      setRecordingSnipKey(false);
+                      setHotkeyHint(null);
+                      const updated: AppConfig = { ...draft, snip_hotkey: "Ctrl+Alt+A" };
+                      setDraft(updated);
+                      setDirty(false);
+                      onSaveConfig(updated);
+                    }}
+                  >
+                    <RotateCcw size={12} /> 恢复默认
+                  </button>
+                </div>
+              </div>
+              {hotkeyHint && (
+                <div style={{ fontSize: 11.5, color: "var(--signal-orange)", fontWeight: 600 }}>
+                  {hotkeyHint}
+                </div>
+              )}
+            </div>
+
             <div className="switch-row">
               <div>
                 <div style={{ fontWeight: 650 }}>关闭窗口时最小化至系统托盘</div>
@@ -500,6 +647,10 @@ export const SettingsTab: React.FC<Props> = ({
               </div>
             </div>
             <div className="shortcut-grid">
+              <div className="shortcut-item">
+                <span>自由截图与跨屏贴图</span>
+                <kbd>{draft.snip_hotkey || "已停用"}</kbd>
+              </div>
               <div className="shortcut-item">
                 <span>剪贴板时光机浮窗</span>
                 <kbd>Ctrl+Alt+V</kbd>

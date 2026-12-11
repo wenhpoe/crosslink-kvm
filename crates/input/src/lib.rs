@@ -37,6 +37,346 @@ pub enum GlobalHotkey {
     FindCursorSonar,
     /// `Ctrl+Alt+L`: Sync Lock all connected machines.
     SyncLockAll,
+    /// Customizable global screenshot hotkey (default `Ctrl+Alt+A`): opens Snip on whichever
+    /// machine (Host or Client) currently holds active cursor focus.
+    TriggerSnip,
+}
+
+/// Customizable keyboard shortcut specification (modifiers + primary key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeySpec {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+    pub key: KeyCode,
+}
+
+impl HotkeySpec {
+    pub const fn default_snip() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            meta: false,
+            key: KeyCode::KeyA,
+        }
+    }
+
+    /// Pack an optional `HotkeySpec` into a lock-free `u32` for zero-overhead OS hook matching.
+    /// Layout: bit 0 = enabled, bits 1..4 = ctrl/alt/shift/meta, bits 8..23 = evdev key id.
+    pub fn pack(spec: Option<Self>) -> u32 {
+        let Some(s) = spec else {
+            return 0;
+        };
+        let Some(evdev) = s.key.to_linux_evdev() else {
+            return 0;
+        };
+        let mut bits: u32 = 1;
+        if s.ctrl {
+            bits |= 1 << 1;
+        }
+        if s.alt {
+            bits |= 1 << 2;
+        }
+        if s.shift {
+            bits |= 1 << 3;
+        }
+        if s.meta {
+            bits |= 1 << 4;
+        }
+        bits | ((evdev as u32) << 8)
+    }
+
+    /// Lock-free hotkey check suitable for Win32 `WH_KEYBOARD_LL` and macOS `CGEventTap`.
+    #[inline]
+    pub fn matches_packed(
+        packed: u32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+        key: KeyCode,
+    ) -> bool {
+        if (packed & 1) == 0 {
+            return false;
+        }
+        let Some(evdev) = key.to_linux_evdev() else {
+            return false;
+        };
+        let expected_evdev = ((packed >> 8) & 0xFFFF) as u16;
+        if evdev != expected_evdev {
+            return false;
+        }
+        let need_ctrl = (packed & (1 << 1)) != 0;
+        let need_alt = (packed & (1 << 2)) != 0;
+        let need_shift = (packed & (1 << 3)) != 0;
+        let need_meta = (packed & (1 << 4)) != 0;
+        ctrl == need_ctrl && alt == need_alt && shift == need_shift && meta == need_meta
+    }
+}
+
+/// Parse a user-friendly shortcut string such as `"Ctrl+Alt+A"`, `"Cmd+Shift+4"`, or `"F1"`.
+/// Returns `None` if empty, `"none"`, `"disabled"`, or invalid.
+pub fn parse_hotkey_string(raw: &str) -> Option<HotkeySpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("disabled")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut meta = false;
+    let mut key: Option<KeyCode> = None;
+
+    for part in trimmed.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let lower = part.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" | "ctl" => ctrl = true,
+            "alt" | "option" | "opt" => alt = true,
+            "shift" => shift = true,
+            "meta" | "cmd" | "command" | "win" | "super" | "⌘" => meta = true,
+            other => {
+                let parsed = parse_key_token(other)?;
+                key = Some(parsed);
+            }
+        }
+    }
+
+    let key = key?;
+    let is_standalone_fn = matches!(
+        key,
+        KeyCode::F1
+            | KeyCode::F2
+            | KeyCode::F3
+            | KeyCode::F4
+            | KeyCode::F5
+            | KeyCode::F6
+            | KeyCode::F7
+            | KeyCode::F8
+            | KeyCode::F9
+            | KeyCode::F10
+            | KeyCode::F11
+            | KeyCode::F12
+            | KeyCode::PrintScreen
+    );
+    // Reject bare typing keys (e.g. "A") without a modifier so normal typing is never blocked.
+    if !ctrl && !alt && !shift && !meta && !is_standalone_fn {
+        return None;
+    }
+
+    Some(HotkeySpec {
+        ctrl,
+        alt,
+        shift,
+        meta,
+        key,
+    })
+}
+
+fn parse_key_token(tok: &str) -> Option<KeyCode> {
+    let t = tok.trim().to_ascii_lowercase();
+    if t.len() == 1 {
+        let b = t.as_bytes()[0];
+        return match b {
+            b'a' => Some(KeyCode::KeyA),
+            b'b' => Some(KeyCode::KeyB),
+            b'c' => Some(KeyCode::KeyC),
+            b'd' => Some(KeyCode::KeyD),
+            b'e' => Some(KeyCode::KeyE),
+            b'f' => Some(KeyCode::KeyF),
+            b'g' => Some(KeyCode::KeyG),
+            b'h' => Some(KeyCode::KeyH),
+            b'i' => Some(KeyCode::KeyI),
+            b'j' => Some(KeyCode::KeyJ),
+            b'k' => Some(KeyCode::KeyK),
+            b'l' => Some(KeyCode::KeyL),
+            b'm' => Some(KeyCode::KeyM),
+            b'n' => Some(KeyCode::KeyN),
+            b'o' => Some(KeyCode::KeyO),
+            b'p' => Some(KeyCode::KeyP),
+            b'q' => Some(KeyCode::KeyQ),
+            b'r' => Some(KeyCode::KeyR),
+            b's' => Some(KeyCode::KeyS),
+            b't' => Some(KeyCode::KeyT),
+            b'u' => Some(KeyCode::KeyU),
+            b'v' => Some(KeyCode::KeyV),
+            b'w' => Some(KeyCode::KeyW),
+            b'x' => Some(KeyCode::KeyX),
+            b'y' => Some(KeyCode::KeyY),
+            b'z' => Some(KeyCode::KeyZ),
+            b'0' => Some(KeyCode::Digit0),
+            b'1' => Some(KeyCode::Digit1),
+            b'2' => Some(KeyCode::Digit2),
+            b'3' => Some(KeyCode::Digit3),
+            b'4' => Some(KeyCode::Digit4),
+            b'5' => Some(KeyCode::Digit5),
+            b'6' => Some(KeyCode::Digit6),
+            b'7' => Some(KeyCode::Digit7),
+            b'8' => Some(KeyCode::Digit8),
+            b'9' => Some(KeyCode::Digit9),
+            b'-' => Some(KeyCode::Minus),
+            b'=' => Some(KeyCode::Equal),
+            b'[' => Some(KeyCode::BracketLeft),
+            b']' => Some(KeyCode::BracketRight),
+            b'\\' => Some(KeyCode::Backslash),
+            b';' => Some(KeyCode::Semicolon),
+            b'\'' => Some(KeyCode::Quote),
+            b'`' => Some(KeyCode::Backquote),
+            b',' => Some(KeyCode::Comma),
+            b'.' => Some(KeyCode::Period),
+            b'/' => Some(KeyCode::Slash),
+            _ => None,
+        };
+    }
+    match t.as_str() {
+        "f1" => Some(KeyCode::F1),
+        "f2" => Some(KeyCode::F2),
+        "f3" => Some(KeyCode::F3),
+        "f4" => Some(KeyCode::F4),
+        "f5" => Some(KeyCode::F5),
+        "f6" => Some(KeyCode::F6),
+        "f7" => Some(KeyCode::F7),
+        "f8" => Some(KeyCode::F8),
+        "f9" => Some(KeyCode::F9),
+        "f10" => Some(KeyCode::F10),
+        "f11" => Some(KeyCode::F11),
+        "f12" => Some(KeyCode::F12),
+        "space" => Some(KeyCode::Space),
+        "printscreen" | "prtsc" | "prtscr" => Some(KeyCode::PrintScreen),
+        "insert" | "ins" => Some(KeyCode::Insert),
+        "delete" | "del" => Some(KeyCode::Delete),
+        "home" => Some(KeyCode::Home),
+        "end" => Some(KeyCode::End),
+        "pageup" | "pgup" => Some(KeyCode::PageUp),
+        "pagedown" | "pgdn" => Some(KeyCode::PageDown),
+        "up" | "arrowup" => Some(KeyCode::ArrowUp),
+        "down" | "arrowdown" => Some(KeyCode::ArrowDown),
+        "left" | "arrowleft" => Some(KeyCode::ArrowLeft),
+        "right" | "arrowright" => Some(KeyCode::ArrowRight),
+        "minus" => Some(KeyCode::Minus),
+        "equal" => Some(KeyCode::Equal),
+        "bracketleft" => Some(KeyCode::BracketLeft),
+        "bracketright" => Some(KeyCode::BracketRight),
+        "backslash" => Some(KeyCode::Backslash),
+        "semicolon" => Some(KeyCode::Semicolon),
+        "quote" => Some(KeyCode::Quote),
+        "backquote" => Some(KeyCode::Backquote),
+        "comma" => Some(KeyCode::Comma),
+        "period" => Some(KeyCode::Period),
+        "slash" => Some(KeyCode::Slash),
+        other => {
+            if let Some(rest) = other.strip_prefix("key") {
+                if rest.len() == 1 {
+                    return parse_key_token(rest);
+                }
+            }
+            if let Some(rest) = other.strip_prefix("digit") {
+                if rest.len() == 1 {
+                    return parse_key_token(rest);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Format a `HotkeySpec` into its canonical display/config string (e.g. `"Ctrl+Alt+A"`).
+pub fn format_hotkey_spec(spec: &HotkeySpec) -> String {
+    let mut parts: Vec<&'static str> = Vec::with_capacity(5);
+    if spec.ctrl {
+        parts.push("Ctrl");
+    }
+    if spec.alt {
+        parts.push("Alt");
+    }
+    if spec.shift {
+        parts.push("Shift");
+    }
+    if spec.meta {
+        parts.push("Meta");
+    }
+    let key_name = match spec.key {
+        KeyCode::KeyA => "A",
+        KeyCode::KeyB => "B",
+        KeyCode::KeyC => "C",
+        KeyCode::KeyD => "D",
+        KeyCode::KeyE => "E",
+        KeyCode::KeyF => "F",
+        KeyCode::KeyG => "G",
+        KeyCode::KeyH => "H",
+        KeyCode::KeyI => "I",
+        KeyCode::KeyJ => "J",
+        KeyCode::KeyK => "K",
+        KeyCode::KeyL => "L",
+        KeyCode::KeyM => "M",
+        KeyCode::KeyN => "N",
+        KeyCode::KeyO => "O",
+        KeyCode::KeyP => "P",
+        KeyCode::KeyQ => "Q",
+        KeyCode::KeyR => "R",
+        KeyCode::KeyS => "S",
+        KeyCode::KeyT => "T",
+        KeyCode::KeyU => "U",
+        KeyCode::KeyV => "V",
+        KeyCode::KeyW => "W",
+        KeyCode::KeyX => "X",
+        KeyCode::KeyY => "Y",
+        KeyCode::KeyZ => "Z",
+        KeyCode::Digit0 => "0",
+        KeyCode::Digit1 => "1",
+        KeyCode::Digit2 => "2",
+        KeyCode::Digit3 => "3",
+        KeyCode::Digit4 => "4",
+        KeyCode::Digit5 => "5",
+        KeyCode::Digit6 => "6",
+        KeyCode::Digit7 => "7",
+        KeyCode::Digit8 => "8",
+        KeyCode::Digit9 => "9",
+        KeyCode::F1 => "F1",
+        KeyCode::F2 => "F2",
+        KeyCode::F3 => "F3",
+        KeyCode::F4 => "F4",
+        KeyCode::F5 => "F5",
+        KeyCode::F6 => "F6",
+        KeyCode::F7 => "F7",
+        KeyCode::F8 => "F8",
+        KeyCode::F9 => "F9",
+        KeyCode::F10 => "F10",
+        KeyCode::F11 => "F11",
+        KeyCode::F12 => "F12",
+        KeyCode::Space => "Space",
+        KeyCode::PrintScreen => "PrintScreen",
+        KeyCode::Insert => "Insert",
+        KeyCode::Delete => "Delete",
+        KeyCode::Home => "Home",
+        KeyCode::End => "End",
+        KeyCode::PageUp => "PageUp",
+        KeyCode::PageDown => "PageDown",
+        KeyCode::ArrowUp => "Up",
+        KeyCode::ArrowDown => "Down",
+        KeyCode::ArrowLeft => "Left",
+        KeyCode::ArrowRight => "Right",
+        KeyCode::Minus => "-",
+        KeyCode::Equal => "=",
+        KeyCode::BracketLeft => "[",
+        KeyCode::BracketRight => "]",
+        KeyCode::Backslash => "\\",
+        KeyCode::Semicolon => ";",
+        KeyCode::Quote => "'",
+        KeyCode::Backquote => "`",
+        KeyCode::Comma => ",",
+        KeyCode::Period => ".",
+        KeyCode::Slash => "/",
+        _ => "A",
+    };
+    parts.push(key_name);
+    parts.join("+")
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -100,8 +440,67 @@ pub trait InputCaptureHandle: Send + Sync {
         ModifierState::default()
     }
 
+    /// Update the live customizable global screenshot hotkey (takes effect immediately without restart).
+    fn set_snip_hotkey(&self, _spec: Option<HotkeySpec>) {}
+
     /// Stop hooks cleanly and terminate the native capture thread.
     fn stop(&self);
+}
+
+/// Lightweight global screenshot hotkey watcher active in Standby & Client modes
+/// (automatically suspended while Host `InputCaptureHandle` owns the low-level keyboard hook).
+pub struct StandaloneHotkeyWatcher {
+    #[cfg(windows)]
+    inner: windows::WinStandaloneHotkey,
+    #[cfg(target_os = "macos")]
+    inner: macos::MacStandaloneHotkey,
+}
+
+impl StandaloneHotkeyWatcher {
+    pub fn start<F>(spec: Option<HotkeySpec>, on_trigger: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        #[cfg(windows)]
+        {
+            Self {
+                inner: windows::WinStandaloneHotkey::start(spec, std::sync::Arc::new(on_trigger)),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                inner: macos::MacStandaloneHotkey::start(spec, std::sync::Arc::new(on_trigger)),
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = (spec, on_trigger);
+            Self {}
+        }
+    }
+
+    pub fn set_hotkey(&self, spec: Option<HotkeySpec>) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.inner.set_hotkey(spec);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = spec;
+        }
+    }
+
+    pub fn set_suspended(&self, suspended: bool) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.inner.set_suspended(suspended);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = suspended;
+        }
+    }
 }
 
 /// Cross-platform synthetic input injector used on Client machines.
@@ -467,6 +866,27 @@ pub fn get_cursor_position() -> (i32, i32) {
     }
 }
 
+/// Check whether the primary (left) mouse button is currently held down at the OS level.
+/// Used for seamless cross-device floating Pin drag & carry-mode release detection.
+pub fn is_left_button_down() -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_left_button_down()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_left_button_down()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::is_left_button_down()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 /// Immediately lock the local OS desktop/screen (used by Sync Lock).
 pub fn lock_workstation() -> Result<(), InputError> {
     #[cfg(windows)]
@@ -637,5 +1057,55 @@ mod tests {
     fn probe_drop_target_executes_safely() {
         let info = probe_drop_target_at_cursor();
         assert!(!info.display_label.is_empty());
+    }
+
+    #[test]
+    fn hotkey_parse_pack_and_match_roundtrip() {
+        let def = parse_hotkey_string("Ctrl+Alt+A").expect("default hotkey");
+        assert_eq!(def, HotkeySpec::default_snip());
+        assert_eq!(format_hotkey_spec(&def), "Ctrl+Alt+A");
+        let packed = HotkeySpec::pack(Some(def));
+        assert!(HotkeySpec::matches_packed(
+            packed,
+            true,
+            true,
+            false,
+            false,
+            KeyCode::KeyA
+        ));
+        assert!(!HotkeySpec::matches_packed(
+            packed,
+            true,
+            true,
+            true,
+            false,
+            KeyCode::KeyA
+        ));
+        assert!(!HotkeySpec::matches_packed(
+            packed,
+            true,
+            true,
+            false,
+            false,
+            KeyCode::KeyB
+        ));
+
+        let cmd_s = parse_hotkey_string("Cmd+Shift+4").expect("cmd+shift+4");
+        assert!(cmd_s.meta && cmd_s.shift && !cmd_s.ctrl && !cmd_s.alt);
+        assert_eq!(cmd_s.key, KeyCode::Digit4);
+        assert_eq!(format_hotkey_spec(&cmd_s), "Shift+Meta+4");
+
+        let f1 = parse_hotkey_string("F1").expect("standalone F1");
+        assert_eq!(f1.key, KeyCode::F1);
+        assert!(parse_hotkey_string("A").is_none());
+        assert!(parse_hotkey_string("disabled").is_none());
+        assert!(!HotkeySpec::matches_packed(
+            HotkeySpec::pack(None),
+            true,
+            true,
+            false,
+            false,
+            KeyCode::KeyA
+        ));
     }
 }

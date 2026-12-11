@@ -70,16 +70,16 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 彻底修复 macOS 主控跨屏 + 原生级 Mac ↔ Windows 键盘引擎
+            ## CrossLink KVM v__VERSION__ — 跨设备自由截图 · 基础标注 · 悬浮置顶贴图与跨屏无缝拖放
 
-            ### 1. 彻底打通「macOS 主控 → Windows 被控」全链路
-            - **根治 macOS Sonoma / Sequoia 全屏防误触误判**：原 `is_foreground_fullscreen()` 会误将系统 `Wallpaper / Dock / Window Server / Finder` 层级 0 窗口识别为全屏游戏，导致 macOS 当主控时 100% 无法移入 Windows；现改为通过 `NSWorkspace.frontmostApplication` 精确核验当前前台活跃应用，并排除系统桌面进程与普通最大化窗口
-            - **MacBook 触控板丝滑跨屏 & 零延迟切入**：为边缘检测加入 1px Retina 缩放容差与边缘停留自动触发（触控板滑到边缘松手停留 30ms 自动切屏无需二次晃动）；远程控制改用 `CGEventGetDoubleValueField` 亚像素累计 + `isContinuous` 触控板双指平滑滚动；切入/切出时通过 `CGEventSourceSetLocalEventsSuppressionInterval(0.0)` 消除 macOS `CGWarpMouseCursorPosition` 默认 250ms 硬件冻结；`CGEventTapCreate` 自动回退 `kCGSessionEventTap` 并自动恢复 `DisabledByUserInput`
+            ### 1. 一套快捷键跨双机自由截图 + 像素放大镜 + 基础标注
+            - **单套全局快捷键自动跟随鼠标焦点（默认 `Ctrl+Alt+A`，支持随时自定义）**：只需安装 CrossLink，不再需要在每台电脑单独安装和记住两套截图工具；鼠标在哪台电脑（主控或被控），按下快捷键即在对应屏幕瞬间冻结全分辨率（支持 Windows 高 DPI 与 macOS 2x Retina 屏及刘海屏像素级对齐）画面进入截图模式；在「精工调校」中点击快捷键录制器即可随时更换组合键并毫秒级热生效
+            - **4× 像素放大镜与基础标注工具箱**：框选时实时显示坐标与 `#HEX` 吸色放大镜；内置**矩形框、矢量箭头、平滑画笔、真实像素块马赛克**、6 色色板、3 档粗细与 `Ctrl+Z` 撤销，全分辨率无损合成导出，一键复制（自动写入时光机并同步局域网剪贴板）或另存为 PNG
 
-            ### 2. Mac ↔ Windows 原生级键盘引擎（Mac 遵循 Mac 按键，Windows 遵循 Windows 按键）
-            - **新增三模式跨系统按键策略（默认「遵循目标系统原生键位」）**：在「精工调校」中可随时一键切换并实时预览键位映射——默认控 Mac 严格遵循 Mac 键位（`Ctrl→⌃Control · Win→⌘Cmd · Alt→⌥Option`），控 Windows 严格遵循 Windows 键位（`Control→Ctrl · ⌘Cmd→Win · ⌥Option→Alt`，不再把 Mac 的 `Control+L/D/C` 误变成 `Win+L` 锁屏或弹窗）；同时可选「智能快捷键同步（Ctrl↔Cmd）」或「拇指物理位置对齐（Alt↔Cmd）」
-            - **macOS 原生 `kCGEventFlagsChanged` 修饰键与 `CapsLock` 中英切换**：修复 macOS 注入器对所有修饰键（Shift / Control / Option / Command / CapsLock）发送原生 `kCGEventFlagsChanged` 及左右设备掩码，为方向键/功能键补全 `NumericPad | SecondaryFn` 标志，`Cmd+Tab / Cmd+Space / Cmd+方向键 / CapsLock 中英切换` 100% 还原原生 Mac 键盘体验
-            - **macOS 捕获 & Windows 注入深度增强**：Mac 主控捕获精确区分左右修饰键设备位，并将 Mac `CapsLock` 单次切换合成为完整按压+松开脉冲彻底杜绝 Windows 端卡键；Windows 注入器为所有修饰键、Win 键、CapsLock 及多媒体键注入完整 `wVk + wScan`，`Win+D/E/V/L`、`Alt+Tab`、`Shift/Ctrl+Space` 输入法切换全面原生支持；跨设备「反转垂直滚轮（自然滚动）」调整为**默认关闭**
+            ### 2. 置顶悬浮贴图（Sticky Pin）与跨设备自由拖放展示
+            - **置顶悬浮贴图窗口**：框选后按 `Enter` / `T` 或点击「贴图」，截图立即在原位化为无边框置顶悬浮窗；支持任意拖动、**鼠标滚轮无级缩放（25%–400%）**、`Ctrl/Cmd/Shift + 滚轮` 调节透明度（20%–100%）、悬停迷你工具栏与右键菜单（复制、另存 PNG、顺时针旋转 90°、一键还原、双击/`Esc` 关闭、关闭全部贴图）
+            - **跨设备无缝拖过边缘接力展示（双向 & 多机链式）**：直接按住任意一张悬浮贴图拖过已连接的屏幕边缘，贴图经加密 `BulkTransfer` 通道（~5–15ms）无损传输至对端并在对端屏幕自动按逻辑尺寸等比对齐（2x Retina 与 100%/150% Windows 视觉大小完全一致），进入跟随光标的「携带模式」，松开鼠标或轻点即可精准落位；同时在截图工具栏和贴图菜单提供「一键贴到对端 / 镜像复制到对端」，兼顾对比参考与双屏同显
+            - **内存与稳定性防线**：并发贴图窗口严格封顶 10 张、单张上限 16MB，关闭截图/贴图即时释放显存与像素缓冲，控制/大文件双通道抗竞态落盘保护，杜绝内存膨胀与卡滞
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

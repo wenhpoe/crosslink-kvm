@@ -1,6 +1,6 @@
 use crate::{
     desktop_drop_target, edge_entry_coords, maybe_swap_key, shorten_display_path, CapturedEvent,
-    GlobalHotkey, InputCaptureHandle, InputError, InputInjector, PlatformDiagnostics,
+    GlobalHotkey, HotkeySpec, InputCaptureHandle, InputError, InputInjector, PlatformDiagnostics,
 };
 use crosslink_protocol::{
     DropTargetInfo, DropTargetKind, Edge, InputEvent, KeyCode, MonitorRect, MouseButton, OsKind,
@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -125,6 +125,7 @@ struct LinuxCaptureState {
     return_y: AtomicI32,
     return_pending: AtomicBool,
     running: AtomicBool,
+    snip_hotkey_packed: AtomicU32,
 }
 
 struct LinuxCaptureHandle {
@@ -147,6 +148,12 @@ impl InputCaptureHandle for LinuxCaptureHandle {
 
     fn is_remote_captured(&self) -> bool {
         self.state.captured.load(Ordering::Acquire)
+    }
+
+    fn set_snip_hotkey(&self, spec: Option<HotkeySpec>) {
+        self.state
+            .snip_hotkey_packed
+            .store(HotkeySpec::pack(spec), Ordering::Relaxed);
     }
 
     fn stop(&self) {
@@ -177,6 +184,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         return_y: AtomicI32::new(500),
         return_pending: AtomicBool::new(false),
         running: AtomicBool::new(true),
+        snip_hotkey_packed: AtomicU32::new(HotkeySpec::pack(Some(HotkeySpec::default_snip()))),
     });
 
     let st = state.clone();
@@ -185,6 +193,8 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         .spawn(move || {
             let mut ctrl_down = false;
             let mut alt_down = false;
+            let mut shift_down = false;
+            let mut meta_down = false;
 
             while st.running.load(Ordering::Acquire) {
                 let want = st.desired_captured.load(Ordering::Acquire);
@@ -334,7 +344,29 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                                     KeyCode::AltLeft | KeyCode::AltRight => {
                                         alt_down = pressed;
                                     }
+                                    KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                                        shift_down = pressed;
+                                    }
+                                    KeyCode::MetaLeft | KeyCode::MetaRight => {
+                                        meta_down = pressed;
+                                    }
                                     _ => {}
+                                }
+                                if pressed
+                                    && !code.is_modifier()
+                                    && HotkeySpec::matches_packed(
+                                        st.snip_hotkey_packed.load(Ordering::Relaxed),
+                                        ctrl_down,
+                                        alt_down,
+                                        shift_down,
+                                        meta_down,
+                                        code,
+                                    )
+                                {
+                                    let _ = tx.try_send(CapturedEvent::HotkeyTriggered(
+                                        GlobalHotkey::TriggerSnip,
+                                    ));
+                                    continue;
                                 }
                                 if pressed && ctrl_down && alt_down {
                                     match code {
@@ -1004,6 +1036,18 @@ pub fn get_cursor_position() -> (i32, i32) {
         }
     }
     (0, 0)
+}
+
+pub fn is_left_button_down() -> bool {
+    if let Ok((conn, screen_num)) = RustConnection::connect(None) {
+        let root = conn.setup().roots[screen_num].root;
+        if let Ok(cookie) = conn.query_pointer(root) {
+            if let Ok(reply) = cookie.reply() {
+                return (u16::from(reply.mask) & 0x0100) != 0;
+            }
+        }
+    }
+    false
 }
 
 pub fn lock_workstation() -> Result<(), InputError> {

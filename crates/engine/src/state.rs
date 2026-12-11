@@ -160,6 +160,25 @@ pub enum UiActionEvent {
         height: u32,
     },
     CloseSidecar,
+    /// Open the local fullscreen free-region screenshot & annotation overlay (`#snip`).
+    OpenSnip,
+    /// Spawn a floating always-on-top sticky Pin window (`#pin`) on this machine.
+    OpenPin {
+        pin_id: String,
+        origin_device_name: String,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f32,
+        opacity: f32,
+        entry_edge: Option<Edge>,
+        normalized_pos: f32,
+        carry_mode: bool,
+        png_bytes: Vec<u8>,
+    },
+    /// Anchor a carry-mode floating Pin in place when remote drag mouse button is released.
+    PinCarryDropped {
+        pin_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
