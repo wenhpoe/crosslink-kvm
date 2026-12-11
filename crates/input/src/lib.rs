@@ -503,6 +503,95 @@ impl StandaloneHotkeyWatcher {
     }
 }
 
+/// Events emitted by `ClientFileDragWatcher` when a user drags OS files to a connected screen edge
+/// on a Client machine (using either Host's shared mouse or Client's own physical mouse/trackpad).
+#[derive(Debug, Clone)]
+pub enum ClientDragEvent {
+    EdgeFileDragStart {
+        edge: Edge,
+        normalized_pos: f32,
+        paths: Vec<PathBuf>,
+    },
+    LocalLeftButtonUp,
+}
+
+/// Lightweight cross-screen file-drag watcher active while a machine is running in Client mode,
+/// enabling symmetric Client -> Host (and Client -> Client) file dragging without requiring a full
+/// Host keyboard/mouse capture hook.
+pub struct ClientFileDragWatcher {
+    #[cfg(windows)]
+    inner: windows::WinClientFileDragWatcher,
+    #[cfg(target_os = "macos")]
+    inner: macos::MacClientFileDragWatcher,
+}
+
+impl ClientFileDragWatcher {
+    pub fn start<F>(on_event: F) -> Self
+    where
+        F: Fn(ClientDragEvent) + Send + Sync + 'static,
+    {
+        #[cfg(windows)]
+        {
+            Self {
+                inner: windows::WinClientFileDragWatcher::start(std::sync::Arc::new(on_event)),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                inner: macos::MacClientFileDragWatcher::start(std::sync::Arc::new(on_event)),
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = on_event;
+            Self {}
+        }
+    }
+
+    pub fn set_connected_edges(&self, edges: [bool; 4]) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.inner.set_connected_edges(edges);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = edges;
+        }
+    }
+
+    /// Suppress the OS edge file catcher while a local floating Pin window is being dragged.
+    pub fn set_suppressed(&self, suppressed: bool) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.inner.set_suppressed(suppressed);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = suppressed;
+        }
+    }
+
+    /// Proactively probe a connected edge right when Host's mouse pushes there with LButton held.
+    pub fn probe_edge_now(&self, edge: Edge, normalized_pos: f32) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.inner.probe_edge_now(edge, normalized_pos);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = (edge, normalized_pos);
+        }
+    }
+
+    pub fn stop(&self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.inner.stop();
+        }
+    }
+}
+
 /// Cross-platform synthetic input injector used on Client machines.
 pub trait InputInjector: Send + Sync {
     fn inject(&self, event: InputEvent, swap_ctrl_meta: bool) -> Result<(), InputError>;

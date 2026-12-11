@@ -201,9 +201,9 @@ pub fn detect_edge_hit(
     y: i32,
     corner_dead_zone_px: i32,
 ) -> Option<(Edge, f32)> {
-    // Allow 1px boundary tolerance so macOS scaled Retina displays (whose floating-point
-    // CGEventGetLocation may clamp 0.5-1px shy of virtual_width - 1) always trigger reliably.
-    const EDGE_TOLERANCE: i32 = 1;
+    // Allow 2px boundary tolerance so macOS scaled Retina displays (whose floating-point
+    // CGEventGetLocation may clamp 0.5-1.5px shy of virtual_width - 1) always trigger reliably.
+    const EDGE_TOLERANCE: i32 = 2;
     let min_x = screen.virtual_x;
     let min_y = screen.virtual_y;
     let max_x = screen.virtual_x + (screen.virtual_width - 1).max(1);

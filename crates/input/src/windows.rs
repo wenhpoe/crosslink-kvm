@@ -1,7 +1,7 @@
 use crate::{
     decode_file_uri_to_path, desktop_drop_target, edge_entry_coords, maybe_swap_key,
-    shorten_display_path, CapturedEvent, GlobalHotkey, HotkeySpec, InputCaptureHandle, InputError,
-    InputInjector, ModifierState, PlatformDiagnostics,
+    shorten_display_path, CapturedEvent, ClientDragEvent, GlobalHotkey, HotkeySpec,
+    InputCaptureHandle, InputError, InputInjector, ModifierState, PlatformDiagnostics,
 };
 use crosslink_protocol::{
     DropTargetInfo, DropTargetKind, Edge, HandoffKind, InputEvent, KeyCode, MonitorRect,
@@ -60,16 +60,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     FindWindowExW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    PostMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_STYLE, HHOOK, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSLLHOOKSTRUCT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_HOTKEY,
-    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
+    KillTimer, PostMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_STYLE, HHOOK,
+    HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA,
+    MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    XBUTTON1, XBUTTON2,
 };
 
 #[link(name = "user32")]
@@ -2385,6 +2386,510 @@ impl Drop for WinStandaloneHotkey {
                 PostThreadMessageW(tid, WM_QUIT, 0, 0);
             }
         }
+    }
+}
+
+// =========================================================================
+// Client-Mode Cross-Screen File Drag Watcher (OLE IDropTarget Edge Strip)
+// =========================================================================
+
+const WM_APP_CLIENT_PROBE: u32 = WM_APP + 21;
+const CLIENT_POLL_TIMER_ID: usize = 0xC11E;
+
+struct ClientCatcherState {
+    edges_mask: AtomicU8,
+    suppressed: AtomicBool,
+    hold_suppressed: AtomicBool,
+    drag_armed: AtomicBool,
+    catcher_visible: AtomicBool,
+    catcher_edge: AtomicU8,
+    catcher_last_x: AtomicI32,
+    catcher_last_y: AtomicI32,
+    last_trigger_ms: AtomicU64,
+    vx: AtomicI32,
+    vy: AtomicI32,
+    vw: AtomicI32,
+    vh: AtomicI32,
+    hwnd: AtomicIsize,
+    thread_id: AtomicU32,
+    was_down: AtomicBool,
+    last_bounds_ms: AtomicU64,
+    on_event: Mutex<Option<Arc<dyn Fn(ClientDragEvent) + Send + Sync>>>,
+}
+
+static CLIENT_CATCHER_STATE: OnceLock<ClientCatcherState> = OnceLock::new();
+
+fn client_catcher_state() -> &'static ClientCatcherState {
+    CLIENT_CATCHER_STATE.get_or_init(|| ClientCatcherState {
+        edges_mask: AtomicU8::new(0),
+        suppressed: AtomicBool::new(false),
+        hold_suppressed: AtomicBool::new(false),
+        drag_armed: AtomicBool::new(false),
+        catcher_visible: AtomicBool::new(false),
+        catcher_edge: AtomicU8::new(0),
+        catcher_last_x: AtomicI32::new(i32::MIN),
+        catcher_last_y: AtomicI32::new(i32::MIN),
+        last_trigger_ms: AtomicU64::new(0),
+        vx: AtomicI32::new(0),
+        vy: AtomicI32::new(0),
+        vw: AtomicI32::new(1920),
+        vh: AtomicI32::new(1080),
+        hwnd: AtomicIsize::new(0),
+        thread_id: AtomicU32::new(0),
+        was_down: AtomicBool::new(false),
+        last_bounds_ms: AtomicU64::new(0),
+        on_event: Mutex::new(None),
+    })
+}
+
+fn refresh_client_catcher_bounds(st: &ClientCatcherState) {
+    let s = get_screen_info();
+    st.vx.store(s.virtual_x, Ordering::Relaxed);
+    st.vy.store(s.virtual_y, Ordering::Relaxed);
+    st.vw.store(s.virtual_width.max(1), Ordering::Relaxed);
+    st.vh.store(s.virtual_height.max(1), Ordering::Relaxed);
+    st.last_bounds_ms.store(now_ms(), Ordering::Relaxed);
+}
+
+fn detect_client_near_edge(st: &ClientCatcherState, x: i32, y: i32, margin: i32) -> Option<u8> {
+    let mask = st.edges_mask.load(Ordering::Relaxed);
+    if mask == 0 {
+        return None;
+    }
+    let vx = st.vx.load(Ordering::Relaxed);
+    let vy = st.vy.load(Ordering::Relaxed);
+    let vw = st.vw.load(Ordering::Relaxed).max(1);
+    let vh = st.vh.load(Ordering::Relaxed).max(1);
+    let max_x = vx + vw - 1;
+    let max_y = vy + vh - 1;
+
+    if (mask & EDGE_BIT_LEFT) != 0 && x <= vx + margin {
+        return Some(0);
+    }
+    if (mask & EDGE_BIT_RIGHT) != 0 && x >= max_x - margin {
+        return Some(1);
+    }
+    if (mask & EDGE_BIT_TOP) != 0 && y <= vy + margin {
+        return Some(2);
+    }
+    if (mask & EDGE_BIT_BOTTOM) != 0 && y >= max_y - margin {
+        return Some(3);
+    }
+    None
+}
+
+fn client_edge_and_norm(st: &ClientCatcherState, edge_idx: u8, px: i32, py: i32) -> (Edge, f32) {
+    let vx = st.vx.load(Ordering::Relaxed);
+    let vy = st.vy.load(Ordering::Relaxed);
+    let vw = st.vw.load(Ordering::Relaxed).max(1);
+    let vh = st.vh.load(Ordering::Relaxed).max(1);
+    match edge_idx {
+        0 => (Edge::Left, ((py - vy) as f32 / vh as f32).clamp(0.02, 0.98)),
+        1 => (Edge::Right, ((py - vy) as f32 / vh as f32).clamp(0.02, 0.98)),
+        2 => (Edge::Top, ((px - vx) as f32 / vw as f32).clamp(0.02, 0.98)),
+        _ => (Edge::Bottom, ((px - vx) as f32 / vw as f32).clamp(0.02, 0.98)),
+    }
+}
+
+#[repr(C)]
+struct ClientEdgeDropTarget {
+    vtbl: *const IDropTargetVtbl,
+    ref_count: AtomicU32,
+    hwnd: HWND,
+}
+
+static CLIENT_DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
+    query_interface: client_dt_query_interface,
+    add_ref: client_dt_add_ref,
+    release: client_dt_release,
+    drag_enter: client_dt_drag_enter,
+    drag_over: dt_drag_over,
+    drag_leave: dt_drag_leave,
+    drop: dt_drop,
+};
+
+unsafe extern "system" fn client_dt_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() || riid.is_null() {
+        return E_NOINTERFACE;
+    }
+    let iid = &*riid;
+    if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_IDROPTARGET) {
+        *ppv = this;
+        client_dt_add_ref(this);
+        S_OK
+    } else {
+        *ppv = null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn client_dt_add_ref(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const ClientEdgeDropTarget);
+    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn client_dt_release(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const ClientEdgeDropTarget);
+    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        drop(Box::from_raw(this as *mut ClientEdgeDropTarget));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn client_dt_drag_enter(
+    this: *mut c_void,
+    p_data_obj: *mut c_void,
+    _grf_key_state: u32,
+    pt: u64,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if !pdw_effect.is_null() {
+        *pdw_effect = DROPEFFECT_NONE;
+    }
+    let obj = &*(this as *const ClientEdgeDropTarget);
+    let st = client_catcher_state();
+
+    st.catcher_visible.store(false, Ordering::Release);
+    ShowWindow(obj.hwnd, SW_HIDE);
+
+    let paths = extract_hdrop_paths(p_data_obj);
+    if paths.is_empty() {
+        st.hold_suppressed.store(true, Ordering::Release);
+        return S_OK;
+    }
+
+    let now = now_ms();
+    let prev = st.last_trigger_ms.swap(now, Ordering::AcqRel);
+    if now.saturating_sub(prev) < 350 {
+        return S_OK;
+    }
+
+    let px = (pt & 0xFFFF_FFFF) as i32;
+    let py = ((pt >> 32) & 0xFFFF_FFFF) as i32;
+    let edge_idx = st.catcher_edge.load(Ordering::Relaxed);
+    let (edge, normalized_pos) = client_edge_and_norm(st, edge_idx, px, py);
+
+    debug!(
+        "Windows Client caught cross-screen file drag on {:?} ({} item(s))",
+        edge,
+        paths.len()
+    );
+
+    st.drag_armed.store(true, Ordering::Release);
+    send_synthetic_escape();
+    if let Some(cb) = st.on_event.lock().clone() {
+        cb(ClientDragEvent::EdgeFileDragStart {
+            edge,
+            normalized_pos,
+            paths,
+        });
+    }
+    S_OK
+}
+
+unsafe fn position_client_catcher(
+    hwnd: HWND,
+    st: &ClientCatcherState,
+    edge_idx: u8,
+    cx: i32,
+    cy: i32,
+) {
+    let vx = st.vx.load(Ordering::Relaxed);
+    let vy = st.vy.load(Ordering::Relaxed);
+    let vw = st.vw.load(Ordering::Relaxed).max(1);
+    let vh = st.vh.load(Ordering::Relaxed).max(1);
+    let max_x = vx + vw - 1;
+    let max_y = vy + vh - 1;
+    let strip_thick = 14;
+    let strip_span = 280;
+    let (wx, wy, ww, wh) = match edge_idx {
+        0 => {
+            let h = strip_span.min(vh);
+            let y = (cy - h / 2).clamp(vy, vy + vh - h);
+            (vx, y, strip_thick, h)
+        }
+        1 => {
+            let h = strip_span.min(vh);
+            let y = (cy - h / 2).clamp(vy, vy + vh - h);
+            (max_x - strip_thick + 1, y, strip_thick, h)
+        }
+        2 => {
+            let w = strip_span.min(vw);
+            let x = (cx - w / 2).clamp(vx, vx + vw - w);
+            (x, vy, w, strip_thick)
+        }
+        _ => {
+            let w = strip_span.min(vw);
+            let x = (cx - w / 2).clamp(vx, vx + vw - w);
+            (x, max_y - strip_thick + 1, w, strip_thick)
+        }
+    };
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        wx,
+        wy,
+        ww,
+        wh,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    st.catcher_edge.store(edge_idx, Ordering::Relaxed);
+    st.catcher_last_x.store(cx, Ordering::Relaxed);
+    st.catcher_last_y.store(cy, Ordering::Relaxed);
+    st.catcher_visible.store(true, Ordering::Release);
+}
+
+unsafe extern "system" fn client_catcher_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TIMER if w_param == CLIENT_POLL_TIMER_ID => {
+            let st = client_catcher_state();
+            if st.edges_mask.load(Ordering::Relaxed) == 0 {
+                if st.catcher_visible.swap(false, Ordering::AcqRel) {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return 0;
+            }
+            if now_ms().saturating_sub(st.last_bounds_ms.load(Ordering::Relaxed)) >= 4000 {
+                refresh_client_catcher_bounds(st);
+            }
+            let down = is_left_button_down();
+            let prev_down = st.was_down.swap(down, Ordering::AcqRel);
+            if !down {
+                if st.catcher_visible.swap(false, Ordering::AcqRel) {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                st.hold_suppressed.store(false, Ordering::Release);
+                if prev_down && st.drag_armed.swap(false, Ordering::AcqRel) {
+                    if let Some(cb) = st.on_event.lock().clone() {
+                        cb(ClientDragEvent::LocalLeftButtonUp);
+                    }
+                }
+                return 0;
+            }
+            if st.suppressed.load(Ordering::Acquire) || st.hold_suppressed.load(Ordering::Acquire) {
+                if st.catcher_visible.swap(false, Ordering::AcqRel) {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return 0;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                if let Some(edge_idx) = detect_client_near_edge(st, pt.x, pt.y, 20) {
+                    let already_vis = st.catcher_visible.load(Ordering::Acquire);
+                    let lx = st.catcher_last_x.load(Ordering::Relaxed);
+                    let ly = st.catcher_last_y.load(Ordering::Relaxed);
+                    if !already_vis || (pt.x - lx).abs() > 48 || (pt.y - ly).abs() > 48 {
+                        position_client_catcher(hwnd, st, edge_idx, pt.x, pt.y);
+                    }
+                } else if st.catcher_visible.load(Ordering::Acquire)
+                    && detect_client_near_edge(st, pt.x, pt.y, 38).is_none()
+                {
+                    st.catcher_visible.store(false, Ordering::Release);
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            0
+        }
+        WM_APP_CLIENT_PROBE => {
+            let st = client_catcher_state();
+            if st.suppressed.load(Ordering::Acquire)
+                || st.hold_suppressed.load(Ordering::Acquire)
+                || !is_left_button_down()
+            {
+                return 0;
+            }
+            let edge_idx = (w_param & 0x3) as u8;
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                position_client_catcher(hwnd, st, edge_idx, pt.x, pt.y);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+pub(crate) struct WinClientFileDragWatcher {
+    stopped: AtomicBool,
+}
+
+impl WinClientFileDragWatcher {
+    pub fn start(on_event: Arc<dyn Fn(ClientDragEvent) + Send + Sync>) -> Self {
+        let st = client_catcher_state();
+        let prev_tid = st.thread_id.swap(0, Ordering::AcqRel);
+        if prev_tid != 0 {
+            unsafe {
+                PostThreadMessageW(prev_tid, WM_QUIT, 0, 0);
+            }
+        }
+        *st.on_event.lock() = Some(on_event);
+        st.edges_mask.store(0, Ordering::Relaxed);
+        st.suppressed.store(false, Ordering::Release);
+        st.hold_suppressed.store(false, Ordering::Release);
+        st.drag_armed.store(false, Ordering::Release);
+        st.catcher_visible.store(false, Ordering::Release);
+        refresh_client_catcher_bounds(st);
+
+        let _ = thread::Builder::new()
+            .name("crosslink-win-client-drag".to_string())
+            .spawn(move || unsafe {
+                let st = client_catcher_state();
+                let tid = GetCurrentThreadId();
+                st.thread_id.store(tid, Ordering::Release);
+                let ole_ok = OleInitialize(null_mut()) >= 0;
+
+                let hmod = GetModuleHandleW(null());
+                let class_name: Vec<u16> =
+                    "CrossLinkClientEdgeCatcher\0".encode_utf16().collect();
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(client_catcher_wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hmod,
+                    hIcon: null_mut(),
+                    hCursor: null_mut(),
+                    hbrBackground: null_mut(),
+                    lpszMenuName: null(),
+                    lpszClassName: class_name.as_ptr(),
+                };
+                RegisterClassW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    14,
+                    280,
+                    null_mut(),
+                    null_mut(),
+                    hmod,
+                    null_mut(),
+                );
+
+                let mut target_ptr: *mut ClientEdgeDropTarget = null_mut();
+                if !hwnd.is_null() {
+                    SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+                    ShowWindow(hwnd, SW_HIDE);
+                    st.hwnd.store(hwnd as isize, Ordering::Release);
+                    if ole_ok {
+                        let target = Box::into_raw(Box::new(ClientEdgeDropTarget {
+                            vtbl: &CLIENT_DROP_TARGET_VTBL,
+                            ref_count: AtomicU32::new(1),
+                            hwnd,
+                        }));
+                        if RegisterDragDrop(hwnd, target as *mut c_void) >= 0 {
+                            target_ptr = target;
+                        } else {
+                            client_dt_release(target as *mut c_void);
+                        }
+                    }
+                    SetTimer(hwnd, CLIENT_POLL_TIMER_ID, 20, None);
+                }
+
+                let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                if !hwnd.is_null() {
+                    KillTimer(hwnd, CLIENT_POLL_TIMER_ID);
+                    st.hwnd.store(0, Ordering::Release);
+                    if !target_ptr.is_null() {
+                        RevokeDragDrop(hwnd);
+                        client_dt_release(target_ptr as *mut c_void);
+                    }
+                    DestroyWindow(hwnd);
+                }
+                if ole_ok {
+                    OleUninitialize();
+                }
+                st.thread_id
+                    .compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .ok();
+            });
+
+        Self {
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_connected_edges(&self, edges: [bool; 4]) {
+        let mut mask = 0u8;
+        if edges[0] {
+            mask |= EDGE_BIT_LEFT;
+        }
+        if edges[1] {
+            mask |= EDGE_BIT_RIGHT;
+        }
+        if edges[2] {
+            mask |= EDGE_BIT_TOP;
+        }
+        if edges[3] {
+            mask |= EDGE_BIT_BOTTOM;
+        }
+        let st = client_catcher_state();
+        st.edges_mask.store(mask, Ordering::Relaxed);
+        refresh_client_catcher_bounds(st);
+    }
+
+    pub fn set_suppressed(&self, suppressed: bool) {
+        client_catcher_state()
+            .suppressed
+            .store(suppressed, Ordering::Release);
+    }
+
+    pub fn probe_edge_now(&self, edge: Edge, _normalized_pos: f32) {
+        let st = client_catcher_state();
+        let raw = st.hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let idx: usize = match edge {
+                Edge::Left => 0,
+                Edge::Right => 1,
+                Edge::Top => 2,
+                Edge::Bottom => 3,
+            };
+            unsafe {
+                PostMessageW(raw as HWND, WM_APP_CLIENT_PROBE, idx, 0);
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let st = client_catcher_state();
+        st.edges_mask.store(0, Ordering::Relaxed);
+        *st.on_event.lock() = None;
+        let tid = st.thread_id.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
+}
+
+impl Drop for WinClientFileDragWatcher {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

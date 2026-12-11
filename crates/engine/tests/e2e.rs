@@ -3,13 +3,13 @@ use crosslink_engine::topology::{detect_edge_hit, reentry_coords, TopologyMap, H
 use crosslink_engine::vault::ClipboardVault;
 use crosslink_net::crypto::compute_fingerprint;
 use crosslink_net::transfer::{
-    collect_transfer_entries, receive_bulk_item, send_clipboard_image_bulk, send_files,
-    send_pin_image_bulk, send_screen_frame_bulk, BulkReceivedItem,
+    build_file_offers, collect_transfer_entries, receive_bulk_item, send_clipboard_image_bulk,
+    send_files, send_pin_image_bulk, send_screen_frame_bulk, BulkReceivedItem,
 };
 use crosslink_net::{accept_handshake, connect_handshake};
 use crosslink_protocol::{
-    ChannelKind, ControlMessage, DeviceIdentity, Edge, FileDropBehavior, HandoffKind, InputEvent,
-    KeyCode, OsKind, ScreenInfo, StreamQuality,
+    ChannelKind, ControlMessage, DeviceIdentity, DropTargetKind, Edge, FileDropBehavior,
+    HandoffKind, InputEvent, KeyCode, OsKind, ScreenInfo, StreamQuality,
 };
 use tokio::net::TcpListener;
 
@@ -623,6 +623,193 @@ async fn e2e_v030_snip_start_and_cross_device_pin_handoff() {
     )
     .await
     .unwrap();
+
+    srv.await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn e2e_v033_client_to_host_file_drag_and_edge_probe() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pin = "330088";
+
+    let host_id = DeviceIdentity {
+        device_id: "host-v033".into(),
+        device_name: "MacHost".into(),
+        os: OsKind::MacOS,
+        fingerprint: compute_fingerprint("host-v033"),
+    };
+    let client_id = DeviceIdentity {
+        device_id: "client-v033".into(),
+        device_name: "WinClient".into(),
+        os: OsKind::Windows,
+        fingerprint: compute_fingerprint("client-v033"),
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("crosslink-v033-{}", uuid::Uuid::new_v4()));
+    let src_dir = tmp_dir.join("client_src");
+    let host_dst_dir = tmp_dir.join("host_dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&host_dst_dir).unwrap();
+
+    let src_file = src_dir.join("from-client.txt");
+    let payload = b"Client -> Host bidirectional cross-screen file drag works!".to_vec();
+    std::fs::write(&src_file, &payload).unwrap();
+
+    let host_clone = host_id.clone();
+    let host_dst = host_dst_dir.clone();
+    let expected = payload.clone();
+
+    let srv = tokio::spawn(async move {
+        let (s1, p1) = listener.accept().await.unwrap();
+        let mut ctrl = accept_handshake(s1, p1, host_clone.clone(), ScreenInfo::default(), pin)
+            .await
+            .unwrap();
+
+        // 1. Host probes Client edge while Left Mouse Button is held
+        ctrl.writer
+            .send(&ControlMessage::EdgeDragProbe {
+                edge: Edge::Left,
+                normalized_pos: 0.52,
+            })
+            .await
+            .unwrap();
+
+        // 2. Host receives Client -> Host FileDragStart + FileDragDrop
+        match ctrl.reader.recv::<ControlMessage>().await.unwrap() {
+            ControlMessage::FileDragStart {
+                transfer_id,
+                files,
+                edge,
+                ..
+            } => {
+                assert_eq!(transfer_id, "drag-c2h-01");
+                assert_eq!(files.len(), 1);
+                assert_eq!(edge, Edge::Right);
+            }
+            other => panic!("expected FileDragStart from Client, got {other:?}"),
+        }
+
+        // 3. Host receives Client -> Host CrossScreenDrop Bulk file
+        let (s2, p2) = listener.accept().await.unwrap();
+        let mut bulk = accept_handshake(s2, p2, host_clone, ScreenInfo::default(), pin)
+            .await
+            .unwrap();
+        match receive_bulk_item(&mut bulk.reader, "WinClient".into(), &host_dst, |_| {})
+            .await
+            .unwrap()
+        {
+            BulkReceivedItem::Files {
+                transfer_id,
+                saved_paths,
+                drop_behavior,
+            } => {
+                assert_eq!(transfer_id, "drag-c2h-01");
+                assert_eq!(drop_behavior, FileDropBehavior::CrossScreenDrop);
+                assert_eq!(saved_paths.len(), 1);
+                assert_eq!(std::fs::read(&saved_paths[0]).unwrap(), expected);
+            }
+            other => panic!("expected CrossScreenDrop files on Host, got {other:?}"),
+        }
+
+        // 4. Host receives FileDragDrop and replies with FileDragResult
+        assert_eq!(
+            ctrl.reader.recv::<ControlMessage>().await.unwrap(),
+            ControlMessage::FileDragDrop {
+                transfer_id: "drag-c2h-01".into()
+            }
+        );
+        ctrl.writer
+            .send(&ControlMessage::FileDragResult {
+                transfer_id: "drag-c2h-01".into(),
+                success: true,
+                file_count: 1,
+                summary: "from-client.txt".into(),
+                target_kind: DropTargetKind::Desktop,
+                destination_label: "桌面".into(),
+                destination_path: Some(host_dst.to_string_lossy().to_string()),
+                note: None,
+            })
+            .await
+            .unwrap();
+    });
+
+    let mut cli_ctrl = connect_handshake(
+        &addr.to_string(),
+        ChannelKind::ControlInput,
+        client_id.clone(),
+        ScreenInfo::default(),
+        pin,
+    )
+    .await
+    .unwrap();
+
+    // Client receives EdgeDragProbe from Host
+    assert_eq!(
+        cli_ctrl.reader.recv::<ControlMessage>().await.unwrap(),
+        ControlMessage::EdgeDragProbe {
+            edge: Edge::Left,
+            normalized_pos: 0.52,
+        }
+    );
+
+    // Client initiates FileDragStart + Bulk CrossScreenDrop + FileDragDrop
+    let entries = collect_transfer_entries(&[src_file]).unwrap();
+    let (offers, total_bytes) = build_file_offers(&entries);
+    cli_ctrl
+        .writer
+        .send(&ControlMessage::FileDragStart {
+            transfer_id: "drag-c2h-01".into(),
+            files: offers,
+            total_bytes,
+            edge: Edge::Right,
+            normalized_pos: 0.52,
+        })
+        .await
+        .unwrap();
+
+    let mut cli_bulk = connect_handshake(
+        &addr.to_string(),
+        ChannelKind::BulkTransfer,
+        client_id,
+        ScreenInfo::default(),
+        pin,
+    )
+    .await
+    .unwrap();
+    send_files(
+        &mut cli_bulk.writer,
+        "drag-c2h-01".into(),
+        "MacHost".into(),
+        &entries,
+        FileDropBehavior::CrossScreenDrop,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    cli_ctrl
+        .writer
+        .send(&ControlMessage::FileDragDrop {
+            transfer_id: "drag-c2h-01".into(),
+        })
+        .await
+        .unwrap();
+
+    match cli_ctrl.reader.recv::<ControlMessage>().await.unwrap() {
+        ControlMessage::FileDragResult {
+            transfer_id,
+            success,
+            target_kind,
+            ..
+        } => {
+            assert_eq!(transfer_id, "drag-c2h-01");
+            assert!(success);
+            assert_eq!(target_kind, DropTargetKind::Desktop);
+        }
+        other => panic!("expected FileDragResult on Client, got {other:?}"),
+    }
 
     srv.await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);

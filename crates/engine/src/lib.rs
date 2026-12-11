@@ -26,8 +26,9 @@ use crosslink_input::{
     capture_active_browser_url, check_platform_diagnostics, create_injector, edge_entry_coords,
     focus_window_under_cursor, get_cursor_position, get_screen_info, is_foreground_fullscreen,
     is_left_button_down, lock_workstation, open_url_in_default_browser, parse_hotkey_string,
-    probe_drop_target_at_cursor, shorten_display_path, start_capture, CapturedEvent, GlobalHotkey,
-    InputCaptureHandle, InputInjector, PlatformDiagnostics, StandaloneHotkeyWatcher,
+    probe_drop_target_at_cursor, shorten_display_path, start_capture, CapturedEvent,
+    ClientDragEvent, ClientFileDragWatcher, GlobalHotkey, InputCaptureHandle, InputInjector,
+    PlatformDiagnostics, StandaloneHotkeyWatcher,
 };
 use crosslink_net::crypto::compute_fingerprint;
 use crosslink_net::discovery::{local_lan_ipv4, DiscoveryService};
@@ -40,8 +41,9 @@ use crosslink_net::wol::{local_primary_mac_address, send_wol_magic_packet};
 use crosslink_net::{accept_handshake, connect_handshake, UdpFastClient, UdpFastHost, UdpPeerHandle};
 use crosslink_protocol::{
     ChannelKind, ClipboardPayload, ControlMessage, DeviceIdentity, DeviceRole, DiscoveryBeacon,
-    DropTargetInfo, DropTargetKind, Edge, FileDropBehavior, HandoffKind, InputEvent, KeyCode,
-    MouseButton, OsKind, ScreenInfo, StreamQuality, TopologyDeviceSnapshot, PROTOCOL_VERSION,
+    DropTargetInfo, DropTargetKind, Edge, FileDropBehavior, FileOfferEntry, HandoffKind,
+    InputEvent, KeyCode, MouseButton, OsKind, ScreenInfo, StreamQuality, TopologyDeviceSnapshot,
+    PROTOCOL_VERSION,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -287,10 +289,14 @@ pub struct KvmEngine {
     sidecar_streamer: RwLock<Option<ScreenStreamer>>,
     virtual_display: RwLock<Option<VirtualDisplayHandle>>,
     standalone_hotkey: RwLock<Option<StandaloneHotkeyWatcher>>,
+    client_file_drag_watcher: RwLock<Option<Arc<ClientFileDragWatcher>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     clipboard_seq: Arc<AtomicU64>,
     paused_atomic: Arc<AtomicBool>,
     carrying_pin_active: Arc<AtomicBool>,
+    remote_left_down: AtomicBool,
+    last_edge_probe_ms: AtomicU64,
+    last_fs_guard_log_ms: AtomicU64,
     last_snip_trigger_ms: AtomicU64,
     hot_state_version: Arc<AtomicU64>,
     services_started: AtomicBool,
@@ -372,10 +378,14 @@ impl KvmEngine {
             sidecar_streamer: RwLock::new(None),
             virtual_display: RwLock::new(None),
             standalone_hotkey: RwLock::new(None),
+            client_file_drag_watcher: RwLock::new(None),
             events_tx,
             clipboard_seq: Arc::new(AtomicU64::new(1)),
             paused_atomic: Arc::new(AtomicBool::new(false)),
             carrying_pin_active: Arc::new(AtomicBool::new(false)),
+            remote_left_down: AtomicBool::new(false),
+            last_edge_probe_ms: AtomicU64::new(0),
+            last_fs_guard_log_ms: AtomicU64::new(0),
             last_snip_trigger_ms: AtomicU64::new(0),
             hot_state_version: Arc::new(AtomicU64::new(1)),
             services_started: AtomicBool::new(false),
@@ -923,9 +933,13 @@ impl KvmEngine {
     pub async fn stop(self: &Arc<Self>) {
         self.paused_atomic.store(false, Ordering::Release);
         self.carrying_pin_active.store(false, Ordering::Release);
+        self.remote_left_down.store(false, Ordering::Release);
         self.bump_hot_version();
         if let Some(w) = self.standalone_hotkey.read().as_ref() {
             w.set_suspended(false);
+        }
+        if let Some(w) = self.client_file_drag_watcher.write().take() {
+            w.stop();
         }
         *self.client_injector.write() = None;
         *self.host_injector.write() = None;
@@ -1661,23 +1675,36 @@ impl KvmEngine {
                     .await
                     {
                         Ok(BulkReceivedItem::Files {
-                            transfer_id: _,
+                            transfer_id,
                             saved_paths,
                             drop_behavior,
-                        }) => {
-                            self.push_log(
-                                "info",
-                                format!("已接收来自 {peer_name} 的 {} 个文件", saved_paths.len()),
-                            );
-                            if matches!(
-                                drop_behavior,
-                                FileDropBehavior::SetClipboard | FileDropBehavior::CrossScreenDrop
-                            ) && !saved_paths.is_empty()
-                            {
-                                let _ = self.clipboard.write_remote_files(&saved_paths);
+                        }) => match drop_behavior {
+                            FileDropBehavior::CrossScreenDrop => {
+                                self.on_cross_screen_drag_files_ready(
+                                    transfer_id,
+                                    dest_dir,
+                                    saved_paths,
+                                )
+                                .await;
                             }
-                            self.emit_snapshot().await;
-                        }
+                            FileDropBehavior::SetClipboard => {
+                                self.push_log(
+                                    "info",
+                                    format!("已接收来自 {peer_name} 的 {} 个文件", saved_paths.len()),
+                                );
+                                if !saved_paths.is_empty() {
+                                    let _ = self.clipboard.write_remote_files(&saved_paths);
+                                }
+                                self.emit_snapshot().await;
+                            }
+                            FileDropBehavior::SaveOnly => {
+                                self.push_log(
+                                    "info",
+                                    format!("已接收来自 {peer_name} 的 {} 个文件", saved_paths.len()),
+                                );
+                                self.emit_snapshot().await;
+                            }
+                        },
                         Ok(BulkReceivedItem::ClipboardImage {
                             origin_device_id,
                             content_hash,
@@ -1845,6 +1872,23 @@ impl KvmEngine {
             }
             ControlMessage::PinCarryDrop { pin_id } => {
                 self.emit_ui_action(UiActionEvent::PinCarryDropped { pin_id });
+            }
+            ControlMessage::FileDragStart {
+                transfer_id,
+                files,
+                total_bytes,
+                edge,
+                normalized_pos,
+            } => {
+                self.handle_host_incoming_file_drag_start(
+                    peer_id,
+                    peer_name,
+                    transfer_id,
+                    files,
+                    total_bytes,
+                    edge,
+                    normalized_pos,
+                );
             }
             ControlMessage::SidecarInput {
                 monitor_index,
@@ -2064,6 +2108,13 @@ impl KvmEngine {
             } => {
                 self.handle_incoming_handoff(kind, content, from_device).await;
             }
+            ControlMessage::FileDragDrop { transfer_id } => {
+                let inj = self.host_injector.read().clone();
+                self.handle_incoming_file_drag_drop(transfer_id, inj).await;
+            }
+            ControlMessage::FileDragCancel { transfer_id } => {
+                self.handle_incoming_file_drag_cancel(transfer_id).await;
+            }
             ControlMessage::FileDragResult {
                 transfer_id,
                 success,
@@ -2226,6 +2277,7 @@ impl KvmEngine {
             CapturedEvent::EmergencyRelease => {
                 *hot_remote = None;
                 self.carrying_pin_active.store(false, Ordering::Release);
+                self.remote_left_down.store(false, Ordering::Release);
                 self.bump_hot_version();
                 self.emit_overlay(OverlayEffectEvent::DragBadge {
                     visible: false,
@@ -2274,7 +2326,9 @@ impl KvmEngine {
                 normalized_pos,
                 paths,
             } => {
-                if self.paused_atomic.load(Ordering::Relaxed) {
+                if self.paused_atomic.load(Ordering::Relaxed)
+                    || self.inner.read().incoming_file_drag.is_some()
+                {
                     capture.set_remote_file_dragging(false);
                     return;
                 }
@@ -2633,6 +2687,15 @@ impl KvmEngine {
                     if last_fs_check.1 {
                         *edge_dwell = None;
                         *edge_push_px = 0;
+                        let now = now_epoch_ms();
+                        let prev = self.last_fs_guard_log_ms.load(Ordering::Relaxed);
+                        if now.saturating_sub(prev) >= 8_000 {
+                            self.last_fs_guard_log_ms.store(now, Ordering::Relaxed);
+                            self.push_log(
+                                "warn",
+                                "全屏防误触已拦截本机边缘穿越（如需在全屏窗口下切屏，可在「精工调校」关闭全屏防误触）",
+                            );
+                        }
                         return;
                     }
                 }
@@ -2892,10 +2955,18 @@ impl KvmEngine {
                                 button: MouseButton::Left,
                                 pressed: false,
                             } if self.carrying_pin_active.swap(false, Ordering::AcqRel) => {
+                                self.remote_left_down.store(false, Ordering::Release);
                                 self.complete_host_pin_carry_drop();
                                 return;
                             }
                             other => {
+                                if let InputEvent::MouseButton {
+                                    button: MouseButton::Left,
+                                    pressed,
+                                } = other
+                                {
+                                    self.remote_left_down.store(pressed, Ordering::Release);
+                                }
                                 let _ = hr.control_tx.try_send(ControlMessage::Input(other));
                                 return;
                             }
@@ -3013,66 +3084,82 @@ impl KvmEngine {
                             if let Some((out_edge, norm_pos)) = crossed {
                                 if let Some(neighbor) = g.topology.neighbor_of(&device_id, out_edge)
                                 {
-                                    let next_id = neighbor.device_id.clone();
-                                    let cancelled_drag =
-                                        g.outgoing_file_drag.take().map(|d| d.transfer_id);
-                                    if next_id == HOST_NODE_ID {
-                                        let (rx, ry) = reentry_coords(
-                                            &host_screen,
-                                            out_edge.opposite(),
-                                            norm_pos,
-                                        );
-                                        let local_name = g.config.device_name.clone();
-                                        g.active_target = ActiveTarget::Local;
-                                        Self::sync_udp_focus_locked(&g);
-                                        switch_action = Some((
-                                            Some(cur_tx.clone()),
-                                            cancelled_drag,
-                                            None,
-                                            Some((rx, ry, out_edge.opposite(), norm_pos, local_name)),
-                                        ));
-                                    } else if let Some(next_peer) = g.peers.get(&next_id) {
-                                        let next_screen = next_peer.screen.clone();
-                                        let next_name = next_peer.identity.device_name.clone();
-                                        let next_os = next_peer.identity.os;
-                                        let next_tx = next_peer.control_tx.clone();
-                                        let next_udp = next_peer.udp_peer.clone();
-                                        let next_profile = g.config.profile_for(&next_id, next_os);
-                                        let (ecx, ecy) = edge_entry_coords(
-                                            &next_screen,
-                                            out_edge.opposite(),
-                                            norm_pos,
-                                        );
-                                        g.active_target = ActiveTarget::Remote {
-                                            device_id: next_id.clone(),
-                                            device_name: next_name.clone(),
-                                            os: next_os,
-                                            screen: next_screen.clone(),
-                                            cursor_x: ecx,
-                                            cursor_y: ecy,
-                                        };
-                                        Self::sync_udp_focus_locked(&g);
-                                        refreshed_hot = Some(HotRemoteState {
-                                            version: 0,
-                                            device_id: next_id,
-                                            device_name: next_name,
-                                            os: next_os,
-                                            screen: next_screen,
-                                            cursor_x: ecx,
-                                            cursor_y: ecy,
-                                            rem_x: 0.0,
-                                            rem_y: 0.0,
-                                            profile: next_profile,
-                                            control_tx: next_tx.clone(),
-                                            udp_peer: next_udp,
-                                            key_mode,
-                                        });
-                                        switch_action = Some((
-                                            Some(cur_tx.clone()),
-                                            cancelled_drag,
-                                            Some((next_tx, out_edge.opposite(), norm_pos)),
-                                            None,
-                                        ));
+                                    if self.remote_left_down.load(Ordering::Acquire) {
+                                        // User is holding Left Mouse Button on Client while pushing
+                                        // against a connected edge (dragging a floating Pin, OS files,
+                                        // or snapping a window!). Keep focus on Client, clamp cursor
+                                        // right onto the boundary, and probe Client for Pin/File handoff!
+                                        let now = now_epoch_ms();
+                                        let prev = self.last_edge_probe_ms.load(Ordering::Relaxed);
+                                        if now.saturating_sub(prev) >= 90 {
+                                            self.last_edge_probe_ms.store(now, Ordering::Relaxed);
+                                            let _ = cur_tx.try_send(ControlMessage::EdgeDragProbe {
+                                                edge: out_edge,
+                                                normalized_pos: norm_pos,
+                                            });
+                                        }
+                                    } else {
+                                        let next_id = neighbor.device_id.clone();
+                                        let cancelled_drag =
+                                            g.outgoing_file_drag.take().map(|d| d.transfer_id);
+                                        if next_id == HOST_NODE_ID {
+                                            let (rx, ry) = reentry_coords(
+                                                &host_screen,
+                                                out_edge.opposite(),
+                                                norm_pos,
+                                            );
+                                            let local_name = g.config.device_name.clone();
+                                            g.active_target = ActiveTarget::Local;
+                                            Self::sync_udp_focus_locked(&g);
+                                            switch_action = Some((
+                                                Some(cur_tx.clone()),
+                                                cancelled_drag,
+                                                None,
+                                                Some((rx, ry, out_edge.opposite(), norm_pos, local_name)),
+                                            ));
+                                        } else if let Some(next_peer) = g.peers.get(&next_id) {
+                                            let next_screen = next_peer.screen.clone();
+                                            let next_name = next_peer.identity.device_name.clone();
+                                            let next_os = next_peer.identity.os;
+                                            let next_tx = next_peer.control_tx.clone();
+                                            let next_udp = next_peer.udp_peer.clone();
+                                            let next_profile = g.config.profile_for(&next_id, next_os);
+                                            let (ecx, ecy) = edge_entry_coords(
+                                                &next_screen,
+                                                out_edge.opposite(),
+                                                norm_pos,
+                                            );
+                                            g.active_target = ActiveTarget::Remote {
+                                                device_id: next_id.clone(),
+                                                device_name: next_name.clone(),
+                                                os: next_os,
+                                                screen: next_screen.clone(),
+                                                cursor_x: ecx,
+                                                cursor_y: ecy,
+                                            };
+                                            Self::sync_udp_focus_locked(&g);
+                                            refreshed_hot = Some(HotRemoteState {
+                                                version: 0,
+                                                device_id: next_id,
+                                                device_name: next_name,
+                                                os: next_os,
+                                                screen: next_screen,
+                                                cursor_x: ecx,
+                                                cursor_y: ecy,
+                                                rem_x: 0.0,
+                                                rem_y: 0.0,
+                                                profile: next_profile,
+                                                control_tx: next_tx.clone(),
+                                                udp_peer: next_udp,
+                                                key_mode,
+                                            });
+                                            switch_action = Some((
+                                                Some(cur_tx.clone()),
+                                                cancelled_drag,
+                                                Some((next_tx, out_edge.opposite(), norm_pos)),
+                                                None,
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -3169,6 +3256,7 @@ impl KvmEngine {
                             button: MouseButton::Left,
                             pressed: false,
                         } if self.carrying_pin_active.swap(false, Ordering::AcqRel) => {
+                            self.remote_left_down.store(false, Ordering::Release);
                             if let Some((pid, pin_id)) = g.carrying_pin.take() {
                                 if let Some(peer) = g.peers.get(&pid) {
                                     let _ = peer
@@ -3179,6 +3267,13 @@ impl KvmEngine {
                             return;
                         }
                         other => {
+                            if let InputEvent::MouseButton {
+                                button: MouseButton::Left,
+                                pressed,
+                            } = other
+                            {
+                                self.remote_left_down.store(pressed, Ordering::Release);
+                            }
                             refreshed_hot = Some(HotRemoteState {
                                 version: self.hot_state_version.load(Ordering::Acquire),
                                 device_id,
@@ -3200,6 +3295,7 @@ impl KvmEngine {
                 }
 
                 if let Some((leave_tx, cancelled_drag, enter_next, return_local)) = switch_action {
+                    self.remote_left_down.store(false, Ordering::Release);
                     let ver = self.hot_state_version.fetch_add(1, Ordering::AcqRel) + 1;
                     if let Some(mut hr) = refreshed_hot {
                         hr.version = ver;
@@ -3413,6 +3509,37 @@ impl KvmEngine {
                             }
                         });
                         eng.push_log("info", format!("已加密连接主控端: {host_name} ({host_addr})"));
+                        // Launch Client-side cross-screen file-drag watcher (enables Client -> Host dragging!).
+                        {
+                            let drag_eng = eng.clone();
+                            let drag_rt = tokio::runtime::Handle::current();
+                            let watcher = Arc::new(ClientFileDragWatcher::start(move |ev| {
+                                let e = drag_eng.clone();
+                                drag_rt.spawn(async move {
+                                    match ev {
+                                        ClientDragEvent::EdgeFileDragStart {
+                                            edge,
+                                            normalized_pos,
+                                            paths,
+                                        } => {
+                                            e.handle_client_edge_file_drag_start(
+                                                edge,
+                                                normalized_pos,
+                                                paths,
+                                            )
+                                            .await;
+                                        }
+                                        ClientDragEvent::LocalLeftButtonUp => {
+                                            e.handle_client_local_file_drag_drop().await;
+                                        }
+                                    }
+                                });
+                            }));
+                            if let Some(prev) = eng.client_file_drag_watcher.write().replace(watcher) {
+                                prev.stop();
+                            }
+                            eng.sync_client_watcher_edges();
+                        }
                         eng.emit_snapshot().await;
 
                         // Open paired BulkTransfer channel to Host (enables bidirectional file transfer & cross-screen drop)
@@ -3728,6 +3855,9 @@ impl KvmEngine {
                         if let Some(u) = eng.client_udp_handle.write().take() {
                             u.stop();
                         }
+                        if let Some(w) = eng.client_file_drag_watcher.write().take() {
+                            w.stop();
+                        }
                         if let Some(c) = eng.audio_capture.write().take() {
                             c.stop();
                         }
@@ -3869,6 +3999,26 @@ impl KvmEngine {
             ControlMessage::PinCarryDrop { pin_id } => {
                 self.emit_ui_action(UiActionEvent::PinCarryDropped { pin_id });
             }
+            ControlMessage::EdgeDragProbe {
+                edge,
+                normalized_pos,
+            } => {
+                // 1) Immediately notify UI layer in case a floating Pin is being dragged on Client.
+                self.emit_ui_action(UiActionEvent::PinEdgeProbe {
+                    edge,
+                    normalized_pos,
+                });
+                // 2) Simultaneously arm/check the Client OS edge file-drag watcher.
+                if let Some(w) = self.client_file_drag_watcher.read().as_ref() {
+                    w.probe_edge_now(edge, normalized_pos);
+                }
+            }
+            ControlMessage::FileDragTargetUpdate {
+                transfer_id,
+                target,
+            } => {
+                self.apply_outgoing_drag_target_update(transfer_id, target);
+            }
             ControlMessage::FileDragStart {
                 transfer_id,
                 files,
@@ -3937,7 +4087,7 @@ impl KvmEngine {
                         transfer_id: transfer_id.clone(),
                         target: initial_target,
                     });
-                    eng.spawn_client_drag_tracker(transfer_id, rtx);
+                    eng.spawn_incoming_drag_tracker(transfer_id, rtx, false);
                     eng.push_log(
                         "info",
                         format!("正在跨屏拖入 {file_count} 个文件（{summary}），松开鼠标即可放入目标位置"),
@@ -3978,6 +4128,7 @@ impl KvmEngine {
                     g.client_topology_devices = devices;
                     g.client_active_focus_id = Some(active_focus_device_id);
                 }
+                self.sync_client_watcher_edges();
                 self.emit_snapshot().await;
             }
             ControlMessage::ClipboardSync {
@@ -3989,88 +4140,11 @@ impl KvmEngine {
                     .await;
             }
             ControlMessage::FileDragDrop { transfer_id } => {
-                // Capture the EXACT cursor coordinates & target folder/window at release time,
-                // so even if a large file is still transferring and the user moves the cursor away,
-                // it still lands precisely where the user let go!
-                let drop_norm = self.current_cursor_norm();
-                let drop_target = tokio::task::spawn_blocking(probe_drop_target_at_cursor)
-                    .await
-                    .unwrap_or_default();
-
-                let ready_delivery = {
-                    let mut g = self.inner.write();
-                    if let Some(ref mut drag) = g.incoming_file_drag {
-                        if drag.transfer_id == transfer_id {
-                            drag.dropped = true;
-                            drag.drop_norm_pos = Some(drop_norm);
-                            drag.target = drop_target.clone();
-                            if let Some((dest_dir, saved_paths)) = drag.saved_paths.take() {
-                                let fc = drag.file_count;
-                                let sum = drag.summary.clone();
-                                let rtx = drag.reply_tx.clone();
-                                g.incoming_file_drag = None;
-                                Some((dest_dir, saved_paths, fc, sum, drop_target, Some(drop_norm), rtx))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some((dest_dir, saved_paths, file_count, summary, target, norm_pos, rtx)) =
-                    ready_delivery
-                {
-                    self.deliver_cross_screen_drop(
-                        transfer_id,
-                        dest_dir,
-                        saved_paths,
-                        file_count,
-                        summary,
-                        target,
-                        norm_pos,
-                        rtx,
-                        Some(injector.clone()),
-                    )
+                self.handle_incoming_file_drag_drop(transfer_id, Some(injector.clone()))
                     .await;
-                } else {
-                    self.push_log("info", "已松开鼠标，等待文件传输完成后自动写入目标位置...");
-                    self.emit_snapshot().await;
-                }
             }
             ControlMessage::FileDragCancel { transfer_id } => {
-                let cleared = {
-                    let mut g = self.inner.write();
-                    if g.incoming_file_drag
-                        .as_ref()
-                        .map(|d| d.transfer_id == transfer_id)
-                        .unwrap_or(false)
-                    {
-                        g.incoming_file_drag = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if cleared {
-                    self.emit_overlay(OverlayEffectEvent::DragCursor {
-                        visible: false,
-                        norm_x: 0.5,
-                        norm_y: 0.5,
-                        file_count: 0,
-                        summary: String::new(),
-                        progress_pct: 0,
-                        transfer_ready: false,
-                        dropping: false,
-                        target_kind: DropTargetKind::ReceiveDir,
-                        target_label: String::new(),
-                        target_path: None,
-                    });
-                    self.push_log("info", "已取消跨屏文件拖拽");
-                    self.emit_snapshot().await;
-                }
+                self.handle_incoming_file_drag_cancel(transfer_id).await;
             }
             ControlMessage::RequestFileTransfer { transfer_id } => {
                 let entries = self.inner.read().pending_offers.get(&transfer_id).cloned();
@@ -4116,6 +4190,29 @@ impl KvmEngine {
                 from_device,
             } => {
                 self.handle_incoming_handoff(kind, content, from_device).await;
+            }
+            ControlMessage::FileDragResult {
+                transfer_id,
+                success,
+                file_count,
+                summary,
+                target_kind,
+                destination_label,
+                destination_path,
+                note,
+            } => {
+                self.apply_outgoing_drag_result(
+                    host_name,
+                    transfer_id,
+                    success,
+                    file_count,
+                    summary,
+                    target_kind,
+                    destination_label,
+                    destination_path,
+                    note,
+                )
+                .await;
             }
             ControlMessage::AudioControl { enabled } => {
                 if enabled {
@@ -4222,16 +4319,479 @@ impl KvmEngine {
         (nx, ny)
     }
 
-    /// Lightweight 30Hz Client-side tracker that powers the cursor-following Drop Ghost card
-    /// and live hovered folder/app detection while an incoming cross-screen file drag is active.
-    fn spawn_client_drag_tracker(
+    pub fn set_client_file_drag_suppressed(&self, suppressed: bool) {
+        if let Some(w) = self.client_file_drag_watcher.read().as_ref() {
+            w.set_suppressed(suppressed);
+        }
+    }
+
+    fn sync_client_watcher_edges(&self) {
+        if let Some(w) = self.client_file_drag_watcher.read().as_ref() {
+            let nb = self.connected_neighbor_edges();
+            w.set_connected_edges([
+                nb[0].is_some(),
+                nb[1].is_some(),
+                nb[2].is_some(),
+                nb[3].is_some(),
+            ]);
+        }
+    }
+
+    fn apply_outgoing_drag_target_update(
+        self: &Arc<Self>,
+        transfer_id: String,
+        target: DropTargetInfo,
+    ) {
+        let badge = {
+            let mut g = self.inner.write();
+            if let Some(ref mut d) = g.outgoing_file_drag {
+                if d.transfer_id == transfer_id {
+                    d.target_kind = Some(target.kind);
+                    d.target_label = Some(target.display_label.clone());
+                    let pct = if d.total_bytes > 0 {
+                        ((d.transferred_bytes * 100) / d.total_bytes).min(100) as u8
+                    } else {
+                        100
+                    };
+                    Some((
+                        format!(
+                            "向 {} 拖入 {} 个文件 · {}",
+                            d.target_device_name, d.file_count, d.summary
+                        ),
+                        pct,
+                        target.display_label,
+                        target.kind,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((summary, progress_pct, target_label, target_kind)) = badge {
+            self.emit_overlay(OverlayEffectEvent::DragBadge {
+                visible: true,
+                summary,
+                progress_pct,
+                target_label: Some(target_label),
+                target_kind: Some(target_kind),
+            });
+            let eng = self.clone();
+            tokio::spawn(async move {
+                eng.emit_snapshot().await;
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_outgoing_drag_result(
+        self: &Arc<Self>,
+        peer_name: &str,
+        transfer_id: String,
+        success: bool,
+        file_count: u32,
+        summary: String,
+        target_kind: DropTargetKind,
+        destination_label: String,
+        destination_path: Option<String>,
+        note: Option<String>,
+    ) {
+        {
+            let mut g = self.inner.write();
+            if g.outgoing_file_drag
+                .as_ref()
+                .map(|d| d.transfer_id == transfer_id)
+                .unwrap_or(false)
+            {
+                g.outgoing_file_drag = None;
+            }
+        }
+        self.emit_overlay(OverlayEffectEvent::DragBadge {
+            visible: false,
+            summary: String::new(),
+            progress_pct: 100,
+            target_label: None,
+            target_kind: None,
+        });
+        let title = if success {
+            match target_kind {
+                DropTargetKind::Directory => format!("已放入 {peer_name} 指定目录"),
+                DropTargetKind::Desktop => format!("已放入 {peer_name} 桌面"),
+                DropTargetKind::AppWindow => format!("已粘贴至 {peer_name} 目标窗口"),
+                DropTargetKind::ReceiveDir => format!("已发送至 {peer_name} 接收目录"),
+            }
+        } else {
+            format!("已安全备份至 {peer_name}")
+        };
+        let subtitle = if let Some(ref extra) = note {
+            format!("{file_count} 项 ({summary}) · {extra}")
+        } else {
+            format!("{file_count} 项 ({summary}) → {destination_label}")
+        };
+        self.emit_overlay(OverlayEffectEvent::DragDropResult {
+            success,
+            norm_x: None,
+            norm_y: None,
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            destination_path,
+            target_kind,
+        });
+        self.push_log(
+            if success { "info" } else { "warn" },
+            format!("{title}: {subtitle}"),
+        );
+        self.emit_snapshot().await;
+    }
+
+    /// Client -> Host outgoing cross-screen file drag triggered by `ClientFileDragWatcher`.
+    async fn handle_client_edge_file_drag_start(
+        self: &Arc<Self>,
+        edge: Edge,
+        normalized_pos: f32,
+        paths: Vec<PathBuf>,
+    ) {
+        if self.paused_atomic.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(entries) = collect_transfer_entries(&paths) else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+
+        let edges = self.connected_neighbor_edges();
+        let edge_idx = match edge {
+            Edge::Left => 0,
+            Edge::Right => 1,
+            Edge::Top => 2,
+            Edge::Bottom => 3,
+        };
+        let Some((target_id, target_name)) = edges[edge_idx].clone() else {
+            return;
+        };
+
+        let (offers, total_bytes) = build_file_offers(&entries);
+        let file_count = entries.len() as u32;
+        let names = offers
+            .iter()
+            .take(2)
+            .map(|f| f.relative_path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let summary = if offers.len() > 2 {
+            format!("{names} 等 {} 个文件", offers.len())
+        } else {
+            names
+        };
+        let transfer_id = Uuid::new_v4().to_string();
+
+        let (ctrl_tx, bulk_tx) = {
+            let mut g = self.inner.write();
+            if g.role != DeviceRole::Client {
+                return;
+            }
+            let Some(ctx) = g.client_control_tx.clone() else {
+                return;
+            };
+            let btx = g.client_bulk_tx.clone();
+            g.outgoing_file_drag = Some(OutgoingFileDrag {
+                transfer_id: transfer_id.clone(),
+                target_device_id: target_id,
+                target_device_name: target_name.clone(),
+                file_count,
+                summary: summary.clone(),
+                total_bytes,
+                transferred_bytes: 0,
+                target_kind: None,
+                target_label: None,
+            });
+            (ctx, btx)
+        };
+
+        let _ = ctrl_tx
+            .send(ControlMessage::FileDragStart {
+                transfer_id: transfer_id.clone(),
+                files: offers,
+                total_bytes,
+                edge: edge.opposite(),
+                normalized_pos,
+            })
+            .await;
+
+        self.emit_overlay(OverlayEffectEvent::EdgePortal {
+            edge,
+            normalized_pos,
+            target_name: target_name.clone(),
+            incoming: false,
+        });
+        self.emit_overlay(OverlayEffectEvent::DragBadge {
+            visible: true,
+            summary: format!("向 {target_name} 拖入 {file_count} 个文件 · {summary}"),
+            progress_pct: 0,
+            target_label: None,
+            target_kind: None,
+        });
+        self.push_log(
+            "info",
+            format!("跨屏拖拽开始: 正在向 {target_name} 拖入 {file_count} 个文件 ({summary})"),
+        );
+
+        if let Some(btx) = bulk_tx {
+            let _ = btx
+                .send(BulkSendJob::Files {
+                    transfer_id,
+                    entries,
+                    drop_behavior: FileDropBehavior::CrossScreenDrop,
+                })
+                .await;
+        }
+        self.emit_snapshot().await;
+    }
+
+    /// Client released its own local mouse/trackpad button after initiating a Client -> Host file drag.
+    async fn handle_client_local_file_drag_drop(self: &Arc<Self>) {
+        let info = {
+            let g = self.inner.read();
+            if g.role != DeviceRole::Client {
+                None
+            } else {
+                g.outgoing_file_drag
+                    .as_ref()
+                    .map(|d| d.transfer_id.clone())
+                    .and_then(|tid| g.client_control_tx.clone().map(|tx| (tid, tx)))
+            }
+        };
+        if let Some((transfer_id, tx)) = info {
+            let _ = tx.send(ControlMessage::FileDragDrop { transfer_id }).await;
+        }
+    }
+
+    /// Host receives a cross-screen `FileDragStart` initiated from a Client!
+    /// If Host's shared mouse was controlling that Client, pulls cursor focus back to Host seamlessly
+    /// while Host's physical LButton stays held down so the user can drop straight into any folder
+    /// or app window on Host!
+    #[allow(clippy::too_many_arguments)]
+    fn handle_host_incoming_file_drag_start(
+        self: &Arc<Self>,
+        peer_id: &str,
+        peer_name: &str,
+        transfer_id: String,
+        files: Vec<FileOfferEntry>,
+        total_bytes: u64,
+        edge: Edge,
+        normalized_pos: f32,
+    ) {
+        if self.paused_atomic.load(Ordering::Relaxed) {
+            return;
+        }
+        let file_count = files.len() as u32;
+        let names = files
+            .iter()
+            .take(2)
+            .map(|f| f.relative_path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let summary = if files.len() > 2 {
+            format!("{names} 等 {} 个文件", files.len())
+        } else {
+            names
+        };
+
+        let (reply_tx, local_name, return_focus) = {
+            let mut g = self.inner.write();
+            let Some(peer_tx) = g.peers.get(peer_id).map(|p| p.control_tx.clone()) else {
+                return;
+            };
+            let was_controlling =
+                matches!(&g.active_target, ActiveTarget::Remote { device_id, .. } if device_id == peer_id);
+            let ret = if was_controlling {
+                let (rx, ry) = reentry_coords(&g.local_screen, edge, normalized_pos);
+                g.active_target = ActiveTarget::Local;
+                g.carrying_pin = None;
+                Self::sync_udp_focus_locked(&g);
+                Some((g.capture_handle.clone(), rx, ry))
+            } else {
+                None
+            };
+            g.incoming_file_drag = Some(IncomingFileDrag {
+                transfer_id: transfer_id.clone(),
+                host_name: peer_name.to_string(),
+                file_count,
+                summary: summary.clone(),
+                total_bytes,
+                transferred_bytes: 0,
+                dropped: false,
+                cancelled: false,
+                target: DropTargetInfo::default(),
+                drop_norm_pos: None,
+                reply_tx: Some(peer_tx.clone()),
+                saved_paths: None,
+            });
+            (peer_tx, g.config.device_name.clone(), ret)
+        };
+
+        let watch_local_lbutton = if let Some((cap_opt, rx, ry)) = return_focus {
+            self.carrying_pin_active.store(false, Ordering::Release);
+            self.remote_left_down.store(false, Ordering::Release);
+            self.bump_hot_version();
+            let _ = reply_tx.try_send(ControlMessage::Leave);
+            if let Some(cap) = cap_opt {
+                cap.exit_remote_mode(rx, ry);
+            }
+            self.broadcast_topology_sync();
+            true
+        } else {
+            false
+        };
+
+        self.emit_overlay(OverlayEffectEvent::EdgePortal {
+            edge,
+            normalized_pos,
+            target_name: local_name,
+            incoming: true,
+        });
+
+        let eng = self.clone();
+        let rtx = reply_tx.clone();
+        tokio::spawn(async move {
+            let initial_target = tokio::task::spawn_blocking(probe_drop_target_at_cursor)
+                .await
+                .unwrap_or_default();
+            {
+                let mut g = eng.inner.write();
+                if let Some(ref mut d) = g.incoming_file_drag {
+                    if d.transfer_id == transfer_id {
+                        d.target = initial_target.clone();
+                    }
+                }
+            }
+            let _ = rtx.try_send(ControlMessage::FileDragTargetUpdate {
+                transfer_id: transfer_id.clone(),
+                target: initial_target,
+            });
+            eng.spawn_incoming_drag_tracker(transfer_id, rtx, watch_local_lbutton);
+            eng.push_log(
+                "info",
+                format!("正在从对端跨屏拖入 {file_count} 个文件（{summary}），松开鼠标即可放入目标位置"),
+            );
+            eng.emit_snapshot().await;
+        });
+    }
+
+    async fn handle_incoming_file_drag_drop(
+        self: &Arc<Self>,
+        transfer_id: String,
+        injector: Option<Arc<Box<dyn InputInjector>>>,
+    ) {
+        let drop_norm = self.current_cursor_norm();
+        let drop_target = tokio::task::spawn_blocking(probe_drop_target_at_cursor)
+            .await
+            .unwrap_or_default();
+
+        let ready_delivery = {
+            let mut g = self.inner.write();
+            if let Some(ref mut drag) = g.incoming_file_drag {
+                if drag.transfer_id == transfer_id && !drag.dropped {
+                    drag.dropped = true;
+                    drag.drop_norm_pos = Some(drop_norm);
+                    drag.target = drop_target.clone();
+                    if let Some((dest_dir, saved_paths)) = drag.saved_paths.take() {
+                        let fc = drag.file_count;
+                        let sum = drag.summary.clone();
+                        let rtx = drag.reply_tx.clone();
+                        g.incoming_file_drag = None;
+                        Some((
+                            dest_dir,
+                            saved_paths,
+                            fc,
+                            sum,
+                            drop_target,
+                            Some(drop_norm),
+                            rtx,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((dest_dir, saved_paths, file_count, summary, target, norm_pos, rtx)) =
+            ready_delivery
+        {
+            self.deliver_cross_screen_drop(
+                transfer_id,
+                dest_dir,
+                saved_paths,
+                file_count,
+                summary,
+                target,
+                norm_pos,
+                rtx,
+                injector,
+            )
+            .await;
+        } else {
+            self.push_log("info", "已松开鼠标，等待文件传输完成后自动写入目标位置...");
+            self.emit_snapshot().await;
+        }
+    }
+
+    async fn handle_incoming_file_drag_cancel(self: &Arc<Self>, transfer_id: String) {
+        let cleared = {
+            let mut g = self.inner.write();
+            if g.incoming_file_drag
+                .as_ref()
+                .map(|d| d.transfer_id == transfer_id)
+                .unwrap_or(false)
+            {
+                g.incoming_file_drag = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.emit_overlay(OverlayEffectEvent::DragCursor {
+                visible: false,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                file_count: 0,
+                summary: String::new(),
+                progress_pct: 0,
+                transfer_ready: false,
+                dropping: false,
+                target_kind: DropTargetKind::ReceiveDir,
+                target_label: String::new(),
+                target_path: None,
+            });
+            self.push_log("info", "已取消跨屏文件拖拽");
+            self.emit_snapshot().await;
+        }
+    }
+
+    /// Lightweight 30Hz tracker that powers the cursor-following Drop Ghost card and live hovered
+    /// folder/app detection on BOTH Client (Host -> Client drag) and Host (Client -> Host drag).
+    /// When `watch_local_lbutton` is true (Host pulled focus back during a Client -> Host drag),
+    /// releasing Host's physical left mouse button automatically triggers the precision folder drop!
+    fn spawn_incoming_drag_tracker(
         self: &Arc<Self>,
         transfer_id: String,
         reply_tx: mpsc::Sender<ControlMessage>,
+        watch_local_lbutton: bool,
     ) {
         let eng = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            let started_at = Instant::now();
+            let mut saw_local_lbutton = watch_local_lbutton && is_left_button_down();
+            let mut local_drop_triggered = false;
             let mut last_probe = Instant::now() - Duration::from_secs(1);
             let mut last_probe_pos: (i32, i32) = (i32::MIN, i32::MIN);
             let mut last_sent_target: Option<DropTargetInfo> = None;
@@ -4239,6 +4799,18 @@ impl KvmEngine {
 
             loop {
                 ticker.tick().await;
+
+                if watch_local_lbutton && !local_drop_triggered {
+                    let down = is_left_button_down();
+                    if down {
+                        saw_local_lbutton = true;
+                    } else if saw_local_lbutton || started_at.elapsed() >= Duration::from_millis(160) {
+                        local_drop_triggered = true;
+                        let inj = eng.host_injector.read().clone();
+                        eng.handle_incoming_file_drag_drop(transfer_id.clone(), inj)
+                            .await;
+                    }
+                }
 
                 let state_opt = {
                     let g = eng.inner.read();
@@ -4406,7 +4978,11 @@ impl KvmEngine {
         };
 
         if let Some((file_count, summary, target, norm_pos, rtx)) = delivery {
-            let inj = self.client_injector.read().clone();
+            let inj = self
+                .client_injector
+                .read()
+                .clone()
+                .or_else(|| self.host_injector.read().clone());
             self.deliver_cross_screen_drop(
                 transfer_id,
                 dest_dir,
@@ -6350,6 +6926,7 @@ impl KvmEngine {
             };
             if let Some((leave_tx, cap_opt, rx, ry, edge_in, local_name)) = return_info {
                 self.carrying_pin_active.store(false, Ordering::Release);
+                self.remote_left_down.store(false, Ordering::Release);
                 self.bump_hot_version();
                 if let Some(ltx) = leave_tx {
                     let _ = ltx.try_send(ControlMessage::Leave);

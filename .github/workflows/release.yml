@@ -70,12 +70,15 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 悬浮贴图系统原生右键菜单（彻底解决窄图/矮图菜单截断）
+            ## CrossLink KVM v__VERSION__ — macOS 主控端穿越彻底修复 + 双向跨屏拖贴图与拖文件（被控 ⇄ 主控）
 
-            ### 核心体验升级
-            - **OS 原生悬浮右键菜单**：将贴图右键菜单与多设备推送选择器升级为 Windows / macOS / Linux 系统原生弹出菜单（`popup_menu`），彻底脱离贴图窗口裁剪边界；即使截取 48px 超矮/超窄细条，菜单全部选项也能完整展示，并自动避让屏幕边缘与任务栏
-            - **实时设备列表与深浅色同步**：每次右键即时拉取当前最新在线设备，同时为所有悬浮贴图窗口自动同步应用深色 / 浅色主题
-            - **包含 `v0.3.1` 全部性能优化**：三层 GPU 120Hz 零重渲染截图架构 + WebView2 异步防死锁热修
+            ### 1. 彻底修复 macOS 作为主控端无法过渡到 Windows
+            - **切换为标准会话级事件钩子 + 零漏检守护线程**：macOS 主控输入捕获改为优先创建 `kCGSessionEventTap`（非 root 桌面应用官方通道），并新增 30ms 边缘与钩子自愈守护线程——即使 macOS Sequoia/Sonoma 临时暂停事件钩子或触控板惯性停在缩放屏边缘，也会自动重启用并瞬时触发穿越；缩放 Retina 边缘容差提升至 2px，同时双路读取浮点/整数相对位移
+            - **精准修复 macOS 全屏防误触误拦**：改用 Accessibility `AXFullScreen` 精准识别真正全屏空间，彻底解决开启「自动隐藏菜单栏」或窗口最大化时被误判全屏而拦截切屏的问题；一键授权修复同步申请「输入监控」权限并在状态面板给出明确提示
+
+            ### 2. 全双向跨屏拖「贴图」与拖「文件」（主控 ⇄ 被控完全对称）
+            - **彻底打通被控端 → 主控端跨屏拖贴图**：修复 macOS `is_left_button_down()` 未识别主控注入点击（`COMBINED_SESSION_STATE`）导致拖动 50ms 自动断开的问题；主控端在按住左键抵近被控边缘时不再提前切回丢掉拖拽，而是发送 `EdgeDragProbe` 瞬时触发被控贴图交接，并将焦点与悬浮贴图丝滑带回主控屏幕
+            - **新增被控端 → 主控端跨屏拖文件**：为 Windows（独立 OLE `IDropTarget` 边缘捕获条）与 macOS（`Apple CFPasteboard drag` 拖拽剪贴板监听）新增轻量级被控端边缘文件拖拽监听，主控端完整接入目标文件夹/桌面/应用窗口实时探测与落盘确认，无论用主控共享鼠标还是被控本机鼠标/触控板，均支持双向丝滑跨屏拖文件
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

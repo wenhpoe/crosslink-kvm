@@ -90,6 +90,8 @@ struct SnipPinStore {
     pin_order: Mutex<VecDeque<String>>,
     /// Tracks `PinCarryDrop` control events that arrive milliseconds before the Bulk PNG finishes.
     recently_dropped: Mutex<VecDeque<(String, Instant)>>,
+    /// Currently dragged floating Pin ID (enables instant Client -> Host handoff on `PinEdgeProbe`).
+    dragging_pin_id: Mutex<Option<String>>,
     /// Keeps the latest native OS popup menu alive (required for async GTK popup menus on Linux).
     active_context_menu: Mutex<Option<Menu<tauri::Wry>>>,
 }
@@ -102,6 +104,7 @@ impl SnipPinStore {
             pins: Mutex::new(HashMap::new()),
             pin_order: Mutex::new(VecDeque::with_capacity(16)),
             recently_dropped: Mutex::new(VecDeque::with_capacity(16)),
+            dragging_pin_id: Mutex::new(None),
             active_context_menu: Mutex::new(None),
         })
     }
@@ -1279,6 +1282,82 @@ async fn get_pin_data(
     })
 }
 
+fn trigger_pin_edge_handoff(
+    app: &AppHandle,
+    engine: &Arc<KvmEngine>,
+    store: &Arc<SnipPinStore>,
+    pin_id: &str,
+    edge: Edge,
+    norm_pos: f32,
+) -> bool {
+    let pin_data = {
+        let map = store.pins.lock();
+        map.get(pin_id).map(|r| {
+            r.drag_cancel.store(true, Ordering::SeqCst);
+            r.carry_cancel.store(true, Ordering::SeqCst);
+            (
+                r.origin_device_name.clone(),
+                r.logical_width,
+                r.logical_height,
+                r.scale,
+                r.opacity,
+                r.png_bytes.clone(),
+            )
+        })
+    };
+    let Some((origin_name, lw, lh, sc, op, png)) = pin_data else {
+        return false;
+    };
+    {
+        let mut d = store.dragging_pin_id.lock();
+        if d.as_deref() == Some(pin_id) {
+            *d = None;
+        }
+    }
+    engine.set_client_file_drag_suppressed(false);
+    close_pin_inner(app, store, pin_id);
+
+    let eng_ho = Arc::clone(engine);
+    let app_ho = app.clone();
+    let store_ho = Arc::clone(store);
+    let pid_ho = pin_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = eng_ho
+            .handoff_pin_across_edge(
+                pid_ho.clone(),
+                edge,
+                norm_pos,
+                lw,
+                lh,
+                sc,
+                op,
+                png.clone(),
+            )
+            .await
+        {
+            tracing::warn!("Cross-device Pin handoff failed: {err}");
+            // Safe fallback: restore Pin locally so the user never loses their image!
+            let _ = open_pin_window(
+                &app_ho,
+                &eng_ho,
+                &store_ho,
+                pid_ho,
+                origin_name,
+                lw,
+                lh,
+                sc,
+                op,
+                None,
+                0.5,
+                None,
+                false,
+                png,
+            );
+        }
+    });
+    true
+}
+
 #[tauri::command]
 async fn begin_pin_drag(
     app: AppHandle,
@@ -1304,6 +1383,9 @@ async fn begin_pin_drag(
         fresh
     };
 
+    *state.snip_pins.dragging_pin_id.lock() = Some(pin_id.clone());
+    state.engine.set_client_file_drag_suppressed(true);
+
     let label = pin_window_label(&pin_id);
     let (ww, wh) = app
         .get_webview_window(&label)
@@ -1311,7 +1393,7 @@ async fn begin_pin_drag(
         .unwrap_or((320, 240));
     let cached_screen = get_screen_info();
     let cached_edges = state.engine.connected_neighbor_edges();
-    let margin = if state.engine.local_role() == DeviceRole::Client { 3 } else { 2 };
+    let margin = if state.engine.local_role() == DeviceRole::Client { 4 } else { 2 };
 
     let app_d = app.clone();
     let eng_d = Arc::clone(&state.engine);
@@ -1347,66 +1429,21 @@ async fn begin_pin_drag(
                 if let Some((edge, norm_pos)) =
                     detect_pin_connected_edge_cached(&cached_edges, &cached_screen, cx, cy, margin)
                 {
-                    let pin_data = {
-                        let map = store_d.pins.lock();
-                        map.get(&pin_id).map(|r| {
-                            (
-                                r.origin_device_name.clone(),
-                                r.logical_width,
-                                r.logical_height,
-                                r.scale,
-                                r.opacity,
-                                r.png_bytes.clone(),
-                            )
-                        })
-                    };
-                    if let Some((origin_name, lw, lh, sc, op, png)) = pin_data {
-                        drag_cancel.store(true, Ordering::SeqCst);
-                        close_pin_inner(&app_d, &store_d, &pin_id);
-                        let eng_ho = Arc::clone(&eng_d);
-                        let app_ho = app_d.clone();
-                        let store_ho = Arc::clone(&store_d);
-                        let pid_ho = pin_id.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(err) = eng_ho
-                                .handoff_pin_across_edge(
-                                    pid_ho.clone(),
-                                    edge,
-                                    norm_pos,
-                                    lw,
-                                    lh,
-                                    sc,
-                                    op,
-                                    png.clone(),
-                                )
-                                .await
-                            {
-                                tracing::warn!("Cross-device Pin handoff failed: {err}");
-                                // Safe fallback: restore Pin locally so the user never loses their image!
-                                let _ = open_pin_window(
-                                    &app_ho,
-                                    &eng_ho,
-                                    &store_ho,
-                                    pid_ho,
-                                    origin_name,
-                                    lw,
-                                    lh,
-                                    sc,
-                                    op,
-                                    None,
-                                    0.5,
-                                    None,
-                                    false,
-                                    png,
-                                );
-                            }
-                        });
+                    if trigger_pin_edge_handoff(&app_d, &eng_d, &store_d, &pin_id, edge, norm_pos) {
                         return;
                     }
                 }
 
                 std::thread::sleep(Duration::from_millis(8));
             }
+
+            {
+                let mut d = store_d.dragging_pin_id.lock();
+                if d.as_deref() == Some(pin_id.as_str()) {
+                    *d = None;
+                }
+            }
+            eng_d.set_client_file_drag_suppressed(false);
         })
         .map_err(|e| format!("无法启动贴图拖动线程: {e}"))?;
 
@@ -1418,6 +1455,13 @@ async fn end_pin_drag(state: State<'_, AppState>, pin_id: String) -> Result<(), 
     if let Some(rec) = state.snip_pins.pins.lock().get(&pin_id) {
         rec.drag_cancel.store(true, Ordering::SeqCst);
     }
+    {
+        let mut d = state.snip_pins.dragging_pin_id.lock();
+        if d.as_deref() == Some(pin_id.as_str()) {
+            *d = None;
+        }
+    }
+    state.engine.set_client_file_drag_suppressed(false);
     Ok(())
 }
 
@@ -2368,6 +2412,22 @@ pub fn run() {
                                     "crosslink://pin-anchored",
                                     (),
                                 );
+                            }
+                            UiActionEvent::PinEdgeProbe {
+                                edge,
+                                normalized_pos,
+                            } => {
+                                if let Some(active_pin_id) = store_bg.dragging_pin_id.lock().clone()
+                                {
+                                    let _ = trigger_pin_edge_handoff(
+                                        &app_handle,
+                                        &eng_bg,
+                                        &store_bg,
+                                        &active_pin_id,
+                                        edge,
+                                        normalized_pos,
+                                    );
+                                }
                             }
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,

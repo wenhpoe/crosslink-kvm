@@ -392,6 +392,12 @@ pub enum ControlMessage {
     PinCarryDrop {
         pin_id: String,
     },
+    /// Host -> Client: Host's cursor is pushing against a connected screen edge while the Left
+    /// Mouse Button is held down, probing whether Client is actively dragging a Pin or OS files.
+    EdgeDragProbe {
+        edge: Edge,
+        normalized_pos: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,6 +583,13 @@ mod tests {
         let snip = ControlMessage::SnipStart;
         let raw_snip = encode_message(&snip).unwrap();
         assert_eq!(decode_message::<ControlMessage>(&raw_snip).unwrap(), snip);
+
+        let probe = ControlMessage::EdgeDragProbe {
+            edge: Edge::Left,
+            normalized_pos: 0.48,
+        };
+        let raw_probe = encode_message(&probe).unwrap();
+        assert_eq!(decode_message::<ControlMessage>(&raw_probe).unwrap(), probe);
 
         let bulk = BulkMessage::PinImage {
             pin_id: "pin-123".into(),

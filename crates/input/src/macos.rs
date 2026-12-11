@@ -1,7 +1,7 @@
 use crate::{
     decode_file_uri_to_path, desktop_drop_target, edge_entry_coords, maybe_swap_key,
-    shorten_display_path, CapturedEvent, GlobalHotkey, HotkeySpec, InputCaptureHandle, InputError,
-    InputInjector, ModifierState, PlatformDiagnostics,
+    shorten_display_path, CapturedEvent, ClientDragEvent, GlobalHotkey, HotkeySpec,
+    InputCaptureHandle, InputError, InputInjector, ModifierState, PlatformDiagnostics,
 };
 use crosslink_protocol::{
     DropTargetInfo, DropTargetKind, Edge, HandoffKind, InputEvent, KeyCode, MonitorRect,
@@ -171,6 +171,9 @@ extern "C" {
         user_info: *mut c_void,
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
@@ -257,6 +260,8 @@ extern "C" {
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
     fn CFURLGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const c_void) -> bool;
     fn CFURLGetString(an_url: CFURLRef) -> CFStringRef;
     fn CFDataGetLength(data: CFDataRef) -> isize;
     fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
@@ -442,10 +447,16 @@ pub fn get_screen_info() -> ScreenInfo {
 
 pub fn check_diagnostics() -> PlatformDiagnostics {
     let trusted = unsafe { AXIsProcessTrusted() };
+    let listen_ok = unsafe { CGPreflightListenEventAccess() };
     let mut warnings = Vec::new();
     if !trusted {
         warnings.push(
             "未授予 macOS 辅助功能权限：请在「系统设置 -> 隐私与安全性 -> 辅助功能」中允许 CrossLink。"
+                .to_string(),
+        );
+    } else if !listen_ok {
+        warnings.push(
+            "建议同时开启「系统设置 -> 隐私与安全性 -> 输入监控」中的 CrossLink 开关，以确保 macOS 作为主控端时鼠标/键盘无缝穿越到 Windows。"
                 .to_string(),
         );
     }
@@ -1051,10 +1062,48 @@ unsafe fn frontmost_application_pid() -> Option<i32> {
     }
 }
 
+/// Query the frontmost app's `AXFocusedWindow -> AXFullScreen` boolean attribute via Accessibility.
+/// Returns `Some(true)` only for true macOS native fullscreen Spaces/videos, `Some(false)` for
+/// normal desktop/maximized windows (even when macOS Auto-Hide Menu Bar is enabled!), and `None`
+/// if the app does not expose Accessibility window attributes (e.g. raw exclusive Metal games).
+unsafe fn query_frontmost_ax_fullscreen(front_pid: i32) -> Option<bool> {
+    if !AXIsProcessTrusted() {
+        return None;
+    }
+    let app_elem = AXUIElementCreateApplication(front_pid);
+    if app_elem.is_null() {
+        return None;
+    }
+    let k_focused = cf_str_create("AXFocusedWindow");
+    let mut win_val: *const c_void = null();
+    let mut result: Option<bool> = None;
+    if !k_focused.is_null() {
+        if AXUIElementCopyAttributeValue(app_elem, k_focused, &mut win_val) == 0 && !win_val.is_null() {
+            let k_fs = cf_str_create("AXFullScreen");
+            if !k_fs.is_null() {
+                let mut fs_val: *const c_void = null();
+                if AXUIElementCopyAttributeValue(win_val as AXUIElementRef, k_fs, &mut fs_val) == 0
+                    && !fs_val.is_null()
+                {
+                    if CFGetTypeID(fs_val) == CFBooleanGetTypeID() {
+                        result = Some(CFBooleanGetValue(fs_val));
+                    }
+                    CFRelease(fs_val);
+                }
+                CFRelease(k_fs);
+            }
+            CFRelease(win_val);
+        }
+        CFRelease(k_focused);
+    }
+    CFRelease(app_elem);
+    result
+}
+
 /// Detect whether the *currently frontmost* application holds a true fullscreen window
-/// covering an entire display including the macOS menu bar (games / fullscreen videos).
-/// Explicitly excludes macOS Sonoma/Sequoia system backdrop windows (`Wallpaper`, `Dock`,
-/// `Finder`, `Window Server`, `WindowManager`, etc.) so normal desktop use never blocks edge crossing.
+/// (native macOS Fullscreen Space / exclusive game). Uses Accessibility `AXFullScreen` first
+/// so maximized desktop windows — even with macOS Auto-Hide Menu Bar enabled — NEVER falsely
+/// block Host edge crossing!
 pub fn is_foreground_fullscreen() -> bool {
     unsafe {
         let self_pid = std::process::id() as i32;
@@ -1063,6 +1112,11 @@ pub fn is_foreground_fullscreen() -> bool {
         };
         if front_pid == self_pid {
             return false;
+        }
+
+        // Fast & exact path: trust macOS Accessibility's native `AXFullScreen` attribute whenever exposed.
+        if let Some(is_ax_fs) = query_frontmost_ax_fullscreen(front_pid) {
+            return is_ax_fs;
         }
 
         let mut displays = [0u32; 16];
@@ -1158,14 +1212,11 @@ pub fn is_foreground_fullscreen() -> bool {
                 },
             };
             if CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) {
-                // True macOS fullscreen covers the display from its top edge (y <= disp.y + 2,
-                // covering the menu bar) to bottom edge. Normal maximized windows sit below the
-                // 24-38pt menu bar and therefore will NOT trigger this check.
                 let covers_display = disp_rects.iter().any(|d| {
-                    rect.origin.x <= d.origin.x + 2.0
-                        && rect.origin.y <= d.origin.y + 2.0
-                        && rect.size.width >= d.size.width - 2.0
-                        && rect.size.height >= d.size.height - 2.0
+                    rect.origin.x <= d.origin.x + 1.0
+                        && rect.origin.y <= d.origin.y + 1.0
+                        && rect.size.width >= d.size.width - 1.0
+                        && rect.size.height >= d.size.height - 1.0
                 });
                 if covers_display {
                     fullscreen = true;
@@ -1178,9 +1229,14 @@ pub fn is_foreground_fullscreen() -> bool {
     }
 }
 
-/// Check whether the primary mouse button is physically held down on macOS.
+/// Check whether the primary mouse button is currently held down on macOS (checks BOTH
+/// combined session state — which includes remote Host-injected clicks on Client — AND
+/// physical HID hardware state for local trackpad/mouse drags).
 pub fn is_left_button_down() -> bool {
-    unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, 0) }
+    unsafe {
+        CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE, 0)
+            || CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, 0)
+    }
 }
 
 /// Lock macOS immediately via the universal `Control + Command + Q` shortcut (fallback `pmset displaysleepnow`).
@@ -1280,6 +1336,11 @@ pub fn prompt_accessibility_permission() -> bool {
 /// Open macOS System Settings directly to Privacy & Security -> Accessibility.
 pub fn open_accessibility_settings() {
     let _ = prompt_accessibility_permission();
+    unsafe {
+        if !CGPreflightListenEventAccess() {
+            let _ = CGRequestListenEventAccess();
+        }
+    }
     let _ = std::process::Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         .spawn();
@@ -1347,14 +1408,27 @@ pub fn repair_accessibility_permissions(force_resign: bool) -> Result<String, In
     }
 
     let already_trusted = prompt_accessibility_permission();
+    let listen_ok = unsafe {
+        if CGPreflightListenEventAccess() {
+            true
+        } else {
+            CGRequestListenEventAccess()
+        }
+    };
     if !already_trusted {
         let _ = Command::new("/usr/bin/open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
             .spawn();
+    } else if !listen_ok {
+        let _ = Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+            .spawn();
     }
 
-    if already_trusted {
-        Ok("macOS 辅助功能权限已就绪！".to_string())
+    if already_trusted && listen_ok {
+        Ok("macOS 辅助功能与输入监控权限已全部就绪！".to_string())
+    } else if already_trusted {
+        Ok("辅助功能已就绪，已打开「输入监控」设置页，请勾选 CrossLink KVM 以确保 macOS 主控端丝滑穿越到 Windows。".to_string())
     } else if steps.is_empty() {
         Ok("已唤起 macOS 辅助功能授权窗口，请打开 CrossLink KVM 开关（如未生效请点击「重启应用」）。".to_string())
     } else {
@@ -1367,6 +1441,7 @@ pub fn repair_accessibility_permissions(force_resign: bool) -> Result<String, In
 
 struct MacCaptureState {
     captured: AtomicBool,
+    stopped: AtomicBool,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
     ctrl_down: AtomicBool,
@@ -1376,7 +1451,9 @@ struct MacCaptureState {
     snip_hotkey_packed: AtomicU32,
     connected_edges_mask: AtomicU8,
     remote_file_dragging: AtomicBool,
+    pb_modified_this_hold: AtomicBool,
     last_drag_trigger_ms: AtomicU64,
+    last_mouse_event_ms: AtomicU64,
     vx: AtomicI32,
     vy: AtomicI32,
     vw: AtomicI32,
@@ -1451,49 +1528,58 @@ unsafe extern "C" fn event_tap_callback(
         match event_type {
             K_CG_EVENT_LEFT_MOUSE_DOWN => {
                 // Baseline sync so we can detect if THIS drag modifies the system drag pasteboard.
+                state.pb_modified_this_hold.store(false, Ordering::Release);
                 let pb = state.drag_pb.load(Ordering::Acquire);
                 if !pb.is_null() {
                     let _ = PasteboardSynchronize(pb);
                 }
             }
+            K_CG_EVENT_LEFT_MOUSE_UP => {
+                state.pb_modified_this_hold.store(false, Ordering::Release);
+            }
             K_CG_EVENT_LEFT_MOUSE_DRAGGED => {
+                state.last_mouse_event_ms.store(now_ms(), Ordering::Relaxed);
+                let pb = state.drag_pb.load(Ordering::Acquire);
+                if !pb.is_null() {
+                    let sync_flags = PasteboardSynchronize(pb);
+                    if (sync_flags & K_PASTEBOARD_MODIFIED) != 0 {
+                        state.pb_modified_this_hold.store(true, Ordering::Release);
+                    }
+                }
                 let loc = CGEventGetLocation(event);
                 let lx = loc.x.round() as i32;
                 let ly = loc.y.round() as i32;
-                if let Some((edge, normalized_pos)) = detect_mac_connected_edge(state, lx, ly, 3) {
-                    let pb = state.drag_pb.load(Ordering::Acquire);
-                    if !pb.is_null() {
-                        let sync_flags = PasteboardSynchronize(pb);
-                        if (sync_flags & K_PASTEBOARD_MODIFIED) != 0 {
-                            let paths = read_drag_pasteboard_files(pb);
-                            if !paths.is_empty() {
-                                let now = now_ms();
-                                let prev = state.last_drag_trigger_ms.swap(now, Ordering::AcqRel);
-                                if now.saturating_sub(prev) >= 350 {
-                                    debug!(
-                                        "macOS Host caught cross-screen file drag on {:?} ({} item(s))",
-                                        edge,
-                                        paths.len()
-                                    );
-                                    state.remote_file_dragging.store(true, Ordering::Release);
-                                    // Cancel local Finder drag animation while keeping physical LButton held.
-                                    MacInjector::post_tagged(CGEventCreateKeyboardEvent(
-                                        null_mut(),
-                                        MAC_KEYCODE_ESCAPE,
-                                        true,
-                                    ));
-                                    MacInjector::post_tagged(CGEventCreateKeyboardEvent(
-                                        null_mut(),
-                                        MAC_KEYCODE_ESCAPE,
-                                        false,
-                                    ));
-                                    let _ = state.tx.try_send(CapturedEvent::EdgeFileDragStart {
-                                        edge,
-                                        normalized_pos,
-                                        paths,
-                                    });
-                                    return null_mut();
-                                }
+                if let Some((edge, normalized_pos)) = detect_mac_connected_edge(state, lx, ly, 4) {
+                    if !pb.is_null() && state.pb_modified_this_hold.load(Ordering::Acquire) {
+                        let paths = read_drag_pasteboard_files(pb);
+                        if !paths.is_empty() {
+                            let now = now_ms();
+                            let prev = state.last_drag_trigger_ms.swap(now, Ordering::AcqRel);
+                            if now.saturating_sub(prev) >= 350 {
+                                debug!(
+                                    "macOS Host caught cross-screen file drag on {:?} ({} item(s))",
+                                    edge,
+                                    paths.len()
+                                );
+                                state.remote_file_dragging.store(true, Ordering::Release);
+                                state.pb_modified_this_hold.store(false, Ordering::Release);
+                                // Cancel local Finder drag animation while keeping physical LButton held.
+                                MacInjector::post_tagged(CGEventCreateKeyboardEvent(
+                                    null_mut(),
+                                    MAC_KEYCODE_ESCAPE,
+                                    true,
+                                ));
+                                MacInjector::post_tagged(CGEventCreateKeyboardEvent(
+                                    null_mut(),
+                                    MAC_KEYCODE_ESCAPE,
+                                    false,
+                                ));
+                                let _ = state.tx.try_send(CapturedEvent::EdgeFileDragStart {
+                                    edge,
+                                    normalized_pos,
+                                    paths,
+                                });
+                                return null_mut();
                             }
                         }
                     }
@@ -1504,6 +1590,7 @@ unsafe extern "C" fn event_tap_callback(
             K_CG_EVENT_MOUSE_MOVED
             | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
             | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
+                state.last_mouse_event_ms.store(now_ms(), Ordering::Relaxed);
                 let loc = CGEventGetLocation(event);
                 let _ = state.tx.try_send(CapturedEvent::LocalMouseMove {
                     x: loc.x.round() as i32,
@@ -1589,8 +1676,17 @@ unsafe extern "C" fn event_tap_callback(
         | K_CG_EVENT_LEFT_MOUSE_DRAGGED
         | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
         | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
-            let raw_dx = CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_X);
-            let raw_dy = CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_Y);
+            state.last_mouse_event_ms.store(now_ms(), Ordering::Relaxed);
+            let mut raw_dx = CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_X);
+            let mut raw_dy = CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_Y);
+            if raw_dx == 0.0 && raw_dy == 0.0 {
+                let int_dx = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X);
+                let int_dy = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y);
+                if int_dx != 0 || int_dy != 0 {
+                    raw_dx = int_dx as f64;
+                    raw_dy = int_dy as f64;
+                }
+            }
             let (dx, dy) = {
                 let mut rem = state.sub_rem.lock();
                 let fx = raw_dx + rem.0;
@@ -1879,17 +1975,22 @@ impl InputCaptureHandle for MacCaptureHandle {
         *self.state.sub_rem.lock() = (0.0, 0.0);
         let was_captured = self.state.captured.swap(true, Ordering::AcqRel);
         unsafe {
+            // Ensure the event tap is actively enabled before trapping local cursor motion.
+            let port = self.state.tap_port.load(Ordering::Acquire);
+            if !port.is_null() {
+                CGEventTapEnable(port, true);
+            }
             // Eliminate macOS's default 250ms hardware-event suppression after CGWarpMouseCursorPosition!
             let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE);
             if !src.is_null() {
                 CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
                 CFRelease(src);
             }
-            CGAssociateMouseAndMouseCursorPosition(false);
             CGWarpMouseCursorPosition(CGPoint {
                 x: anchor_x as f64,
                 y: anchor_y as f64,
             });
+            CGAssociateMouseAndMouseCursorPosition(false);
             if !was_captured {
                 CGDisplayHideCursor(CGMainDisplayID());
             }
@@ -1962,6 +2063,7 @@ impl InputCaptureHandle for MacCaptureHandle {
     }
 
     fn stop(&self) {
+        self.state.stopped.store(true, Ordering::Release);
         self.state.captured.store(false, Ordering::Release);
         self.state
             .remote_file_dragging
@@ -1994,6 +2096,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
     let (tx, rx) = mpsc::sync_channel(4096);
     let state = Arc::new(MacCaptureState {
         captured: AtomicBool::new(false),
+        stopped: AtomicBool::new(false),
         anchor_x: AtomicI32::new(500),
         anchor_y: AtomicI32::new(500),
         ctrl_down: AtomicBool::new(false),
@@ -2003,7 +2106,9 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         snip_hotkey_packed: AtomicU32::new(HotkeySpec::pack(Some(HotkeySpec::default_snip()))),
         connected_edges_mask: AtomicU8::new(0),
         remote_file_dragging: AtomicBool::new(false),
+        pb_modified_this_hold: AtomicBool::new(false),
         last_drag_trigger_ms: AtomicU64::new(0),
+        last_mouse_event_ms: AtomicU64::new(0),
         vx: AtomicI32::new(s.virtual_x),
         vy: AtomicI32::new(s.virtual_y),
         vw: AtomicI32::new(s.virtual_width.max(1)),
@@ -2021,6 +2126,11 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
     thread::Builder::new()
         .name("crosslink-macos-eventtap".to_string())
         .spawn(move || unsafe {
+            // Request Input Monitoring access proactively on macOS Sequoia/Sonoma if not yet granted.
+            if !CGPreflightListenEventAccess() {
+                let _ = CGRequestListenEventAccess();
+            }
+
             // Attach to macOS system drag pasteboard for zero-overhead cross-screen file drag.
             let pb_name = make_cf_string(b"Apple CFPasteboard drag");
             let mut pb: PasteboardRef = null_mut();
@@ -2047,9 +2157,11 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 | (1 << K_CG_EVENT_OTHER_MOUSE_UP)
                 | (1 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
 
+            // Prefer `kCGSessionEventTap` for non-root desktop apps on macOS Sonoma/Sequoia
+            // (`kCGHIDEventTap` is restricted/throttled without root privileges).
             let user_info = Arc::as_ptr(&state_thread) as *mut c_void;
             let mut tap = CGEventTapCreate(
-                K_CG_HID_EVENT_TAP,
+                K_CG_SESSION_EVENT_TAP,
                 K_CG_HEAD_INSERT_EVENT_TAP,
                 K_CG_EVENT_TAP_OPTION_DEFAULT,
                 mask,
@@ -2058,7 +2170,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
             );
             if tap.is_null() {
                 tap = CGEventTapCreate(
-                    K_CG_SESSION_EVENT_TAP,
+                    K_CG_HID_EVENT_TAP,
                     K_CG_HEAD_INSERT_EVENT_TAP,
                     K_CG_EVENT_TAP_OPTION_DEFAULT,
                     mask,
@@ -2071,7 +2183,7 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 if !pb_ptr.is_null() {
                     CFRelease(pb_ptr);
                 }
-                let _ = ready_tx.send(Err("CGEventTapCreate returned null".to_string()));
+                let _ = ready_tx.send(Err("CGEventTapCreate returned null (请同时在「辅助功能」和「输入监控」中授权 CrossLink KVM)".to_string()));
                 return;
             }
             state_thread.tap_port.store(tap, Ordering::Release);
@@ -2081,11 +2193,12 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
             CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
             CGEventTapEnable(tap, true);
 
-            debug!("macOS CGEventTap & drag pasteboard monitor active");
+            debug!("macOS Session CGEventTap & drag pasteboard monitor active");
             let _ = ready_tx.send(Ok(()));
 
             CFRunLoopRun();
 
+            state_thread.tap_port.store(null_mut(), Ordering::Release);
             CGEventTapEnable(tap, false);
             CFRelease(source);
             CFRelease(tap);
@@ -2097,7 +2210,53 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
         .map_err(|e| InputError::CaptureInit(e.to_string()))?;
 
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok((Box::new(MacCaptureHandle { state }), rx)),
+        Ok(Ok(())) => {
+            // Companion 30ms zero-miss edge & tap self-heal watchdog for macOS Host:
+            // 1) Auto-re-enables the CGEventTap if macOS Sequoia throttled or paused it.
+            // 2) Emits LocalMouseMove if the cursor rests on a connected edge without fresh tap
+            //    events (e.g. Trackpad deceleration or Input Monitoring edge lag), so crossing into
+            //    Windows/Linux NEVER silently stalls.
+            let wd_state = state.clone();
+            let _ = thread::Builder::new()
+                .name("crosslink-macos-edge-watchdog".to_string())
+                .spawn(move || {
+                    let mut last_bounds_refresh = Instant::now();
+                    while !wd_state.stopped.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(30));
+                        if wd_state.stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        unsafe {
+                            let port = wd_state.tap_port.load(Ordering::Acquire);
+                            if !port.is_null() && !CGEventTapIsEnabled(port) {
+                                CGEventTapEnable(port, true);
+                            }
+                        }
+                        if last_bounds_refresh.elapsed() >= Duration::from_secs(3) {
+                            last_bounds_refresh = Instant::now();
+                            refresh_mac_capture_bounds(&wd_state);
+                        }
+                        if !wd_state.captured.load(Ordering::Acquire)
+                            && wd_state.connected_edges_mask.load(Ordering::Relaxed) != 0
+                            && !is_left_button_down()
+                        {
+                            let now = now_ms();
+                            let last_ev = wd_state.last_mouse_event_ms.load(Ordering::Relaxed);
+                            if now.saturating_sub(last_ev) >= 25 {
+                                let p = MacInjector::current_cursor_pos();
+                                let lx = p.x.round() as i32;
+                                let ly = p.y.round() as i32;
+                                if detect_mac_connected_edge(&wd_state, lx, ly, 2).is_some() {
+                                    let _ = wd_state
+                                        .tx
+                                        .try_send(CapturedEvent::LocalMouseMove { x: lx, y: ly });
+                                }
+                            }
+                        }
+                    }
+                });
+            Ok((Box::new(MacCaptureHandle { state }), rx))
+        }
         Ok(Err(e)) => Err(InputError::CaptureInit(e)),
         Err(e) => Err(InputError::CaptureInit(e.to_string())),
     }
@@ -2681,5 +2840,214 @@ impl Drop for MacStandaloneHotkey {
                 CFRunLoopStop(rl);
             }
         }
+    }
+}
+
+// =========================================================================
+// Client-Mode Cross-Screen File Drag Watcher (macOS Drag Pasteboard Monitor)
+// =========================================================================
+
+struct MacClientDragState {
+    edges_mask: AtomicU8,
+    suppressed: AtomicBool,
+    stopped: AtomicBool,
+    vx: AtomicI32,
+    vy: AtomicI32,
+    vw: AtomicI32,
+    vh: AtomicI32,
+    pending_probe: Mutex<Option<(Edge, f32)>>,
+}
+
+fn detect_mac_client_edge(st: &MacClientDragState, x: i32, y: i32, margin: i32) -> Option<(Edge, f32)> {
+    let mask = st.edges_mask.load(Ordering::Relaxed);
+    if mask == 0 {
+        return None;
+    }
+    let vx = st.vx.load(Ordering::Relaxed);
+    let vy = st.vy.load(Ordering::Relaxed);
+    let vw = st.vw.load(Ordering::Relaxed).max(1);
+    let vh = st.vh.load(Ordering::Relaxed).max(1);
+    let max_x = vx + vw - 1;
+    let max_y = vy + vh - 1;
+
+    if (mask & EDGE_BIT_LEFT) != 0 && x <= vx + margin {
+        return Some((Edge::Left, ((y - vy) as f32 / vh as f32).clamp(0.02, 0.98)));
+    }
+    if (mask & EDGE_BIT_RIGHT) != 0 && x >= max_x - margin {
+        return Some((Edge::Right, ((y - vy) as f32 / vh as f32).clamp(0.02, 0.98)));
+    }
+    if (mask & EDGE_BIT_TOP) != 0 && y <= vy + margin {
+        return Some((Edge::Top, ((x - vx) as f32 / vw as f32).clamp(0.02, 0.98)));
+    }
+    if (mask & EDGE_BIT_BOTTOM) != 0 && y >= max_y - margin {
+        return Some((Edge::Bottom, ((x - vx) as f32 / vw as f32).clamp(0.02, 0.98)));
+    }
+    None
+}
+
+pub(crate) struct MacClientFileDragWatcher {
+    state: Arc<MacClientDragState>,
+}
+
+impl MacClientFileDragWatcher {
+    pub fn start(on_event: Arc<dyn Fn(ClientDragEvent) + Send + Sync>) -> Self {
+        let s = get_screen_info();
+        let state = Arc::new(MacClientDragState {
+            edges_mask: AtomicU8::new(0),
+            suppressed: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            vx: AtomicI32::new(s.virtual_x),
+            vy: AtomicI32::new(s.virtual_y),
+            vw: AtomicI32::new(s.virtual_width.max(1)),
+            vh: AtomicI32::new(s.virtual_height.max(1)),
+            pending_probe: Mutex::new(None),
+        });
+
+        let st = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("crosslink-mac-client-drag".to_string())
+            .spawn(move || unsafe {
+                let pb_name = make_cf_string(b"Apple CFPasteboard drag");
+                let mut pb: PasteboardRef = null_mut();
+                if !pb_name.is_null() {
+                    if PasteboardCreate(pb_name, &mut pb) == 0 && !pb.is_null() {
+                        let _ = PasteboardSynchronize(pb);
+                    }
+                    CFRelease(pb_name);
+                }
+                if pb.is_null() {
+                    return;
+                }
+
+                let mut was_down = false;
+                let mut pb_modified_this_hold = false;
+                let mut drag_armed = false;
+                let mut last_trigger_ms = 0u64;
+                let mut last_bounds = Instant::now();
+
+                while !st.stopped.load(Ordering::Acquire) {
+                    if st.edges_mask.load(Ordering::Relaxed) == 0 {
+                        was_down = false;
+                        pb_modified_this_hold = false;
+                        drag_armed = false;
+                        thread::sleep(Duration::from_millis(80));
+                        continue;
+                    }
+                    if last_bounds.elapsed() >= Duration::from_secs(4) {
+                        last_bounds = Instant::now();
+                        let scr = get_screen_info();
+                        st.vx.store(scr.virtual_x, Ordering::Relaxed);
+                        st.vy.store(scr.virtual_y, Ordering::Relaxed);
+                        st.vw.store(scr.virtual_width.max(1), Ordering::Relaxed);
+                        st.vh.store(scr.virtual_height.max(1), Ordering::Relaxed);
+                    }
+
+                    let down = is_left_button_down();
+                    if down && !was_down {
+                        // Establish fresh baseline on mouse down so past drags never misfire.
+                        let _ = PasteboardSynchronize(pb);
+                        pb_modified_this_hold = false;
+                    } else if !down && was_down {
+                        pb_modified_this_hold = false;
+                        *st.pending_probe.lock() = None;
+                        if drag_armed {
+                            drag_armed = false;
+                            on_event(ClientDragEvent::LocalLeftButtonUp);
+                        }
+                    }
+                    was_down = down;
+
+                    if down && !st.suppressed.load(Ordering::Acquire) {
+                        let flags = PasteboardSynchronize(pb);
+                        if (flags & K_PASTEBOARD_MODIFIED) != 0 {
+                            pb_modified_this_hold = true;
+                        }
+                        let probed = st.pending_probe.lock().take();
+                        let hit = probed.or_else(|| {
+                            let p = MacInjector::current_cursor_pos();
+                            detect_mac_client_edge(&st, p.x.round() as i32, p.y.round() as i32, 4)
+                        });
+                        if let Some((edge, normalized_pos)) = hit {
+                            if pb_modified_this_hold {
+                                let now = now_ms();
+                                if now.saturating_sub(last_trigger_ms) >= 350 {
+                                    let paths = read_drag_pasteboard_files(pb);
+                                    if !paths.is_empty() {
+                                        last_trigger_ms = now;
+                                        pb_modified_this_hold = false;
+                                        drag_armed = true;
+                                        debug!(
+                                            "macOS Client caught cross-screen file drag on {:?} ({} item(s))",
+                                            edge,
+                                            paths.len()
+                                        );
+                                        MacInjector::post_tagged(CGEventCreateKeyboardEvent(
+                                            null_mut(),
+                                            MAC_KEYCODE_ESCAPE,
+                                            true,
+                                        ));
+                                        MacInjector::post_tagged(CGEventCreateKeyboardEvent(
+                                            null_mut(),
+                                            MAC_KEYCODE_ESCAPE,
+                                            false,
+                                        ));
+                                        on_event(ClientDragEvent::EdgeFileDragStart {
+                                            edge,
+                                            normalized_pos,
+                                            paths,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    thread::sleep(Duration::from_millis(25));
+                }
+
+                CFRelease(pb);
+            });
+
+        Self { state }
+    }
+
+    pub fn set_connected_edges(&self, edges: [bool; 4]) {
+        let mut mask = 0u8;
+        if edges[0] {
+            mask |= EDGE_BIT_LEFT;
+        }
+        if edges[1] {
+            mask |= EDGE_BIT_RIGHT;
+        }
+        if edges[2] {
+            mask |= EDGE_BIT_TOP;
+        }
+        if edges[3] {
+            mask |= EDGE_BIT_BOTTOM;
+        }
+        self.state.edges_mask.store(mask, Ordering::Relaxed);
+        let s = get_screen_info();
+        self.state.vx.store(s.virtual_x, Ordering::Relaxed);
+        self.state.vy.store(s.virtual_y, Ordering::Relaxed);
+        self.state.vw.store(s.virtual_width.max(1), Ordering::Relaxed);
+        self.state.vh.store(s.virtual_height.max(1), Ordering::Relaxed);
+    }
+
+    pub fn set_suppressed(&self, suppressed: bool) {
+        self.state.suppressed.store(suppressed, Ordering::Release);
+    }
+
+    pub fn probe_edge_now(&self, edge: Edge, normalized_pos: f32) {
+        *self.state.pending_probe.lock() = Some((edge, normalized_pos));
+    }
+
+    pub fn stop(&self) {
+        self.state.stopped.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for MacClientFileDragWatcher {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

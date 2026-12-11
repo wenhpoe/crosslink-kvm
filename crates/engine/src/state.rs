@@ -179,6 +179,12 @@ pub enum UiActionEvent {
     PinCarryDropped {
         pin_id: String,
     },
+    /// Host's cursor pushed against a connected edge while LButton is held: if this machine
+    /// is actively dragging a floating Pin, hand it off across `edge` immediately!
+    PinEdgeProbe {
+        edge: Edge,
+        normalized_pos: f32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
