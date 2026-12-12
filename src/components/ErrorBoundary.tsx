@@ -1,4 +1,5 @@
 import React from "react";
+import { report } from "../diagnostics";
 
 interface Props {
   children: React.ReactNode;
@@ -29,6 +30,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo) {
+    report("render_error", { error });
     console.error(`[CrossLink ErrorBoundary:${this.props.scope ?? "root"}]`, error, info);
   }
 

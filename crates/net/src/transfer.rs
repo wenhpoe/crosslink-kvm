@@ -8,6 +8,19 @@ use std::path::{Component, Path, PathBuf};
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Stable, truncated identifiers for matching events on the two endpoints.
+pub fn audit_id(raw: &str) -> u64 {
+    let digest = Sha256::digest(raw.as_bytes());
+    digest[..6].iter().fold(0, |acc, &b| (acc << 8) | u64::from(b))
+}
+
+fn transfer_rate(id: &str, bytes: u64, elapsed: std::time::Duration) {
+    let elapsed_ms = elapsed.as_millis() as u64;
+    let bytes_per_sec = bytes.saturating_mul(1000).checked_div(elapsed_ms);
+    tracing::info!(target: "crosslink_audit", event = "transfer.rate", transfer = audit_id(id),
+        elapsed_ms, bytes, bytes_per_sec);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransferDirection {
@@ -213,6 +226,8 @@ pub async fn send_pin_image_bulk(
     carry_mode: bool,
     png_bytes: Vec<u8>,
 ) -> Result<(), NetError> {
+    tracing::debug!(target: "crosslink_audit", event = "pin.send", pin_ref = audit_id(&pin_id),
+        logical_width, logical_height, scale, opacity, carry_mode, bytes = png_bytes.len());
     if png_bytes.is_empty() || png_bytes.len() > MAX_PIN_IMAGE_BYTES {
         return Err(NetError::TransferCancelled(format!(
             "贴图体积无效或超过 16MB 限制 ({} bytes)",
@@ -256,6 +271,7 @@ pub async fn send_screen_frame_bulk(
             jpeg_bytes,
         })
         .await
+        .inspect(|_| tracing::trace!(target: "crosslink_count", frame_sent = 1u64))
 }
 
 /// Send a large clipboard PNG image over the `BulkTransfer` channel so it never blocks
@@ -291,8 +307,11 @@ pub async fn send_files<F>(
 where
     F: FnMut(TransferProgress),
 {
+    let started = std::time::Instant::now();
     let total_files = entries.len() as u32;
     let total_bytes: u64 = entries.iter().map(|(_, _, sz)| *sz).sum();
+    tracing::info!(target: "crosslink_audit", event = "transfer.send", transfer = audit_id(&transfer_id),
+        total_files, total_bytes, kind = ?drop_behavior);
     let mut transferred_bytes = 0u64;
     let mut buf = vec![0u8; FILE_CHUNK_SIZE];
 
@@ -361,6 +380,7 @@ where
         })
         .await?;
 
+    transfer_rate(&transfer_id, total_bytes, started.elapsed());
     on_progress(TransferProgress {
         transfer_id,
         peer_name,
@@ -401,6 +421,7 @@ where
         written: u64,
     }
 
+    let mut started = None;
     let mut active: Option<ActiveFile> = None;
     let mut saved_paths = Vec::new();
     let mut drop_behavior = FileDropBehavior::SaveOnly;
@@ -463,6 +484,8 @@ where
                         "忽略超大或空白贴图数据包".into(),
                     ));
                 }
+                tracing::info!(target: "crosslink_audit", event = "pin.receive", pin_ref = audit_id(&pin_id),
+                    logical_width, logical_height, scale, opacity, carry_mode, bytes = png_bytes.len());
                 return Ok(BulkReceivedItem::PinImage {
                     pin_id,
                     target_device_id,
@@ -485,6 +508,10 @@ where
                 size,
                 drop_behavior: hdr_behavior,
             } => {
+                if started.is_none() {
+                    started = Some(std::time::Instant::now());
+                    tracing::info!(target: "crosslink_audit", event = "transfer.receive", transfer = audit_id(&transfer_id), files = tf);
+                }
                 current_transfer_id = transfer_id;
                 total_files = tf;
                 drop_behavior = hdr_behavior;
@@ -547,6 +574,8 @@ where
                     drop(af.file);
                     let computed: [u8; 32] = af.hasher.finalize().into();
                     if computed != sha256 || af.written != af.expected_size {
+                        tracing::error!(target: "crosslink_audit", event = "transfer.integrity_failed",
+                            transfer = audit_id(&current_transfer_id), index = completed_files, bytes = af.written, expected = af.expected_size);
                         let _ = fs::remove_file(&af.tmp_path).await;
                         return Err(NetError::ChecksumMismatch(af.rel_path));
                     }
@@ -556,6 +585,11 @@ where
                 }
             }
             BulkMessage::TransferComplete { transfer_id } => {
+                if let Some(at) = started {
+                    transfer_rate(&transfer_id, transferred_bytes, at.elapsed());
+                    tracing::info!(target: "crosslink_audit", event = "transfer.verified_files",
+                        transfer = audit_id(&transfer_id), verified = completed_files, expected = total_files);
+                }
                 on_progress(TransferProgress {
                     transfer_id: transfer_id.clone(),
                     peer_name,

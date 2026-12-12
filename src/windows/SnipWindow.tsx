@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { report } from "../diagnostics";
 import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
@@ -705,6 +706,7 @@ export const SnipWindow: React.FC = () => {
   }, [getLogicalMetrics]);
 
   const handleCancel = useCallback(() => {
+    report("snip_cancelled");
     invoke("close_snip_window").catch(() => {});
   }, []);
 
@@ -800,6 +802,7 @@ export const SnipWindow: React.FC = () => {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
+        report("undo");
         setAnnotations((prev) => prev.slice(0, -1));
         return;
       }
@@ -1042,6 +1045,7 @@ export const SnipWindow: React.FC = () => {
             ? Math.hypot(cur.x2 - cur.x1, cur.y2 - cur.y1) >= 4
             : cur.points.length >= 2;
         if (valid) {
+          report(cur.kind);
           setAnnotations((prev) => [...prev, cur]);
         }
       }
@@ -1262,7 +1266,10 @@ export const SnipWindow: React.FC = () => {
               type="button"
               title="撤销 (Ctrl+Z)"
               disabled={annotations.length === 0}
-              onClick={() => setAnnotations((prev) => prev.slice(0, -1))}
+              onClick={() => {
+                report("undo");
+                setAnnotations((prev) => prev.slice(0, -1));
+              }}
               className="snip-tool-btn"
             >
               <Undo2 size={15} />
@@ -1272,7 +1279,10 @@ export const SnipWindow: React.FC = () => {
               <button
                 type="button"
                 title="清空标注"
-                onClick={() => setAnnotations([])}
+                onClick={() => {
+                  report("clear");
+                  setAnnotations([]);
+                }}
                 className="snip-tool-btn danger"
               >
                 <Trash2 size={14} />

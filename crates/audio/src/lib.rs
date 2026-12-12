@@ -91,7 +91,10 @@ impl AudioBridgeMixer {
                 th_ch.store(ch.max(1) as u32, Ordering::Release);
 
                 let config: StreamConfig = supported.into();
-                let err_fn = |err| warn!("Audio mixer output error: {err}");
+                let err_fn = |err| {
+                    tracing::trace!(target: "crosslink_count", audio_errors = 1u64);
+                    warn!("Audio mixer output error: {err}");
+                };
 
                 let mix_cb_channels = Arc::clone(&th_channels);
                 let stream_res = match sample_format {
@@ -152,6 +155,7 @@ impl AudioBridgeMixer {
                     return;
                 }
 
+                tracing::info!(target: "crosslink_audit", event = "audio.output", rate = sr, channels = ch);
                 info!("LAN Audio Bridge mixer active on '{dev_name}' ({sr}Hz, {ch}ch)");
                 let _ = ready_tx.send(Ok(dev_name));
 
@@ -218,6 +222,7 @@ impl AudioBridgeMixer {
         if ch.ring.len() + incoming > MAX_RING_SAMPLES {
             let drop_n = (ch.ring.len() + incoming).saturating_sub(MAX_RING_SAMPLES);
             let actual = drop_n.min(ch.ring.len());
+            tracing::trace!(target: "crosslink_count", audio_samples_discarded = actual as u64);
             ch.ring.drain(..actual);
         }
         ch.ring.extend(slice.iter().copied());
@@ -452,7 +457,10 @@ impl AudioLoopbackCapture {
                     }
                 };
 
-                let err_fn = |err| warn!("Audio capture stream warning: {err}");
+                let err_fn = |err| {
+                    tracing::trace!(target: "crosslink_count", audio_errors = 1u64);
+                    warn!("Audio capture stream warning: {err}");
+                };
                 let st_f32 = Arc::clone(&cap_state);
                 let st_i16 = Arc::clone(&cap_state);
                 let st_u16 = Arc::clone(&cap_state);

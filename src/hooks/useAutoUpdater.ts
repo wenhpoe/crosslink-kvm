@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import { report } from "../diagnostics";
 import { check, Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 
@@ -39,7 +40,7 @@ function nowTimeStr(): string {
 }
 
 export function useAutoUpdater(autoCheckEnabled: boolean): AutoUpdaterState {
-  const [currentVersion, setCurrentVersion] = useState("0.3.4");
+  const [currentVersion, setCurrentVersion] = useState("0.3.5");
   const [status, setStatus] = useState<UpdateStatus>("idle");
   const [availableUpdate, setAvailableUpdate] = useState<UpdateSummary | null>(null);
   const [downloadProgress, setDownloadProgress] = useState(0);
@@ -59,6 +60,7 @@ export function useAutoUpdater(autoCheckEnabled: boolean): AutoUpdaterState {
   }, []);
 
   const checkForUpdate = useCallback(async (silent = false) => {
+    report("update_check");
     setStatus("checking");
     if (!silent) {
       setError(null);
@@ -73,6 +75,7 @@ export function useAutoUpdater(autoCheckEnabled: boolean): AutoUpdaterState {
           date: update.date,
           body: update.body,
         });
+        report("update_available");
         setStatus("available");
         if (!silent) {
           setModalOpen(true);
@@ -80,10 +83,12 @@ export function useAutoUpdater(autoCheckEnabled: boolean): AutoUpdaterState {
       } else {
         pendingUpdateRef.current = null;
         setAvailableUpdate(null);
+        report("up_to_date");
         setStatus("up-to-date");
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      report("update_failed", { error: err });
       setLastCheckedAt(nowTimeStr());
       if (silent) {
         // Keep UI calm when offline or before first release is published.
@@ -108,12 +113,14 @@ export function useAutoUpdater(autoCheckEnabled: boolean): AutoUpdaterState {
     const update = pendingUpdateRef.current;
     if (!update) return;
     setError(null);
+    report("download_start");
     setStatus("downloading");
     setDownloadProgress(0);
     setDownloadedBytes(0);
     setTotalBytes(0);
 
     try {
+      let bucket = 0;
       let downloaded = 0;
       let total = 0;
       await update.downloadAndInstall((event) => {
@@ -124,16 +131,24 @@ export function useAutoUpdater(autoCheckEnabled: boolean): AutoUpdaterState {
           downloaded += event.data.chunkLength;
           setDownloadedBytes(downloaded);
           if (total > 0) {
-            setDownloadProgress(Math.min(100, Math.round((downloaded / total) * 100)));
+            const percent = Math.min(100, Math.round((downloaded / total) * 100));
+            if (Math.floor(percent / 10) > bucket) {
+              bucket = Math.floor(percent / 10);
+              report("download_progress", { bytes: downloaded, percent });
+            }
+            setDownloadProgress(percent);
           }
         } else if (event.event === "Finished") {
           setDownloadProgress(100);
+          report("install_start");
           setStatus("installing");
         }
       });
+      report("relaunch");
       await relaunch();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      report("install_failed", { error: err });
       setError(msg);
       setStatus("error");
     }

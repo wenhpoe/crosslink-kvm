@@ -1,3 +1,5 @@
+mod audit;
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use crosslink_capture::capture_monitor_at_cursor_png;
@@ -185,16 +187,19 @@ struct AppState {
 
 #[tauri::command]
 async fn get_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+    tracing::trace!(target: "crosslink_count", snapshot = 1u64);
     Ok(state.engine.snapshot().await)
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn start_host(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     state.engine.start_host().await?;
     Ok(state.engine.snapshot().await)
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn start_client(
     state: State<'_, AppState>,
     host_addr: String,
@@ -205,24 +210,28 @@ async fn start_client(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn stop_session(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     state.engine.stop().await;
     Ok(state.engine.snapshot().await)
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn set_paused(state: State<'_, AppState>, paused: bool) -> Result<EngineSnapshot, String> {
     state.engine.set_paused(paused).await;
     Ok(state.engine.snapshot().await)
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn force_release_focus(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     state.engine.force_release_focus().await;
     Ok(state.engine.snapshot().await)
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn set_peer_position(
     state: State<'_, AppState>,
     device_id: String,
@@ -237,6 +246,7 @@ async fn set_peer_position(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn disconnect_peer(
     state: State<'_, AppState>,
     device_id: String,
@@ -246,6 +256,7 @@ async fn disconnect_peer(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn update_config(
     state: State<'_, AppState>,
     config: AppConfig,
@@ -255,11 +266,13 @@ async fn update_config(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn regenerate_pin(state: State<'_, AppState>) -> Result<String, String> {
     Ok(state.engine.regenerate_pin().await)
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn send_files(
     state: State<'_, AppState>,
     target_device_id: Option<String>,
@@ -269,6 +282,7 @@ async fn send_files(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn open_receive_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let dir = state.engine.snapshot().await.config.receive_dir;
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建目录: {e}"))?;
@@ -278,6 +292,7 @@ async fn open_receive_dir(app: AppHandle, state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn open_local_path(app: AppHandle, path: String) -> Result<(), String> {
     let p = std::path::PathBuf::from(&path);
     let target = if p.is_dir() {
@@ -293,6 +308,7 @@ async fn open_local_path(app: AppHandle, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all)]
 fn set_window_theme(app: AppHandle, theme: String) {
     let is_dark = theme == "dark";
     let target = if is_dark {
@@ -321,6 +337,7 @@ fn set_window_theme(app: AppHandle, theme: String) {
 // =========================================================================
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn update_peer_profile(
     state: State<'_, AppState>,
     device_id: String,
@@ -337,12 +354,14 @@ fn set_peer_audio_gain(
     volume: f32,
     muted: bool,
 ) {
+    tracing::trace!(target: "crosslink_count", gain_updates = 1u64);
     state
         .engine
         .set_peer_audio_gain_live(&device_id, volume, muted);
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn set_audio_bridge_enabled(
     state: State<'_, AppState>,
     enabled: bool,
@@ -352,11 +371,13 @@ async fn set_audio_bridge_enabled(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn sync_lock_all(state: State<'_, AppState>) -> Result<(), String> {
     state.engine.sync_lock_all().await
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn wake_device(
     state: State<'_, AppState>,
     mac_address: String,
@@ -367,6 +388,7 @@ async fn wake_device(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn forget_remembered_peer(
     state: State<'_, AppState>,
     device_id: String,
@@ -376,6 +398,7 @@ async fn forget_remembered_peer(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn trigger_handoff(
     state: State<'_, AppState>,
     target_device_id: Option<String>,
@@ -384,12 +407,14 @@ async fn trigger_handoff(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn trigger_cursor_sonar(state: State<'_, AppState>) -> Result<(), String> {
     state.engine.trigger_cursor_sonar().await;
     Ok(())
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn paste_vault_item(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -405,6 +430,7 @@ async fn paste_vault_item(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn toggle_vault_pin(
     state: State<'_, AppState>,
     item_id: String,
@@ -414,6 +440,7 @@ async fn toggle_vault_pin(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn delete_vault_item(
     state: State<'_, AppState>,
     item_id: String,
@@ -423,17 +450,20 @@ async fn delete_vault_item(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn clear_vault_unpinned(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     state.engine.clear_vault_unpinned().await;
     Ok(state.engine.snapshot().await)
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn open_clipboard_vault_popup(app: AppHandle) -> Result<(), String> {
     toggle_vault_window(&app, true)
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn set_live_oled_peek_enabled(
     state: State<'_, AppState>,
     enabled: bool,
@@ -443,6 +473,7 @@ async fn set_live_oled_peek_enabled(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn open_pip_window(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -477,6 +508,7 @@ async fn open_pip_window(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn stop_peer_pip(
     state: State<'_, AppState>,
     device_id: String,
@@ -497,6 +529,7 @@ async fn stop_peer_pip(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn start_sidecar(
     state: State<'_, AppState>,
     peer_id: String,
@@ -508,17 +541,20 @@ async fn start_sidecar(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn stop_sidecar(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     state.engine.stop_sidecar().await;
     Ok(state.engine.snapshot().await)
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all)]
 fn open_accessibility_settings() {
     crosslink_input::open_accessibility_settings();
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn repair_macos_accessibility(force_resign: bool) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         crosslink_input::repair_accessibility_permissions(force_resign)
@@ -534,6 +570,7 @@ async fn send_sidecar_input(
     monitor_index: u32,
     event: InputEvent,
 ) -> Result<(), String> {
+    tracing::trace!(target: "crosslink_count", sidecar_input = 1u64);
     state.engine.send_sidecar_input(monitor_index, event).await;
     Ok(())
 }
@@ -613,7 +650,9 @@ fn hide_and_close_label(app: &AppHandle, label: String) {
 fn close_snip_window_inner(app: &AppHandle, store: &Arc<SnipPinStore>) {
     *store.snip_session.lock() = None;
     store.snip_opening.store(false, Ordering::Release);
-    let _ = app.emit_to("snip", "crosslink://snip-clear", ());
+    if app.emit_to("snip", "crosslink://snip-clear", ()).is_err() {
+        tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+    }
     if let Some(win) = app.get_webview_window("snip") {
         let _ = win.hide();
     }
@@ -636,6 +675,7 @@ async fn open_snip_window_async(
     }
 
     // Perform full-res capture + Base64 encoding completely off the async/UI threads.
+    let started = std::time::Instant::now();
     let cap_res = tokio::task::spawn_blocking(|| {
         let cap = capture_monitor_at_cursor_png()?;
         let data_url = format!("data:image/png;base64,{}", BASE64.encode(&cap.png_bytes));
@@ -647,17 +687,23 @@ async fn open_snip_window_async(
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             store.snip_opening.store(false, Ordering::Release);
+            tracing::warn!(target: "crosslink_audit", event = "snip.capture_failed", error = %e);
             tracing::warn!("Free snip capture failed: {e}");
-            let _ = app.emit_to("main", "crosslink://snip-error", format!("无法截屏：{e}"));
+            if app.emit_to("main", "crosslink://snip-error", format!("无法截屏：{e}")).is_err() {
+                tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+            }
             return;
         }
         Err(e) => {
             store.snip_opening.store(false, Ordering::Release);
+            tracing::warn!(target: "crosslink_audit", event = "snip.task_failed", error = %e);
             tracing::warn!("Free snip capture task error: {e}");
             return;
         }
     };
 
+    tracing::info!(target: "crosslink_audit", event = "snip.captured", width = cap.pixel_width,
+        height = cap.pixel_height, elapsed_ms = started.elapsed().as_millis() as u64);
     let peers = list_remote_peer_targets(&engine).await;
     let is_macos = cfg!(target_os = "macos");
 
@@ -717,7 +763,9 @@ async fn open_snip_window_async(
             }
 
             // Notify reused `#snip` to load fresh payload BEFORE showing to prevent stale flash.
-            let _ = app.emit_to("snip", "crosslink://snip-ready", ());
+            if app.emit_to("snip", "crosslink://snip-ready", ()).is_err() {
+                tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+            }
             let _ = win.show();
             let _ = win.set_focus();
 
@@ -735,12 +783,15 @@ async fn open_snip_window_async(
                         payload.view_offset_x = ax - cap.monitor_x as f64;
                         payload.view_offset_y = ay - cap.monitor_y as f64;
                         *store.snip_session.lock() = Some(payload);
-                        let _ = app.emit_to("snip", "crosslink://snip-ready", ());
+                        if app.emit_to("snip", "crosslink://snip-ready", ()).is_err() {
+                            tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                        }
                     }
                 }
             }
         }
         Err(e) => {
+            tracing::warn!(target: "crosslink_audit", event = "snip.open_failed", error = %e);
             tracing::warn!("Failed to create snip overlay window: {e}");
             *store.snip_session.lock() = None;
         }
@@ -1168,7 +1219,9 @@ fn open_pin_window(
                         rec.carry_mode = false;
                     }
                 }
-                let _ = app_c.emit_to(&label_c, "crosslink://pin-anchored", ());
+                if app_c.emit_to(&label_c, "crosslink://pin-anchored", ()).is_err() {
+                    tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                }
             });
     }
 
@@ -1176,23 +1229,27 @@ fn open_pin_window(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn trigger_snip(state: State<'_, AppState>) -> Result<(), String> {
     state.engine.trigger_snip().await;
     Ok(())
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn get_snip_session(state: State<'_, AppState>) -> Result<Option<SnipSessionPayload>, String> {
     Ok(state.snip_pins.snip_session.lock().clone())
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn close_snip_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     close_snip_window_inner(&app, &state.snip_pins);
     Ok(())
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn finish_snip_copy(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1209,6 +1266,7 @@ async fn finish_snip_copy(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn finish_snip_save(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1237,6 +1295,7 @@ async fn finish_snip_save(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn create_pin_local(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1284,6 +1343,7 @@ async fn create_pin_local(
     };
 
     let pin_id = Uuid::new_v4().simple().to_string()[..10].to_string();
+    tracing::debug!(target: "crosslink_audit", event = "pin.created", pin_ref = crosslink_engine::audit::id(&pin_id));
     let origin = state.engine.local_device_name();
     // Running inside `async fn` (Tokio worker thread, never main thread) guarantees zero WebView2 STA deadlock!
     open_pin_window(
@@ -1306,6 +1366,7 @@ async fn create_pin_local(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn create_pin_remote(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1317,6 +1378,7 @@ async fn create_pin_remote(
     let png_bytes = decode_base64_png(&png_base64)?;
     close_snip_window_inner(&app, &state.snip_pins);
     let pin_id = Uuid::new_v4().simple().to_string()[..10].to_string();
+    tracing::debug!(target: "crosslink_audit", event = "pin.created", pin_ref = crosslink_engine::audit::id(&pin_id));
     state
         .engine
         .send_pin_to_peer(
@@ -1332,6 +1394,7 @@ async fn create_pin_remote(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn get_pin_data(
     state: State<'_, AppState>,
     pin_id: String,
@@ -1410,6 +1473,7 @@ fn trigger_pin_edge_handoff(
             )
             .await
         {
+            tracing::warn!(target: "crosslink_audit", event = "pin.handoff_failed", error = %err);
             tracing::warn!("Cross-device Pin handoff failed: {err}");
             // Safe fallback on blocking pool so we never stall Tokio workers or lose the Pin!
             let _ = tokio::task::spawn_blocking(move || {
@@ -1437,6 +1501,7 @@ fn trigger_pin_edge_handoff(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn begin_pin_drag(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1525,6 +1590,7 @@ async fn begin_pin_drag(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn end_pin_drag(state: State<'_, AppState>, pin_id: String) -> Result<(), String> {
     if let Some(rec) = state.snip_pins.pins.lock().get(&pin_id) {
         rec.drag_cancel.store(true, Ordering::SeqCst);
@@ -1535,6 +1601,7 @@ async fn end_pin_drag(state: State<'_, AppState>, pin_id: String) -> Result<(), 
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn anchor_pin_carry(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1550,13 +1617,16 @@ async fn anchor_pin_carry(
     };
     state.snip_pins.clear_carry_if_matches(&pin_id, None);
     if let Some(lbl) = label {
-        let _ = app.emit_to(&lbl, "crosslink://pin-anchored", ());
+        if app.emit_to(&lbl, "crosslink://pin-anchored", ()).is_err() {
+            tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn update_pin_transform(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1569,6 +1639,8 @@ async fn update_pin_transform(
 ) -> Result<(), String> {
     let clamped_scale = scale.clamp(0.25, 4.0);
     let clamped_opacity = opacity.clamp(0.2, 1.0);
+    tracing::debug!(target: "crosslink_audit", event = "pin.transform", pin_ref = crosslink_engine::audit::id(&pin_id),
+        scale = clamped_scale, opacity = clamped_opacity, image_changed = png_base64.is_some());
     let new_png = match png_base64 {
         Some(raw) => Some(decode_base64_png(&raw)?),
         None => None,
@@ -1616,6 +1688,7 @@ async fn update_pin_transform(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn beam_pin_to_peer(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1652,6 +1725,7 @@ async fn beam_pin_to_peer(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn copy_pin_to_clipboard(
     state: State<'_, AppState>,
     pin_id: String,
@@ -1667,6 +1741,7 @@ async fn copy_pin_to_clipboard(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn save_pin_to_disk(
     state: State<'_, AppState>,
     pin_id: String,
@@ -1697,12 +1772,14 @@ async fn save_pin_to_disk(
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn close_pin(app: AppHandle, state: State<'_, AppState>, pin_id: String) -> Result<(), String> {
     close_pin_inner(&app, &state.snip_pins, &pin_id);
     Ok(())
 }
 
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn close_all_pins(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     close_all_pins_inner(&app, &state.snip_pins);
     Ok(())
@@ -1711,6 +1788,7 @@ async fn close_all_pins(app: AppHandle, state: State<'_, AppState>) -> Result<()
 /// Show a true OS-native floating context menu outside the Pin window bounds so even tiny/thin
 /// screenshot Pins display 100% of menu items without viewport clipping on Windows/macOS/Linux.
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn show_pin_context_menu(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1818,6 +1896,7 @@ async fn show_pin_context_menu(
 
 /// Show an OS-native peer picker popup menu when clicking the Pin hover bar Send button with 2+ peers.
 #[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 async fn show_pin_peer_menu(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1887,7 +1966,9 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        let _ = app.emit_to("main", "crosslink://main-focus", ());
+        if app.emit_to("main", "crosslink://main-focus", ()).is_err() {
+            tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+        }
     }
 }
 
@@ -1990,6 +2071,7 @@ fn ensure_overlay_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
             Some(win)
         }
         Err(e) => {
+            tracing::warn!(target: "crosslink_audit", event = "overlay.open_failed", error = %e);
             tracing::warn!("Could not build transparent overlay window: {e}");
             None
         }
@@ -2071,13 +2153,8 @@ fn format_tray_tooltip(snap: &EngineSnapshot) -> String {
 }
 
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
-
+    let startup = std::time::Instant::now();
+    let mut logger = audit::install();
     let engine = KvmEngine::new();
     let snip_pins = SnipPinStore::new();
     let engine_setup = engine.clone();
@@ -2154,6 +2231,12 @@ pub fn run() {
                 })
                 .on_menu_event(move |app, event| {
                     let eng = eng_menu.clone();
+                    let action = match event.id.as_ref() {
+                        id @ ("show" | "snip" | "close_all_pins" | "vault" | "handoff" | "sonar" |
+                            "sync_lock" | "toggle_pause" | "release_focus" | "stop" | "quit") => id,
+                        _ => "other",
+                    };
+                    tracing::info!(target: "crosslink_audit", event = "tray.action", action);
                     match event.id.as_ref() {
                         "show" => show_main_window(app),
                         "snip" => {
@@ -2167,12 +2250,16 @@ pub fn run() {
                         "vault" => {
                             let app_v = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                let _ = toggle_vault_window(&app_v, false);
+                                if let Err(error) = toggle_vault_window(&app_v, false) {
+                                    tracing::warn!(target: "crosslink_audit", event = "vault.window_failed", error = %error);
+                                }
                             });
                         }
                         "handoff" => {
                             tauri::async_runtime::spawn(async move {
-                                let _ = eng.trigger_handoff(None).await;
+                                if let Err(error) = eng.trigger_handoff(None).await {
+                                    tracing::warn!(target: "crosslink_audit", event = "handoff.failed", error = %error);
+                                }
                             });
                         }
                         "sonar" => {
@@ -2182,7 +2269,9 @@ pub fn run() {
                         }
                         "sync_lock" => {
                             tauri::async_runtime::spawn(async move {
-                                let _ = eng.sync_lock_all().await;
+                                if let Err(error) = eng.sync_lock_all().await {
+                                    tracing::warn!(target: "crosslink_audit", event = "lock.failed", error = %error);
+                                }
                             });
                         }
                         "toggle_pause" => {
@@ -2216,6 +2305,7 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             let _tray = tray_builder.build(app)?;
+            tracing::info!(target: "crosslink_audit", event = "tray.ready");
             tracing::info!("CrossLink system tray initialized");
 
             // Dispatch OS-native Pin context/peer popup menu actions back to the owning Pin window.
@@ -2231,19 +2321,24 @@ pub fn run() {
                         return;
                     };
                     let device_id = parts.next().map(|s| s.to_string());
+                    if matches!(action, "close" | "close_all" | "copy" | "save" | "rotate" | "reset" | "move" | "mirror") {
+                        tracing::info!(target: "crosslink_audit", event = "pin.menu", action, pin_ref = crosslink_engine::audit::id(pin_id));
+                    }
                     match action {
                         "close" => close_pin_inner(app_h, &store_pinctx, pin_id),
                         "close_all" => close_all_pins_inner(app_h, &store_pinctx),
                         "copy" | "save" | "rotate" | "reset" | "move" | "mirror" => {
                             if let Some(label) = store_pinctx.label_for_pin(pin_id) {
-                                let _ = app_h.emit_to(
+                                if app_h.emit_to(
                                     &label,
                                     "crosslink://pin-action",
                                     PinMenuActionPayload {
                                         action: action.to_string(),
                                         device_id,
                                     },
-                                );
+                                ).is_err() {
+                                    tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                                }
                             }
                         }
                         _ => {}
@@ -2310,9 +2405,16 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 eng_bg.start_services();
                 let mut rx = eng_bg.subscribe();
+                let mut last_permissions = None;
                 loop {
                     match rx.recv().await {
                         Ok(EngineEvent::Snapshot(snap)) => {
+                            let permissions = (snap.diagnostics.capture_ready, snap.diagnostics.inject_ready);
+                            if last_permissions != Some(permissions) {
+                                tracing::info!(target: "crosslink_audit", event = "permissions.state",
+                                    capture = permissions.0, inject = permissions.1, warnings = snap.diagnostics.warnings.len());
+                                last_permissions = Some(permissions);
+                            }
                             if let Some(tray) = app_handle.tray_by_id("crosslink-tray") {
                                 let _ = tray.set_tooltip(Some(format_tray_tooltip(&snap)));
                             }
@@ -2327,10 +2429,14 @@ pub fn run() {
                                 .and_then(|w| w.is_visible().ok())
                                 .unwrap_or(false);
                             if main_vis {
-                                let _ = app_handle.emit_to("main", "crosslink://snapshot", &snap);
+                                if app_handle.emit_to("main", "crosslink://snapshot", &snap).is_err() {
+                                    tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                                }
                             }
                             if vault_vis {
-                                let _ = app_handle.emit_to("vault", "crosslink://snapshot", &snap);
+                                if app_handle.emit_to("vault", "crosslink://snapshot", &snap).is_err() {
+                                    tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                                }
                             }
                         }
                         Ok(EngineEvent::TransferProgress(prog)) => {
@@ -2339,47 +2445,58 @@ pub fn run() {
                                 .and_then(|w| w.is_visible().ok())
                                 .unwrap_or(false);
                             if main_vis {
-                                let _ = app_handle.emit_to("main", "crosslink://transfer", prog);
+                                if app_handle.emit_to("main", "crosslink://transfer", prog).is_err() {
+                                    tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                                }
                             }
                         }
                         Ok(EngineEvent::ScreenFrame(frame)) => {
+                            tracing::trace!(target: "crosslink_count", frame_received = 1u64);
                             // Targeted video frame routing: never broadcast base64 JPEGs to unrelated windows!
                             match frame.quality {
                                 StreamQuality::SidecarHd => {
                                     if app_handle.get_webview_window("sidecar").is_some() {
-                                        let _ = app_handle.emit_to(
+                                        if app_handle.emit_to(
                                             "sidecar",
                                             "crosslink://screen-frame",
                                             &frame,
-                                        );
+                                        ).is_err() {
+                                            tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                                        }
                                     }
                                 }
                                 StreamQuality::PipLive => {
                                     if app_handle.get_webview_window("pip").is_some() {
-                                        let _ = app_handle.emit_to(
+                                        if app_handle.emit_to(
                                             "pip",
                                             "crosslink://screen-frame",
                                             &frame,
-                                        );
+                                        ).is_err() {
+                                            tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                                        }
                                     }
                                     if let Some(main_w) = app_handle.get_webview_window("main") {
                                         if main_w.is_visible().unwrap_or(false) {
-                                            let _ = app_handle.emit_to(
+                                            if app_handle.emit_to(
                                                 "main",
                                                 "crosslink://screen-frame",
                                                 &frame,
-                                            );
+                                            ).is_err() {
+                                                tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                                            }
                                         }
                                     }
                                 }
                                 StreamQuality::OledThumb => {
                                     if let Some(main_w) = app_handle.get_webview_window("main") {
                                         if main_w.is_visible().unwrap_or(false) {
-                                            let _ = app_handle.emit_to(
+                                            if app_handle.emit_to(
                                                 "main",
                                                 "crosslink://screen-frame",
                                                 &frame,
-                                            );
+                                            ).is_err() {
+                                                tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                                            }
                                         }
                                     }
                                 }
@@ -2413,7 +2530,9 @@ pub fn run() {
                                     show_overlay_no_activate(&win);
                                 }
                             }
-                            let _ = app_handle.emit_to("overlay", "crosslink://overlay", effect);
+                            if app_handle.emit_to("overlay", "crosslink://overlay", effect).is_err() {
+                                tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                            }
                             let seq = overlay_seq.fetch_add(1, Ordering::AcqRel) + 1;
                             let seq_ref = overlay_seq.clone();
                             let badge_pin_ref = drag_badge_pinned.clone();
@@ -2433,7 +2552,9 @@ pub fn run() {
                         }
                         Ok(EngineEvent::UiAction(action)) => match action {
                             UiActionEvent::ToggleClipboardVault => {
-                                let _ = toggle_vault_window(&app_handle, false);
+                                if let Err(error) = toggle_vault_window(&app_handle, false) {
+                                    tracing::warn!(target: "crosslink_audit", event = "vault.window_failed", error = %error);
+                                }
                             }
                             UiActionEvent::OpenSidecar {
                                 host_name,
@@ -2487,6 +2608,7 @@ pub fn run() {
                                         carry_mode,
                                         png_bytes,
                                     ) {
+                                        tracing::warn!(target: "crosslink_audit", event = "pin.open_failed", error = %e);
                                         tracing::warn!("open_pin_window failed: {e}");
                                     }
                                 });
@@ -2503,11 +2625,13 @@ pub fn run() {
                                     })
                                 };
                                 if let Some(lbl) = label {
-                                    let _ = app_handle.emit_to(
+                                    if app_handle.emit_to(
                                         &lbl,
                                         "crosslink://pin-anchored",
                                         (),
-                                    );
+                                    ).is_err() {
+                                        tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
+                                    }
                                 }
                             }
                             UiActionEvent::PinEdgeProbe {
@@ -2542,15 +2666,28 @@ pub fn run() {
                                 }
                             }
                         },
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                            tracing::warn!(target: "crosslink_audit", event = "ui.lagged", missed);
+                            continue;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });
 
+            tracing::info!(target: "crosslink_audit", event = "app.ready", elapsed_ms = startup.elapsed().as_millis() as u64);
             Ok(())
         })
         .on_window_event(move |window, event| {
+            let phase = match event {
+                WindowEvent::CloseRequested { .. } => Some("close_requested"),
+                WindowEvent::Destroyed => Some("destroyed"),
+                _ => None,
+            };
+            if let Some(phase) = phase {
+                tracing::debug!(target: "crosslink_audit", event = "window.state", phase,
+                    window = audit::window_kind(window.label()));
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 match window.label() {
                     "main" => {
@@ -2601,6 +2738,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            audit::frontend::frontend_event,
             get_snapshot,
             start_host,
             start_client,
@@ -2656,6 +2794,13 @@ pub fn run() {
             show_pin_context_menu,
             show_pin_peer_menu,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running CrossLink KVM application");
+        .build(tauri::generate_context!())
+        .expect("error while building CrossLink KVM application")
+        .run(move |_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(guard) = logger.take() {
+                    guard.shutdown();
+                }
+            }
+        });
 }

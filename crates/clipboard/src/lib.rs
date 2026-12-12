@@ -201,6 +201,7 @@ impl ClipboardManager {
                 let mut cb = match Clipboard::new() {
                     Ok(c) => Some(c),
                     Err(err) => {
+                        tracing::warn!(target: "crosslink_audit", event = "clipboard.init_failed", error = %err);
                         warn!("Clipboard init warning: {err}");
                         None
                     }
@@ -256,6 +257,7 @@ impl ClipboardManager {
                     *last_observed.lock() = Some(snap_hash);
 
                     if is_suppressed {
+                        tracing::trace!(target: "crosslink_count", clipboard_echo = 1u64);
                         debug!("Suppressed remote clipboard echo");
                         continue;
                     }

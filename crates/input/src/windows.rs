@@ -1364,6 +1364,7 @@ unsafe fn create_edge_catcher_window(
     if raw_ok {
         debug!("Win32 Raw Input (WM_INPUT) relative mouse sink registered");
     } else {
+        tracing::warn!(target: "crosslink_audit", event = "input.raw_fallback");
         warn!("RegisterRawInputDevices failed; falling back to live-GetCursorPos LL hook deltas");
     }
 
@@ -1376,6 +1377,7 @@ unsafe fn create_edge_catcher_window(
         }));
         let hr = RegisterDragDrop(hwnd, target as *mut c_void);
         if hr < 0 {
+            tracing::warn!(target: "crosslink_audit", event = "drag.registration_failed", code = hr);
             warn!("RegisterDragDrop failed with HRESULT 0x{:08x}", hr as u32);
             dt_release(target as *mut c_void);
         } else {
@@ -1963,6 +1965,7 @@ impl WindowsInjector {
         };
         let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
         if sent == 0 {
+            tracing::trace!(target: "crosslink_count", mouse_blocked = 1u64);
             warn!("SendInput(MOUSE) returned 0 (possibly blocked by UIPI)");
         }
         Ok(())
@@ -2034,6 +2037,7 @@ impl WindowsInjector {
         };
         let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
         if sent == 0 {
+            tracing::trace!(target: "crosslink_count", keyboard_blocked = 1u64);
             warn!("SendInput(KEYBOARD) returned 0 (possibly blocked by UIPI)");
         }
         Ok(())
@@ -2338,7 +2342,9 @@ impl WinStandaloneHotkey {
                             }
                             if RegisterHotKey(null_mut(), STANDALONE_HOTKEY_ID, mods, vk) != 0 {
                                 *registered = true;
+                                tracing::info!(target: "crosslink_audit", event = "hotkey.registered");
                             } else {
+                                tracing::warn!(target: "crosslink_audit", event = "hotkey.unavailable");
                                 debug!("Standalone RegisterHotKey busy/unavailable for {:?}", s);
                             }
                         }

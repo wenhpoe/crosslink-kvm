@@ -10,6 +10,9 @@ import { SnipWindow } from "./windows/SnipWindow";
 import { PinWindow } from "./windows/PinWindow";
 import "./styles.css";
 
+import { listenForFailures } from "./diagnostics";
+
+listenForFailures();
 const hash = window.location.hash;
 
 const RootView: React.FC = () => {

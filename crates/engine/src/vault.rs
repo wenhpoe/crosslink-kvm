@@ -91,12 +91,15 @@ impl ClipboardVault {
 
     pub fn load_from_path(disk_path: PathBuf) -> Self {
         let mut items = fs::read_to_string(&disk_path)
+            .inspect_err(|e| tracing::debug!(target: "crosslink_audit", event = "vault.read_unavailable", kind = ?e.kind()))
             .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<VaultItem>>(&raw).ok())
+            .and_then(|raw| serde_json::from_str::<Vec<VaultItem>>(&raw)
+                .inspect_err(|e| tracing::warn!(target: "crosslink_audit", event = "vault.invalid", line = e.line())).ok())
             .unwrap_or_default();
         if items.len() > HARD_MAX_VAULT_ITEMS {
             items.truncate(HARD_MAX_VAULT_ITEMS);
         }
+        tracing::info!(target: "crosslink_audit", event = "vault.loaded", items = items.len());
         Self { items, disk_path }
     }
 
@@ -116,8 +119,12 @@ impl ClipboardVault {
             let _ = fs::create_dir_all(parent);
         }
         let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json.as_bytes()).is_ok() {
-            let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, json.as_bytes()));
+        let result = fs::write(&tmp, json.as_bytes()).and_then(|_| {
+            fs::rename(&tmp, &path).or_else(|_| fs::write(&path, json.as_bytes()))
+        });
+        match result {
+            Ok(()) => tracing::debug!(target: "crosslink_audit", event = "vault.saved"),
+            Err(e) => tracing::error!(target: "crosslink_audit", event = "vault.save_failed", kind = ?e.kind()),
         }
     }
 

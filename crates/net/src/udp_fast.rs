@@ -42,6 +42,9 @@ impl ReplayWindow {
         }
         if seq > self.max_seq {
             let shift = seq - self.max_seq;
+            if shift > 1 && self.max_seq != 0 {
+                tracing::trace!(target: "crosslink_count", udp_gap = shift - 1);
+            }
             if shift >= 64 {
                 self.bitmap = 1;
             } else {
@@ -49,6 +52,7 @@ impl ReplayWindow {
             }
             self.max_seq = seq;
         } else {
+            tracing::trace!(target: "crosslink_count", udp_reordered = 1u64);
             let diff = self.max_seq - seq;
             if diff < 64 {
                 self.bitmap |= 1u64 << diff;
@@ -154,7 +158,9 @@ impl UdpPeerHandle {
         {
             return false;
         }
-        self.socket.send_to(&packet, addr).is_ok()
+        self.socket.send_to(&packet, addr)
+            .inspect_err(|_| tracing::trace!(target: "crosslink_count", udp_send_failed = 1u64))
+            .is_ok()
     }
 
     fn record_pong(&self, sent_us: u64) {
@@ -211,7 +217,9 @@ impl UdpPeerHandle {
             return false;
         }
 
-        self.socket.send_to(&packet, addr).is_ok()
+        self.socket.send_to(&packet, addr)
+            .inspect_err(|_| tracing::trace!(target: "crosslink_count", udp_send_failed = 1u64))
+            .is_ok()
     }
 
     fn send_register_ack(&self, addr: SocketAddr) {
@@ -321,10 +329,12 @@ impl UdpFastHost {
                         .map(|w| w.is_replay(seq))
                         .unwrap_or(true)
                     {
+                        tracing::trace!(target: "crosslink_count", udp_rejected = 1u64);
                         continue;
                     }
 
                     let Ok(pt_len) = peer.rx_cipher.decrypt_seq_into(seq, &buf[HEADER_LEN..n], &mut pt) else {
+                        tracing::trace!(target: "crosslink_count", udp_rejected = 1u64);
                         continue;
                     };
                     if pt_len == 0 {
@@ -332,6 +342,7 @@ impl UdpFastHost {
                     }
                     if let Ok(mut w) = peer.rx_window.lock() {
                         if w.is_replay(seq) {
+                            tracing::trace!(target: "crosslink_count", udp_rejected = 1u64);
                             continue;
                         }
                         w.record(seq);
@@ -364,6 +375,7 @@ impl UdpFastHost {
                                     pcm_scratch[i] =
                                         i16::from_le_bytes([pcm_bytes[i * 2], pcm_bytes[i * 2 + 1]]);
                                 }
+                                tracing::trace!(target: "crosslink_count", audio_received = 1u64);
                                 (on_audio)(
                                     &peer.device_id,
                                     sample_rate,
@@ -543,10 +555,12 @@ impl UdpFastClient {
                     }
                     let seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
                     if rx_window.is_replay(seq) {
+                        tracing::trace!(target: "crosslink_count", udp_rejected = 1u64);
                         continue;
                     }
 
                     let Ok(pt_len) = rx_cipher.decrypt_seq_into(seq, &buf[HEADER_LEN..n], &mut pt) else {
+                        tracing::trace!(target: "crosslink_count", udp_rejected = 1u64);
                         continue;
                     };
                     if pt_len == 0 {
@@ -567,6 +581,7 @@ impl UdpFastClient {
                             }
                             let dx = i32::from_be_bytes(pt[1..5].try_into().unwrap());
                             let dy = i32::from_be_bytes(pt[5..9].try_into().unwrap());
+                            tracing::trace!(target: "crosslink_count", mouse_udp = 1u64);
                             on_mouse_rel(dx, dy);
                         }
                         TAG_UDP_PING if pt_len == 9 => {

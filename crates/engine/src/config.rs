@@ -203,10 +203,18 @@ pub fn config_path() -> PathBuf {
 impl AppConfig {
     pub fn load_or_create() -> Self {
         let path = config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
-                return cfg;
+        match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(cfg) => {
+                    tracing::info!(target: "crosslink_audit", event = "config.loaded");
+                    return cfg;
+                }
+                Err(e) => tracing::warn!(target: "crosslink_audit", event = "config.invalid", line = e.line()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::info!(target: "crosslink_audit", event = "config.first_run");
             }
+            Err(e) => tracing::warn!(target: "crosslink_audit", event = "config.read_failed", kind = ?e.kind()),
         }
         let cfg = AppConfig::default();
         let _ = cfg.save();
@@ -214,6 +222,15 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        let result = self.write_config();
+        match &result {
+            Ok(()) => tracing::debug!(target: "crosslink_audit", event = "config.saved"),
+            Err(e) => tracing::error!(target: "crosslink_audit", event = "config.write_failed", kind = ?e.kind()),
+        }
+        result
+    }
+
+    fn write_config(&self) -> std::io::Result<()> {
         let path = config_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;

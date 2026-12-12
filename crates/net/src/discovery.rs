@@ -67,6 +67,7 @@ impl DiscoveryService {
             let socket = match create_discovery_socket() {
                 Ok(s) => Arc::new(s),
                 Err(err) => {
+                    tracing::warn!(target: "crosslink_audit", event = "discovery.bind_failed", error = %err);
                     warn!("LAN discovery UDP socket unavailable on port {DISCOVERY_PORT}: {err}");
                     return;
                 }
@@ -93,8 +94,11 @@ impl DiscoveryService {
                                 let mut packet = Vec::with_capacity(BEACON_MAGIC.len() + json.len());
                                 packet.extend_from_slice(BEACON_MAGIC);
                                 packet.extend_from_slice(&json);
-                                let _ = tx_sock.send_to(&packet, bcast_target).await;
-                                let _ = tx_sock.send_to(&packet, mcast_target).await;
+                                for target in [bcast_target, mcast_target] {
+                                    if tx_sock.send_to(&packet, target).await.is_err() {
+                                        tracing::trace!(target: "crosslink_count", discovery_errors = 1u64);
+                                    }
+                                }
                             }
                         }
                     }
@@ -139,6 +143,7 @@ impl DiscoveryService {
                                 }
                             }
                             Err(err) => {
+                                tracing::trace!(target: "crosslink_count", discovery_errors = 1u64);
                                 debug!("Discovery recv error: {err}");
                                 tokio::time::sleep(Duration::from_millis(200)).await;
                             }

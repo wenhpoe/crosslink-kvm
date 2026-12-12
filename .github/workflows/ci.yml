@@ -52,7 +52,7 @@ jobs:
           pnpm build
 
       - name: Run Rust workspace unit & integration tests
-        run: cargo test --workspace --exclude crosslink-app
+        run: cargo test --workspace
 
       - name: Check full Tauri desktop binary
         run: cargo check --workspace

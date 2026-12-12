@@ -37,8 +37,8 @@ CrossLink KVM 使用 Tauri v2 官方 `tauri-plugin-updater` 验签机制：
 # 1. 前端类型检查与生产构建
 pnpm build
 
-# 2. 运行全部 Rust 单元测试与端到端集成测试（应 28/28 全绿，零警告）
-cargo test --workspace --exclude crosslink-app
+# 2. 运行全部 Rust 单元测试、桌面日志测试与端到端集成测试
+cargo test --workspace
 
 # 3. 验证当前平台 Release 桌面端二进制零警告编译
 cargo build --release -p crosslink-app --features custom-protocol

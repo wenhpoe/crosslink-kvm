@@ -8,7 +8,7 @@
 - **官方网站 / 下载页**：https://wenhpoe.github.io/crosslink-kvm/
 - **最新版本（Releases）**：https://github.com/wenhpoe/crosslink-kvm/releases/latest
 - **支持平台**：Windows 10/11 (`x64`) · macOS Universal (`Apple Silicon + Intel`) · Linux (`AppImage` / `.deb` / `.rpm`，X11 & Wayland)
-- **当前版本**：`v0.3.4`（内置签名 OTA 自动更新）
+- **当前版本**：`v0.3.5`（内置签名 OTA 自动更新）
 
 ---
 
@@ -21,7 +21,7 @@
 | [用户使用与权限排障手册](docs/USER_GUIDE.md) | Windows / macOS / Linux 安装与权限配置、键位映射、跨屏拖文件与贴图操作指南、常见问题排查 |
 | [跨平台工程踩坑与稳定性沉淀](docs/ENGINEERING_NOTES.md) | macOS 事件钩子/TCC/全屏检测、Windows Raw Input 与 WebView2 防死锁、Wi-Fi 防抖、双向拖拽边界处理 |
 | [发版与运维 SOP](docs/RELEASE.md) | 多文件版本同步清单、Tauri 签名密钥管理、三平台 CI/Release 流水线与 GitHub Pages 官网联动 |
-| [版本变更日志](CHANGELOG.md) | 从 `v0.1.0` 到 `v0.3.4` 的完整演进记录 |
+| [版本变更日志](CHANGELOG.md) | 从 `v0.1.0` 到 `v0.3.5` 的完整演进记录 |
 
 ---
 
@@ -115,8 +115,8 @@ pnpm tauri dev
 # 前端类型检查与生产构建
 pnpm build
 
-# 运行全量 Rust 单元测试与端到端集成测试（28 项）
-cargo test --workspace --exclude crosslink-app
+# 运行 Rust 单元测试、桌面日志测试与端到端集成测试
+cargo test --workspace
 
 # 构建当前平台 Release 安装包
 pnpm tauri build

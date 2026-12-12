@@ -70,16 +70,12 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 彻底根治跨屏拖贴图卡死与来回连续拖放稳定性修复
+            ## CrossLink KVM v__VERSION__ — 本地诊断与跨设备故障排查
 
-            ### 1. 彻底根治「被控端 → 主控端」拖贴图卡死（Windows WebView2 / macOS 零死锁）
-            - **单调唯一贴图窗口标签 + 原子化边缘交接**：每张悬浮贴图窗口改用全局唯一标签（`pin-<id>-<seq>`），并将 `trigger_pin_edge_handoff` 改为锁内原子 `.remove(pin_id)`——彻底杜绝拖动线程与 `PinEdgeProbe` 并发双发导致同一标签连续 `close()` + `build()` 触发 Windows WebView2 硬死锁的问题；旧窗口延迟关闭回调改为按精确 `window_label` 校验，永不误删新回传的贴图
-            - **异步非阻塞创建贴图窗口**：`UiActionEvent::OpenPin` 改为 `spawn_blocking` 异步创建，彻底释放 `EngineEvent` 主事件分发循环，确保跨屏动画、状态快照与落点锚定事件零积压、零丢帧；前端 `PinWindow` 改为先完成事件订阅再拉取贴图数据，杜绝早期锚定事件丢失
-
-            ### 2. 全面修复双向连续来回拖放贴图与文件
-            - **跨屏返回主控端防误反弹 & 保留按住状态**：Windows `exit_remote_mode` 改为保留真实物理左键按下状态并临时抑制主控 OLE 边缘误重捕；引擎新增全局共享 `last_switch_ms` 跨屏冷却（220ms/180ms）与 20px 回入边距，彻底消除刚拖回主控端瞬间又被弹回被控端的问题
-            - **支持按住左键连续来回折返拖贴图**：主控端 `RemoteInput` 边缘保活逻辑同步纳入 `carrying_pin_active`，被控端 `carry` 线程在光标离边超过 50px 后解除原入边锁并支持 `PinEdgeProbe` 连续折返交接，不松手即可「主控 → 被控 → 主控」丝滑来回拖放
-            - **修复被控 → 主控跨屏拖文件提前落盘与 macOS 快速拖拽漏检**：主控端在接管焦点并持有物理左键期间自动忽略被控端因 `Leave` 释放虚拟左键产生的合成 `FileDragDrop`，精准在用户实际松手时落入目标文件夹/窗口；macOS 被控文件监听改为空闲定时同步基线，杜绝 Finder 快速起拖（<25ms）被吞掉变更标志
+            - 新增默认开启的本地诊断日志，退出或重启后仍可查阅。覆盖连接与重连、键鼠和焦点切换、剪贴板、文件拖放、截图贴图、音频、借屏、窗口及更新等功能。
+            - 按时间、设备和传输编号对照两端记录。高频事件按约 10 秒汇总，Rust panic 单独记录，重启时检查上次是否异常中断。
+            - 日志仅保存在本机，最多保留 7 天，合计上限 100 MiB。日志不记录按键值、配对 PIN、剪贴板正文、文件路径或音视频内容。
+            - Windows 用户按 `Win + R`，输入 `%LOCALAPPDATA%\CrossLink\logs` 即可查看。其他系统路径见[排障手册](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.5/docs/USER_GUIDE.md#查看本地诊断日志)。
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

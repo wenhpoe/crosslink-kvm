@@ -294,6 +294,7 @@ impl ScreenStreamer {
 
                 while !th_stop.load(Ordering::Acquire) {
                     if !can_send() {
+                        tracing::trace!(target: "crosslink_count", frame_skipped = 1u64);
                         thread::sleep(Duration::from_millis(25));
                         continue;
                     }
@@ -311,11 +312,15 @@ impl ScreenStreamer {
                     ) {
                         Ok(frame) => {
                             consecutive_errs = 0;
+                            tracing::trace!(target: "crosslink_count", frames_encoded = 1u64,
+                                encode_us = t0.elapsed().as_micros() as u64);
                             on_frame(frame);
                         }
                         Err(e) => {
+                            tracing::trace!(target: "crosslink_count", capture_errors = 1u64);
                             consecutive_errs = consecutive_errs.saturating_add(1);
                             if consecutive_errs == 1 || consecutive_errs % 10 == 0 {
+                                tracing::warn!(target: "crosslink_audit", event = "capture.failed", error = %e);
                                 warn!("Screen capture frame error (#{consecutive_errs}): {e}");
                             }
                             let backoff_ms = if consecutive_errs >= 3 { 1500 } else { 500 };

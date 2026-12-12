@@ -810,7 +810,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crosslink-app"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -819,6 +819,7 @@ dependencies = [
  "crosslink-input",
  "crosslink-net",
  "crosslink-protocol",
+ "dirs 5.0.1",
  "parking_lot",
  "serde",
  "serde_json",
@@ -837,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-audio"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "cpal",
  "parking_lot",
@@ -847,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-capture"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "crosslink-input",
  "crosslink-protocol",
@@ -862,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-clipboard"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "arboard",
  "image",
@@ -875,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-engine"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -902,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-input"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "crosslink-protocol",
  "dirs 5.0.1",
@@ -917,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-net"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "chacha20poly1305",
  "crosslink-protocol",
@@ -939,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "crosslink-protocol"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "bincode",
  "serde",

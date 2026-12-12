@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod config;
 pub mod state;
 pub mod topology;
@@ -315,6 +316,12 @@ impl KvmEngine {
     pub fn new() -> Arc<Self> {
         let config = AppConfig::load_or_create();
         let local_screen = get_screen_info();
+        tracing::info!(target: "crosslink_audit", event = "device.ready", device = audit::id(&config.device_id),
+            width = local_screen.virtual_width, height = local_screen.virtual_height, mode = ?config.cross_os_key_mode);
+        for (index, monitor) in local_screen.monitors.iter().enumerate() {
+            tracing::debug!(target: "crosslink_audit", event = "screen.monitor", index,
+                width = monitor.width, height = monitor.height, scale = monitor.scale_factor, primary = monitor.is_primary);
+        }
         let local_fingerprint = compute_fingerprint(&config.device_id);
         let local_mac_address = local_primary_mac_address();
         let saved_host_pos = config
@@ -401,7 +408,10 @@ impl KvmEngine {
             cached_diagnostics: RwLock::new((Instant::now(), check_platform_diagnostics())),
         });
 
-        engine.push_log("info", "CrossLink KVM 引擎初始化完成");
+        let diag = engine.cached_platform_diagnostics();
+        tracing::info!(target: "crosslink_audit", event = "permissions.initial", capture = diag.capture_ready,
+            inject = diag.inject_ready, warnings = diag.warnings.len());
+        engine.push_log("engine.ready", "info", "CrossLink KVM 引擎初始化完成");
         engine
     }
 
@@ -439,6 +449,7 @@ impl KvmEngine {
             let watcher = StandaloneHotkeyWatcher::start(
                 parse_hotkey_string(&snip_hotkey_str),
                 move || {
+                    tracing::info!(target: "crosslink_audit", event = "hotkey.snip");
                     let e = eng_hk.clone();
                     rt_hk.spawn(async move {
                         e.trigger_snip().await;
@@ -471,6 +482,12 @@ impl KvmEngine {
                     }
                     None => Vec::new(),
                 };
+                for peer in cur_sig.iter().filter(|p| !last_disc_sig.contains(p)) {
+                    tracing::info!(target: "crosslink_audit", event = "discovery.found", peer = audit::id(&peer.0), role = ?peer.3);
+                }
+                for peer in last_disc_sig.iter().filter(|p| !cur_sig.contains(p)) {
+                    tracing::info!(target: "crosslink_audit", event = "discovery.lost", peer = audit::id(&peer.0));
+                }
                 if cur_sig != last_disc_sig || audio_active {
                     last_disc_sig = cur_sig;
                     eng.emit_snapshot().await;
@@ -827,8 +844,15 @@ impl KvmEngine {
         let _ = self.events_tx.send(EngineEvent::Snapshot(snap));
     }
 
-    fn push_log(&self, level: &str, msg: impl Into<String>) {
+    #[track_caller]
+    fn push_log(&self, event: &'static str, level: &str, msg: impl Into<String>) {
         let message = msg.into();
+        let source = std::panic::Location::caller().line();
+        match level {
+            "error" => tracing::error!(target: "crosslink_audit", event, source, reason = audit::reason(&message)),
+            "warn" => tracing::warn!(target: "crosslink_audit", event, source, reason = audit::reason(&message)),
+            _ => tracing::info!(target: "crosslink_audit", event, source),
+        }
         match level {
             "error" => warn!("[engine] {message}"),
             "warn" => warn!("[engine] {message}"),
@@ -925,6 +949,9 @@ impl KvmEngine {
     }
 
     fn emit_overlay(&self, effect: OverlayEffectEvent) {
+        if let OverlayEffectEvent::EdgePortal { edge, incoming, .. } = &effect {
+            tracing::debug!(target: "crosslink_audit", event = "focus.portal", edge = ?edge, incoming = *incoming);
+        }
         if self.inner.read().config.overlay_effects_enabled {
             let _ = self.events_tx.send(EngineEvent::OverlayEffect(effect));
         }
@@ -1006,7 +1033,7 @@ impl KvmEngine {
             g.paused = false;
         }
         self.refresh_beacon();
-        self.push_log("info", "已停止共享会话");
+        self.push_log("session.stop", "info", "已停止共享会话");
         self.emit_snapshot().await;
     }
 
@@ -1038,11 +1065,14 @@ impl KvmEngine {
                 return Err(format!("无法启动本机输入捕获: {e}"));
             }
         };
+        tracing::info!(target: "crosslink_audit", event = "input.capture_started", port);
         capture_handle.set_snip_hotkey(parse_hotkey_string(&snip_hotkey_str));
         let capture_arc = Arc::new(capture_handle);
 
         // Optional local injector on Host so Sidecar remote inputs & Vault auto-paste work seamlessly.
-        if let Ok(inj) = create_injector() {
+        if let Ok(inj) = create_injector().inspect_err(|error| {
+            tracing::warn!(target: "crosslink_audit", event = "input.injector_failed", error = %error);
+        }) {
             *self.host_injector.write() = Some(Arc::new(inj));
         }
 
@@ -1053,7 +1083,7 @@ impl KvmEngine {
                     *self.audio_mixer.write() = Some(Arc::new(mixer));
                 }
                 Err(err) => {
-                    self.push_log("warn", format!("启动音频桥接混音器失败: {err}"));
+                    self.push_log("audio.mixer_failed", "warn", format!("启动音频桥接混音器失败: {err}"));
                 }
             }
         }
@@ -1074,7 +1104,7 @@ impl KvmEngine {
                         .get(&peer_id)
                         .map(|p| p.identity.device_name.clone())
                         .unwrap_or(peer_id);
-                    eng.push_log(
+                    eng.push_log("udp.active",
                         "info",
                         format!("已激活与 {peer_name} 的加密 UDP 超低延迟快车道"),
                     );
@@ -1089,7 +1119,7 @@ impl KvmEngine {
         ) {
             Ok(h) => Some(Arc::new(h)),
             Err(err) => {
-                self.push_log(
+                self.push_log("udp.fallback",
                     "warn",
                     format!("UDP 快车道绑定端口 {port} 失败（将自动使用 TCP 传输）: {err}"),
                 );
@@ -1123,7 +1153,7 @@ impl KvmEngine {
         }
         self.sync_connected_edges();
         self.refresh_beacon();
-        self.push_log(
+        self.push_log("host.started",
             "info",
             format!("已启动主控模式（端口 {port}，含加密 UDP 快车道与跨屏文件拖拽）"),
         );
@@ -1149,7 +1179,7 @@ impl KvmEngine {
                                 });
                             }
                             Err(err) => {
-                                engine_net.push_log("error", format!("TCP accept 错误: {err}"));
+                                engine_net.push_log("tcp.accept_failed", "error", format!("TCP accept 错误: {err}"));
                                 tokio::time::sleep(Duration::from_millis(200)).await;
                             }
                         }
@@ -1299,11 +1329,13 @@ impl KvmEngine {
         stream: tokio::net::TcpStream,
         peer_addr: std::net::SocketAddr,
     ) {
+        let started = Instant::now();
+        tracing::debug!(target: "crosslink_audit", event = "handshake.accept");
         let (server_id, server_screen, pin) = self.local_identity();
         let conn = match accept_handshake(stream, peer_addr, server_id, server_screen, &pin).await {
             Ok(c) => c,
             Err(err) => {
-                self.push_log("warn", format!("来自 {peer_addr} 的连接握手失败: {err}"));
+                self.push_log("handshake.failed", "warn", format!("来自 {peer_addr} 的连接握手失败: {err}"));
                 self.emit_snapshot().await;
                 return;
             }
@@ -1312,6 +1344,8 @@ impl KvmEngine {
         let peer_id = conn.peer_identity.device_id.clone();
         let peer_name = conn.peer_identity.device_name.clone();
 
+        tracing::info!(target: "crosslink_audit", event = "handshake.accepted", kind = ?conn.channel,
+            peer = audit::id(&peer_id), elapsed_ms = started.elapsed().as_millis() as u64);
         match conn.channel {
             ChannelKind::ControlInput => {
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(1024);
@@ -1371,25 +1405,31 @@ impl KvmEngine {
                 if let Some(mixer) = self.audio_mixer.read().as_ref() {
                     mixer.set_peer_gain(&peer_id, peer_profile.audio_volume, peer_profile.audio_muted);
                 }
-                let _ = ctrl_tx.try_send(ControlMessage::PeerInfo {
+                if ctrl_tx.try_send(ControlMessage::PeerInfo {
                     mac_address: local_mac,
                     audio_supported: is_audio_capture_supported(),
                     virtual_display_supported: is_virtual_display_supported(),
-                });
+                }).is_err() {
+                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                }
                 if want_audio {
-                    let _ = ctrl_tx.try_send(ControlMessage::AudioControl { enabled: true });
+                    if ctrl_tx.try_send(ControlMessage::AudioControl { enabled: true }).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
                 }
                 if want_peek {
-                    let _ = ctrl_tx.try_send(ControlMessage::ScreenStreamControl {
+                    if ctrl_tx.try_send(ControlMessage::ScreenStreamControl {
                         enabled: true,
                         quality: StreamQuality::OledThumb,
                         monitor_index: Some(0),
-                    });
+                    }).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
                 }
                 self.bump_hot_version();
                 self.sync_connected_edges();
 
-                self.push_log(
+                self.push_log("peer.connected",
                     "info",
                     format!(
                         "被控设备已连接: {} ({}, {}x{})",
@@ -1403,6 +1443,7 @@ impl KvmEngine {
                 self.emit_snapshot().await;
 
                 // Writer task with automatic MouseMoveRel delta coalescing (safety net when using TCP)
+                let write_peer = peer_id.clone();
                 let mut writer = conn.writer;
                 let mut w_shutdown = peer_shutdown_rx.clone();
                 tokio::spawn(async move {
@@ -1447,7 +1488,9 @@ impl KvmEngine {
                             other => other,
                         };
 
-                        if writer.send(&to_send).await.is_err() {
+                        audit::control(&to_send, "send", &write_peer);
+                        if let Err(error) = writer.send(&to_send).await {
+                            tracing::warn!(target: "crosslink_audit", event = "control.send_failed", error = %error);
                             break;
                         }
                     }
@@ -1466,17 +1509,28 @@ impl KvmEngine {
                 tokio::spawn(async move {
                     let mut last_tcp_ping = Instant::now() - Duration::from_secs(10);
                     let mut last_rtt_sync = Instant::now() - Duration::from_secs(10);
+                    let mut last_sample = Instant::now() - Duration::from_secs(30);
+                    let mut last_active = None;
                     loop {
                         let udp_active = ping_udp
                             .as_ref()
                             .map(|u| u.is_active())
                             .unwrap_or(false);
+                        if last_active != Some(udp_active) {
+                            tracing::info!(target: "crosslink_audit", event = "network.channel",
+                                peer = audit::id(&ping_peer_id), udp_active);
+                            last_active = Some(udp_active);
+                        }
                         let step = if udp_active {
                             let u = ping_udp.as_ref().unwrap();
                             let _ = u.send_ping();
                             if last_rtt_sync.elapsed() >= Duration::from_secs(1) {
                                 last_rtt_sync = Instant::now();
                                 if let Some(udp_rtt) = u.rtt_ms() {
+                                    if last_sample.elapsed() >= Duration::from_secs(30) {
+                                        tracing::debug!(target: "crosslink_audit", event = "udp.rtt", peer = audit::id(&ping_peer_id), rtt_ms = udp_rtt);
+                                        last_sample = Instant::now();
+                                    }
                                     let changed = {
                                         let mut g = ping_eng.inner.write();
                                         if let Some(p) = g.peers.get_mut(&ping_peer_id) {
@@ -1545,7 +1599,10 @@ impl KvmEngine {
                                 Ok(msg) => {
                                     self.dispatch_host_incoming_control(&peer_id, &peer_name, msg);
                                 }
-                                Err(_) => break,
+                                Err(error) => {
+                                    tracing::warn!(target: "crosslink_audit", event = "control.receive_failed", error = %error);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1563,7 +1620,7 @@ impl KvmEngine {
                         peer.bulk_tx = Some(bulk_tx);
                     }
                 }
-                self.push_log("info", format!("文件传输通道已就绪: {peer_name}"));
+                self.push_log("bulk.ready", "info", format!("文件传输通道已就绪: {peer_name}"));
                 self.emit_snapshot().await;
 
                 // Bulk sender task (Host -> Client)
@@ -1658,7 +1715,7 @@ impl KvmEngine {
                             }
                         };
                         if let Err(err) = res {
-                            eng_send.push_log("error", format!("向 {peer_name_send} 传输 Bulk 数据失败: {err}"));
+                            eng_send.push_log("bulk.send_failed", "error", format!("向 {peer_name_send} 传输 Bulk 数据失败: {err}"));
                             break;
                         }
                     }
@@ -1693,17 +1750,19 @@ impl KvmEngine {
                                 .await;
                             }
                             FileDropBehavior::SetClipboard => {
-                                self.push_log(
+                                self.push_log("files.received",
                                     "info",
                                     format!("已接收来自 {peer_name} 的 {} 个文件", saved_paths.len()),
                                 );
                                 if !saved_paths.is_empty() {
-                                    let _ = self.clipboard.write_remote_files(&saved_paths);
+                                    if let Err(error) = self.clipboard.write_remote_files(&saved_paths) {
+                                        tracing::warn!(target: "crosslink_audit", event = "clipboard.files_failed", error = %error);
+                                    }
                                 }
                                 self.emit_snapshot().await;
                             }
                             FileDropBehavior::SaveOnly => {
-                                self.push_log(
+                                self.push_log("files.received",
                                     "info",
                                     format!("已接收来自 {peer_name} 的 {} 个文件", saved_paths.len()),
                                 );
@@ -1744,7 +1803,7 @@ impl KvmEngine {
                             let seq = self.clipboard_seq.fetch_add(1, Ordering::Relaxed);
                             for (btx, ctx) in other_targets {
                                 if let Some(tx) = btx {
-                                    let _ = tx
+                                    if let Err(error) = tx
                                         .send(BulkSendJob::ClipboardImage {
                                             origin_device_id: origin_device_id.clone(),
                                             content_hash,
@@ -1752,9 +1811,11 @@ impl KvmEngine {
                                             height,
                                             png_bytes: png_bytes.clone(),
                                         })
-                                        .await;
+                                        .await {
+                                        tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                                    }
                                 } else {
-                                    let _ = ctx
+                                    if let Err(error) = ctx
                                         .send(ControlMessage::ClipboardSync {
                                             seq,
                                             origin_device_id: origin_device_id.clone(),
@@ -1765,7 +1826,9 @@ impl KvmEngine {
                                                 data: png_bytes.clone(),
                                             },
                                         })
-                                        .await;
+                                        .await {
+                                        tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                                    }
                                 }
                             }
                         }
@@ -1818,7 +1881,10 @@ impl KvmEngine {
                             )
                             .await;
                         }
-                        Err(_) => break,
+                        Err(error) => {
+                            tracing::warn!(target: "crosslink_audit", event = "bulk.receive_failed", error = %error);
+                            break;
+                        }
                     }
                 }
             }
@@ -1833,9 +1899,11 @@ impl KvmEngine {
         peer_name: &str,
         msg: ControlMessage,
     ) {
+        audit::control(&msg, "receive", peer_id);
         match msg {
             ControlMessage::Pong { timestamp_ms } => {
                 let tcp_rtt = now_epoch_ms().saturating_sub(timestamp_ms);
+                tracing::debug!(target: "crosslink_audit", event = "tcp.rtt", peer = audit::id(peer_id), rtt_ms = tcp_rtt);
                 let changed = {
                     let mut g = self.inner.write();
                     if let Some(p) = g.peers.get_mut(peer_id) {
@@ -1901,7 +1969,9 @@ impl KvmEngine {
             } => {
                 if let Some(inj) = self.host_injector.read().clone() {
                     let mapped = self.map_sidecar_input_to_monitor(monitor_index, event);
-                    let _ = inj.inject(mapped, false);
+                    if inj.inject(mapped, false).is_err() {
+                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                    }
                 }
             }
             ControlMessage::PermissionStatus { inject_ready } => {
@@ -1917,9 +1987,9 @@ impl KvmEngine {
                 };
                 if changed {
                     if inject_ready {
-                        self.push_log("info", format!("{peer_name} 已完成系统辅助功能授权，可以无缝切屏控制！"));
+                        self.push_log("permissions.granted", "info", format!("{peer_name} 已完成系统辅助功能授权，可以无缝切屏控制！"));
                     } else {
-                        self.push_log(
+                        self.push_log("permissions.denied",
                             "warn",
                             format!("{peer_name} 尚未授予系统辅助功能权限，已临时禁止鼠标切入以防失控；请在 {peer_name} 点击「一键修复权限」"),
                         );
@@ -1977,7 +2047,7 @@ impl KvmEngine {
                 }
             }
             ControlMessage::Disconnect { reason } => {
-                self.push_log("info", format!("{peer_name} 主动断开: {reason}"));
+                self.push_log("peer.disconnect", "info", format!("{peer_name} 主动断开: {reason}"));
             }
             heavy => {
                 let eng = self.clone();
@@ -2035,14 +2105,16 @@ impl KvmEngine {
                         .collect()
                 };
                 for tx in other_senders {
-                    let _ = tx
+                    if let Err(error) = tx
                         .send(ControlMessage::ClipboardSync {
                             seq,
                             origin_device_id: origin_device_id.clone(),
                             content_hash,
                             payload: payload.clone(),
                         })
-                        .await;
+                        .await {
+                        tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                    }
                 }
             }
             ControlMessage::RequestFileTransfer { transfer_id } => {
@@ -2054,13 +2126,15 @@ impl KvmEngine {
                     .get(peer_id)
                     .and_then(|p| p.bulk_tx.clone());
                 if let (Some(entries), Some(tx)) = (entries, bulk_tx) {
-                    let _ = tx
+                    if let Err(error) = tx
                         .send(BulkSendJob::Files {
                             transfer_id,
                             entries,
                             drop_behavior: FileDropBehavior::SetClipboard,
                         })
-                        .await;
+                        .await {
+                        tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                    }
                 }
             }
             ControlMessage::RequestMoveDevice {
@@ -2103,8 +2177,10 @@ impl KvmEngine {
                 self.emit_snapshot().await;
             }
             ControlMessage::LockScreen => {
-                self.push_log("warn", format!("收到来自 {peer_name} 的联动锁屏指令，立即锁定本机"));
-                let _ = lock_workstation();
+                self.push_log("lock.received", "warn", format!("收到来自 {peer_name} 的联动锁屏指令，立即锁定本机"));
+                if let Err(error) = lock_workstation() {
+                    tracing::warn!(target: "crosslink_audit", event = "lock.failed", error = %error);
+                }
             }
             ControlMessage::HandoffOpen {
                 kind,
@@ -2187,7 +2263,7 @@ impl KvmEngine {
                     destination_path: destination_path.clone(),
                     target_kind,
                 });
-                self.push_log(
+                self.push_log("drag.result",
                     if success { "info" } else { "warn" },
                     format!("{title}：{subtitle}"),
                 );
@@ -2244,9 +2320,9 @@ impl KvmEngine {
                 let cy = screen.virtual_y + screen.virtual_height / 2;
                 cap.exit_remote_mode(cx, cy);
             }
-            self.push_log("warn", format!("{peer_name} 断开，焦点已自动安全切回本机"));
+            self.push_log("focus.recovered", "warn", format!("{peer_name} 断开，焦点已自动安全切回本机"));
         } else {
-            self.push_log("info", format!("设备已断开: {peer_name}"));
+            self.push_log("peer.disconnected", "info", format!("设备已断开: {peer_name}"));
         }
         self.broadcast_topology_sync();
         self.emit_snapshot().await;
@@ -2264,8 +2340,10 @@ impl KvmEngine {
         hot_remote: &mut Option<HotRemoteState>,
         rt: &tokio::runtime::Handle,
     ) {
+        tracing::trace!(target: "crosslink_count", input_captured = 1u64);
         match evt {
             CapturedEvent::HotkeyTriggered(hk) => {
+                tracing::info!(target: "crosslink_audit", event = "hotkey.trigger", action = ?hk);
                 let eng = self.clone();
                 match hk {
                     GlobalHotkey::OpenClipboardVault => {
@@ -2273,7 +2351,9 @@ impl KvmEngine {
                     }
                     GlobalHotkey::HandoffBeam => {
                         rt.spawn(async move {
-                            let _ = eng.trigger_handoff(None).await;
+                            if let Err(error) = eng.trigger_handoff(None).await {
+                                tracing::warn!(target: "crosslink_audit", event = "handoff.failed", error = %error);
+                            }
                         });
                     }
                     GlobalHotkey::FindCursorSonar => {
@@ -2283,7 +2363,9 @@ impl KvmEngine {
                     }
                     GlobalHotkey::SyncLockAll => {
                         rt.spawn(async move {
-                            let _ = eng.sync_lock_all().await;
+                            if let Err(error) = eng.sync_lock_all().await {
+                                tracing::warn!(target: "crosslink_audit", event = "lock.failed", error = %error);
+                            }
                         });
                     }
                     GlobalHotkey::TriggerSnip => {
@@ -2326,12 +2408,18 @@ impl KvmEngine {
                 );
                 if let Some(tx) = prev_tx {
                     if let Some(transfer_id) = cancelled_drag_id {
-                        let _ = tx.try_send(ControlMessage::FileDragCancel { transfer_id });
+                        if tx.try_send(ControlMessage::FileDragCancel { transfer_id }).is_err() {
+                            tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                        }
                     }
-                    let _ = tx.try_send(ControlMessage::Input(InputEvent::ReleaseAll));
-                    let _ = tx.try_send(ControlMessage::Leave);
+                    if tx.try_send(ControlMessage::Input(InputEvent::ReleaseAll)).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
+                    if tx.try_send(ControlMessage::Leave).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
                 }
-                self.push_log("warn", "触发紧急解锁快捷键 (Ctrl+Alt+Esc)，焦点已返回本机");
+                self.push_log("focus.emergency_release", "warn", "触发紧急解锁快捷键 (Ctrl+Alt+Esc)，焦点已返回本机");
                 self.broadcast_topology_sync();
                 rt.spawn({
                     let eng = self.clone();
@@ -2394,7 +2482,7 @@ impl KvmEngine {
                                     destination_path: None,
                                     target_kind: DropTargetKind::ReceiveDir,
                                 });
-                                self.push_log(
+                                self.push_log("drag.permission_denied",
                                     "warn",
                                     format!("已阻止跨屏拖入 {name}：对方尚未授予系统辅助功能权限"),
                                 );
@@ -2480,7 +2568,7 @@ impl KvmEngine {
                         Self::sync_udp_focus_locked(&g);
                     }
                     capture.set_remote_file_dragging(false);
-                    self.push_log(
+                    self.push_log("drag.bulk_unavailable",
                         "warn",
                         format!("跨屏拖拽失败：{peer_name} 的文件传输通道尚未就绪"),
                     );
@@ -2525,13 +2613,15 @@ impl KvmEngine {
                     target_kind: None,
                 });
 
-                let _ = ctrl_tx.try_send(ControlMessage::FileDragStart {
+                if ctrl_tx.try_send(ControlMessage::FileDragStart {
                     transfer_id: transfer_id.clone(),
                     files: offers,
                     total_bytes,
                     edge: edge.opposite(),
                     normalized_pos,
-                });
+                }).is_err() {
+                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                }
 
                 self.record_transfer_progress(TransferProgress {
                     transfer_id: transfer_id.clone(),
@@ -2549,16 +2639,18 @@ impl KvmEngine {
 
                 let tid_send = transfer_id.clone();
                 rt.spawn(async move {
-                    let _ = bulk_tx
+                    if let Err(error) = bulk_tx
                         .send(BulkSendJob::Files {
                             transfer_id: tid_send,
                             entries,
                             drop_behavior: FileDropBehavior::CrossScreenDrop,
                         })
-                        .await;
+                        .await {
+                        tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                    }
                 });
 
-                self.push_log(
+                self.push_log("drag.started",
                     "info",
                     format!("跨屏拖拽已触发：向 {peer_name} 拖入 {file_count} 个文件（松开鼠标即可放入）"),
                 );
@@ -2604,10 +2696,12 @@ impl KvmEngine {
                         target_label,
                         target_kind,
                     });
-                    let _ = tx.try_send(ControlMessage::FileDragDrop {
+                    if tx.try_send(ControlMessage::FileDragDrop {
                         transfer_id: transfer_id.clone(),
-                    });
-                    self.push_log(
+                    }).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
+                    self.push_log("drag.released",
                         "info",
                         format!("已释放鼠标，正在等待 {peer_name} 写入目标位置..."),
                     );
@@ -2713,7 +2807,7 @@ impl KvmEngine {
                         let prev = self.last_fs_guard_log_ms.load(Ordering::Relaxed);
                         if now.saturating_sub(prev) >= 8_000 {
                             self.last_fs_guard_log_ms.store(now, Ordering::Relaxed);
-                            self.push_log(
+                            self.push_log("focus.fullscreen_blocked",
                                 "warn",
                                 "全屏防误触已拦截本机边缘穿越（如需在全屏窗口下切屏，可在「精工调校」关闭全屏防误触）",
                             );
@@ -2807,7 +2901,7 @@ impl KvmEngine {
                                 "请在 {name} 点击「一键修复签名并授权」开启辅助功能后再移入"
                             ),
                         });
-                        self.push_log(
+                        self.push_log("focus.permission_denied",
                             "warn",
                             format!("已阻止鼠标切入未授权设备 {name}（防主控鼠标失控）"),
                         );
@@ -2818,6 +2912,7 @@ impl KvmEngine {
                     return;
                 };
 
+                tracing::info!(target: "crosslink_audit", event = "focus.switch", peer = audit::id(&target.0), edge = ?edge, mode = ?target.8);
                 let ver = self.hot_state_version.fetch_add(1, Ordering::AcqRel) + 1;
                 *hot_remote = Some(HotRemoteState {
                     version: ver,
@@ -2842,10 +2937,12 @@ impl KvmEngine {
 
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
                 let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
-                let _ = target.6.try_send(ControlMessage::Enter {
+                if target.6.try_send(ControlMessage::Enter {
                     edge: edge.opposite(),
                     normalized_pos: norm_pos,
-                });
+                }).is_err() {
+                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                }
                 capture.enter_remote_mode(anchor_x, anchor_y);
                 self.emit_overlay(OverlayEffectEvent::EdgePortal {
                     edge,
@@ -2904,9 +3001,11 @@ impl KvmEngine {
                                         .map(|u| u.send_mouse_rel(sdx, sdy))
                                         .unwrap_or(false);
                                     if !sent_udp {
-                                        let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                        if hr.control_tx.try_send(ControlMessage::Input(
                                             InputEvent::MouseMoveRel { dx: sdx, dy: sdy },
-                                        ));
+                                        )).is_err() {
+                                            tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                        }
                                     }
                                     return;
                                 }
@@ -2914,12 +3013,14 @@ impl KvmEngine {
                             InputEvent::MouseWheel { dx, dy } => {
                                 let out_dx = if hr.profile.invert_scroll_x { -dx } else { dx };
                                 let out_dy = if hr.profile.invert_scroll_y { -dy } else { dy };
-                                let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                if hr.control_tx.try_send(ControlMessage::Input(
                                     InputEvent::MouseWheel {
                                         dx: out_dx,
                                         dy: out_dy,
                                     },
-                                ));
+                                )).is_err() {
+                                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                }
                                 return;
                             }
                             InputEvent::MouseButton {
@@ -2933,30 +3034,38 @@ impl KvmEngine {
                                     } else {
                                         KeyCode::ArrowRight
                                     };
-                                    let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                    if hr.control_tx.try_send(ControlMessage::Input(
                                         InputEvent::Key {
                                             code: KeyCode::ControlLeft,
                                             pressed: true,
                                         },
-                                    ));
-                                    let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                    )).is_err() {
+                                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                    }
+                                    if hr.control_tx.try_send(ControlMessage::Input(
                                         InputEvent::Key {
                                             code: arrow,
                                             pressed: true,
                                         },
-                                    ));
-                                    let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                    )).is_err() {
+                                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                    }
+                                    if hr.control_tx.try_send(ControlMessage::Input(
                                         InputEvent::Key {
                                             code: arrow,
                                             pressed: false,
                                         },
-                                    ));
-                                    let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                    )).is_err() {
+                                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                    }
+                                    if hr.control_tx.try_send(ControlMessage::Input(
                                         InputEvent::Key {
                                             code: KeyCode::ControlLeft,
                                             pressed: false,
                                         },
-                                    ));
+                                    )).is_err() {
+                                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                    }
                                 }
                                 return;
                             }
@@ -2967,12 +3076,14 @@ impl KvmEngine {
                                     hr.os,
                                     hr.key_mode,
                                 );
-                                let _ = hr.control_tx.try_send(ControlMessage::Input(
+                                if hr.control_tx.try_send(ControlMessage::Input(
                                     InputEvent::Key {
                                         code: final_code,
                                         pressed,
                                     },
-                                ));
+                                )).is_err() {
+                                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                }
                                 return;
                             }
                             InputEvent::MouseButton {
@@ -2991,7 +3102,9 @@ impl KvmEngine {
                                 {
                                     self.remote_left_down.store(pressed, Ordering::Release);
                                 }
-                                let _ = hr.control_tx.try_send(ControlMessage::Input(other));
+                                if hr.control_tx.try_send(ControlMessage::Input(other)).is_err() {
+                                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                }
                                 return;
                             }
                         }
@@ -3123,10 +3236,12 @@ impl KvmEngine {
                                         let prev = self.last_edge_probe_ms.load(Ordering::Relaxed);
                                         if now.saturating_sub(prev) >= 90 {
                                             self.last_edge_probe_ms.store(now, Ordering::Relaxed);
-                                            let _ = cur_tx.try_send(ControlMessage::EdgeDragProbe {
+                                            if cur_tx.try_send(ControlMessage::EdgeDragProbe {
                                                 edge: out_edge,
                                                 normalized_pos: norm_pos,
-                                            });
+                                            }).is_err() {
+                                                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                            }
                                         }
                                     } else if !in_switch_cooldown {
                                         let next_id = neighbor.device_id.clone();
@@ -3289,9 +3404,11 @@ impl KvmEngine {
                             self.remote_left_down.store(false, Ordering::Release);
                             if let Some((pid, pin_id)) = g.carrying_pin.take() {
                                 if let Some(peer) = g.peers.get(&pid) {
-                                    let _ = peer
+                                    if peer
                                         .control_tx
-                                        .try_send(ControlMessage::PinCarryDrop { pin_id });
+                                        .try_send(ControlMessage::PinCarryDrop { pin_id }).is_err() {
+                                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                    }
                                 }
                             }
                             return;
@@ -3345,9 +3462,13 @@ impl KvmEngine {
                                 target_label: None,
                                 target_kind: None,
                             });
-                            let _ = tx.try_send(ControlMessage::FileDragCancel { transfer_id });
+                            if tx.try_send(ControlMessage::FileDragCancel { transfer_id }).is_err() {
+                                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                            }
                         }
-                        let _ = tx.try_send(ControlMessage::Leave);
+                        if tx.try_send(ControlMessage::Leave).is_err() {
+                            tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                        }
                     }
                     if let Some((rx, ry, edge, norm_pos, local_name)) = return_local {
                         capture.exit_remote_mode(rx, ry);
@@ -3359,10 +3480,12 @@ impl KvmEngine {
                         });
                     }
                     if let Some((next_tx, edge, norm_pos)) = enter_next {
-                        let _ = next_tx.try_send(ControlMessage::Enter {
+                        if next_tx.try_send(ControlMessage::Enter {
                             edge,
                             normalized_pos: norm_pos,
-                        });
+                        }).is_err() {
+                            tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                        }
                     }
                     self.broadcast_topology_sync();
                     rt.spawn({
@@ -3382,10 +3505,14 @@ impl KvmEngine {
                                 .map(|u| u.send_mouse_rel(dx, dy))
                                 .unwrap_or(false);
                             if !sent_udp {
-                                let _ = tx.try_send(ControlMessage::Input(ev));
+                                if tx.try_send(ControlMessage::Input(ev)).is_err() {
+                                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                }
                             }
                         } else {
-                            let _ = tx.try_send(ControlMessage::Input(ev));
+                            if tx.try_send(ControlMessage::Input(ev)).is_err() {
+                                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                            }
                         }
                     }
                 }
@@ -3432,9 +3559,9 @@ impl KvmEngine {
             let _ = g.config.save();
         }
         self.refresh_beacon();
-        self.push_log("info", format!("启动被控模式，目标主控端: {host_addr}"));
+        self.push_log("client.started", "info", format!("启动被控模式，目标主控端: {host_addr}"));
         if !check_platform_diagnostics().inject_ready {
-            self.push_log(
+            self.push_log("permissions.missing",
                 "warn",
                 "缺少系统辅助功能/输入注入权限：软件更新后请在系统设置「隐私与安全性 -> 辅助功能」中移除并重新勾选 CrossLink KVM！",
             );
@@ -3448,6 +3575,8 @@ impl KvmEngine {
                     break;
                 }
 
+                let started = Instant::now();
+                tracing::debug!(target: "crosslink_audit", event = "handshake.connect");
                 let (client_id, client_screen, _) = eng.local_identity();
                 match connect_handshake(
                     &host_addr,
@@ -3461,6 +3590,8 @@ impl KvmEngine {
                     Ok(conn) => {
                         let host_name = conn.peer_identity.device_name.clone();
                         let host_id = conn.peer_identity.device_id.clone();
+                        tracing::info!(target: "crosslink_audit", event = "handshake.connected",
+                            peer = audit::id(&host_id), elapsed_ms = started.elapsed().as_millis() as u64);
                         let host_udp_addr = conn.peer_addr;
                         let udp_keys = conn.udp_keys;
 
@@ -3478,18 +3609,21 @@ impl KvmEngine {
                             udp_keys,
                             move |dx, dy| {
                                 if !udp_paused.load(Ordering::Relaxed) {
-                                    let _ = udp_inj.inject(InputEvent::MouseMoveRel { dx, dy }, false);
+                                    if udp_inj.inject(InputEvent::MouseMoveRel { dx, dy }, false).is_err() {
+                                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                                    }
                                 }
                             },
                             move || {
                                 let e = udp_eng_ready.clone();
                                 udp_rt.spawn(async move {
                                     e.inner.write().client_udp_active = true;
-                                    e.push_log("info", "已激活加密 UDP 超低延迟鼠标与音频快车道");
+                                    e.push_log("udp.active", "info", "已激活加密 UDP 超低延迟鼠标与音频快车道");
                                     e.emit_snapshot().await;
                                 });
                             },
                         )
+                        .inspect_err(|error| tracing::warn!(target: "crosslink_audit", event = "udp.fallback", error = %error))
                         .ok()
                         .map(Arc::new);
                         *eng.client_udp_handle.write() = udp_client.clone();
@@ -3507,15 +3641,19 @@ impl KvmEngine {
                                 .unwrap_or(false);
                             g.local_mac_address.clone()
                         };
-                        let _ = ctrl_tx.try_send(ControlMessage::PeerInfo {
+                        if ctrl_tx.try_send(ControlMessage::PeerInfo {
                             mac_address: local_mac,
                             audio_supported: is_audio_capture_supported(),
                             virtual_display_supported: is_virtual_display_supported(),
-                        });
+                        }).is_err() {
+                            tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                        }
                         let initial_inject_ready = check_platform_diagnostics().inject_ready;
-                        let _ = ctrl_tx.try_send(ControlMessage::PermissionStatus {
+                        if ctrl_tx.try_send(ControlMessage::PermissionStatus {
                             inject_ready: initial_inject_ready,
-                        });
+                        }).is_err() {
+                            tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                        }
                         // Live permission watcher: notifies Host within 2s as soon as macOS Accessibility is granted!
                         let perm_tx = ctrl_tx.clone();
                         let mut perm_stop = conn_stop_rx.clone();
@@ -3539,7 +3677,7 @@ impl KvmEngine {
                                 }
                             }
                         });
-                        eng.push_log("info", format!("已加密连接主控端: {host_name} ({host_addr})"));
+                        eng.push_log("host.connected", "info", format!("已加密连接主控端: {host_name} ({host_addr})"));
                         // Launch Client-side cross-screen file-drag watcher (enables Client -> Host dragging!).
                         {
                             let drag_eng = eng.clone();
@@ -3684,7 +3822,8 @@ impl KvmEngine {
                                                             ).await
                                                         }
                                                     };
-                                                    if res.is_err() {
+                                                    if let Err(error) = res {
+                                                        tracing::error!(target: "crosslink_audit", event = "bulk.send_failed", error = %error);
                                                         break;
                                                     }
                                                 }
@@ -3725,17 +3864,19 @@ impl KvmEngine {
                                                                     .await;
                                                             }
                                                             FileDropBehavior::SetClipboard => {
-                                                                eng_bulk.push_log(
+                                                                eng_bulk.push_log("files.received",
                                                                     "info",
                                                                     format!("已接收来自 {bulk_host_name} 的 {} 个文件", saved_paths.len()),
                                                                 );
                                                                 if !saved_paths.is_empty() {
-                                                                    let _ = eng_bulk.clipboard.write_remote_files(&saved_paths);
+                                                                    if let Err(error) = eng_bulk.clipboard.write_remote_files(&saved_paths) {
+                                                                        tracing::warn!(target: "crosslink_audit", event = "clipboard.files_failed", error = %error);
+                                                                    }
                                                                 }
                                                                 eng_bulk.emit_snapshot().await;
                                                             }
                                                             FileDropBehavior::SaveOnly => {
-                                                                eng_bulk.push_log(
+                                                                eng_bulk.push_log("files.received",
                                                                     "info",
                                                                     format!("已接收来自 {bulk_host_name} 的 {} 个文件", saved_paths.len()),
                                                                 );
@@ -3800,7 +3941,7 @@ impl KvmEngine {
                                                         carry_mode,
                                                         png_bytes,
                                                     }) => {
-                                                        eng_bulk.push_log(
+                                                        eng_bulk.push_log("pin.received",
                                                             "info",
                                                             format!(
                                                                 "收到来自 {} 的跨屏贴图（{}×{}）",
@@ -3822,14 +3963,17 @@ impl KvmEngine {
                                                             png_bytes,
                                                         });
                                                     }
-                                                    Err(_) => break,
+                                                    Err(error) => {
+                                                        tracing::warn!(target: "crosslink_audit", event = "bulk.receive_failed", error = %error);
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                                 Err(err) => {
-                                    eng_bulk.push_log(
+                                    eng_bulk.push_log("bulk.connect_failed",
                                         "warn",
                                         format!("文件传输通道连接失败: {err}"),
                                     );
@@ -3838,6 +3982,7 @@ impl KvmEngine {
                         });
 
                         // Control writer task
+                        let write_peer = host_id.clone();
                         let mut writer = conn.writer;
                         let mut w_stop = conn_stop_rx.clone();
                         tokio::spawn(async move {
@@ -3849,7 +3994,11 @@ impl KvmEngine {
                                     msg = ctrl_rx.recv() => {
                                         match msg {
                                             Some(m) => {
-                                                if writer.send(&m).await.is_err() { break; }
+                                                audit::control(&m, "send", &write_peer);
+                                                if let Err(error) = writer.send(&m).await {
+                                                    tracing::warn!(target: "crosslink_audit", event = "control.send_failed", error = %error);
+                                                    break;
+                                                }
                                             }
                                             None => break,
                                         }
@@ -3877,7 +4026,10 @@ impl KvmEngine {
                                                 &injector_arc,
                                             );
                                         }
-                                        Err(_) => break,
+                                        Err(error) => {
+                                            tracing::warn!(target: "crosslink_audit", event = "control.receive_failed", error = %error);
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -3910,7 +4062,9 @@ impl KvmEngine {
                             target_path: None,
                         });
                         let _ = conn_stop_tx.send(true);
-                        let _ = injector_arc.release_all();
+                        if injector_arc.release_all().is_err() {
+                            tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                        }
                         {
                             let mut g = eng.inner.write();
                             g.client_connected_host = None;
@@ -3925,7 +4079,7 @@ impl KvmEngine {
                                 g.client_status_message = "连接已断开，3 秒后重试...".to_string();
                             }
                         }
-                        eng.push_log("warn", "与主控端断开连接");
+                        eng.push_log("host.disconnected", "warn", "与主控端断开连接");
                         eng.emit_snapshot().await;
                     }
                     Err(err) => {
@@ -3936,7 +4090,7 @@ impl KvmEngine {
                             }
                             g.client_status_message = format!("连接失败: {err}（3 秒后重试）");
                         }
-                        eng.push_log("warn", format!("连接 {host_addr} 失败: {err}"));
+                        eng.push_log("client.retry", "warn", format!("连接 {host_addr} 失败: {err}"));
                         eng.emit_snapshot().await;
                     }
                 }
@@ -3963,15 +4117,20 @@ impl KvmEngine {
         reply_tx: &mpsc::Sender<ControlMessage>,
         injector: &Arc<Box<dyn crosslink_input::InputInjector>>,
     ) {
+        audit::control(&msg, "receive", host_id);
         match msg {
             ControlMessage::Input(ev) => {
                 if self.paused_atomic.load(Ordering::Relaxed) {
                     return;
                 }
-                let _ = injector.inject(ev, false);
+                if injector.inject(ev, false).is_err() {
+                    tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                }
             }
             ControlMessage::Ping { timestamp_ms } => {
-                let _ = reply_tx.try_send(ControlMessage::Pong { timestamp_ms });
+                if reply_tx.try_send(ControlMessage::Pong { timestamp_ms }).is_err() {
+                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                }
             }
             ControlMessage::Enter {
                 edge,
@@ -3980,7 +4139,9 @@ impl KvmEngine {
                 if self.paused_atomic.load(Ordering::Relaxed) {
                     return;
                 }
-                let _ = injector.warp_to_edge(edge, normalized_pos);
+                if injector.warp_to_edge(edge, normalized_pos).is_err() {
+                    tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                }
                 let local_name = {
                     let mut g = self.inner.write();
                     g.client_is_focused = true;
@@ -4009,7 +4170,9 @@ impl KvmEngine {
                 });
             }
             ControlMessage::Leave => {
-                let _ = injector.release_all();
+                if injector.release_all().is_err() {
+                    tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                }
                 self.inner.write().client_is_focused = false;
                 let eng = self.clone();
                 tokio::spawn(async move {
@@ -4062,7 +4225,9 @@ impl KvmEngine {
                 }
                 // Register incoming drag & warp cursor synchronously BEFORE spawning blocking target probe,
                 // guaranteeing ordering even if FileDragDrop arrives a few milliseconds later.
-                let _ = injector.warp_to_edge(edge, normalized_pos);
+                if injector.warp_to_edge(edge, normalized_pos).is_err() {
+                    tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                }
                 let file_count = files.len() as u32;
                 let names = files
                     .iter()
@@ -4115,12 +4280,14 @@ impl KvmEngine {
                             }
                         }
                     }
-                    let _ = rtx.try_send(ControlMessage::FileDragTargetUpdate {
+                    if rtx.try_send(ControlMessage::FileDragTargetUpdate {
                         transfer_id: transfer_id.clone(),
                         target: initial_target,
-                    });
+                    }).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
                     eng.spawn_incoming_drag_tracker(transfer_id, rtx, false);
-                    eng.push_log(
+                    eng.push_log("drag.incoming",
                         "info",
                         format!("正在跨屏拖入 {file_count} 个文件（{summary}），松开鼠标即可放入目标位置"),
                     );
@@ -4182,13 +4349,15 @@ impl KvmEngine {
                 let entries = self.inner.read().pending_offers.get(&transfer_id).cloned();
                 let bulk_tx = self.inner.read().client_bulk_tx.clone();
                 if let (Some(entries), Some(tx)) = (entries, bulk_tx) {
-                    let _ = tx
+                    if let Err(error) = tx
                         .send(BulkSendJob::Files {
                             transfer_id,
                             entries,
                             drop_behavior: FileDropBehavior::SetClipboard,
                         })
-                        .await;
+                        .await {
+                        tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                    }
                 }
             }
             ControlMessage::PeerInfo { mac_address, .. } => {
@@ -4213,8 +4382,10 @@ impl KvmEngine {
                 }
             }
             ControlMessage::LockScreen => {
-                self.push_log("warn", format!("收到主控端 {host_name} 的联动锁屏指令，立即锁屏"));
-                let _ = lock_workstation();
+                self.push_log("lock.received", "warn", format!("收到主控端 {host_name} 的联动锁屏指令，立即锁屏"));
+                if let Err(error) = lock_workstation() {
+                    tracing::warn!(target: "crosslink_audit", event = "lock.failed", error = %error);
+                }
             }
             ControlMessage::HandoffOpen {
                 kind,
@@ -4252,7 +4423,11 @@ impl KvmEngine {
                     if let Some(udp_arc) = udp_opt {
                         let res = tokio::task::spawn_blocking(move || {
                             AudioLoopbackCapture::start(move |sr, ch, pcm| {
-                                let _ = udp_arc.send_audio_pcm(sr, ch, pcm);
+                                if udp_arc.send_audio_pcm(sr, ch, pcm) {
+                                    tracing::trace!(target: "crosslink_count", audio_sent = 1u64);
+                                } else {
+                                    tracing::trace!(target: "crosslink_count", audio_dropped = 1u64);
+                                }
                             })
                         })
                         .await;
@@ -4260,22 +4435,22 @@ impl KvmEngine {
                             Ok(Ok(cap)) => {
                                 let src = cap.source_name().to_string();
                                 *self.audio_capture.write() = Some(cap);
-                                self.push_log(
+                                self.push_log("audio.capture_started",
                                     "info",
                                     format!("已开启局域网音频回传至 {host_name}（采集源: {src}）"),
                                 );
                             }
                             Ok(Err(err)) => {
-                                self.push_log("warn", format!("开启本机音频回传失败: {err}"));
+                                self.push_log("audio.capture_failed", "warn", format!("开启本机音频回传失败: {err}"));
                             }
                             Err(err) => {
-                                self.push_log("warn", format!("启动音频回传任务异常: {err}"));
+                                self.push_log("audio.task_failed", "warn", format!("启动音频回传任务异常: {err}"));
                             }
                         }
                     }
                 } else if let Some(cap) = self.audio_capture.write().take() {
                     cap.stop();
-                    self.push_log("info", "已关闭局域网音频回传");
+                    self.push_log("audio.stopped", "info", "已关闭局域网音频回传");
                 }
                 self.emit_snapshot().await;
             }
@@ -4298,24 +4473,26 @@ impl KvmEngine {
                             quality,
                             move || btx_gate.capacity() >= 28,
                             move |frame| {
-                                let _ = btx.try_send(BulkSendJob::ScreenFrame {
+                                if btx.try_send(BulkSendJob::ScreenFrame {
                                     device_id: local_id.clone(),
                                     monitor_index: frame.monitor_index,
                                     width: frame.width,
                                     height: frame.height,
                                     quality,
                                     jpeg_bytes: frame.jpeg_bytes,
-                                });
+                                }).is_err() {
+                                    tracing::trace!(target: "crosslink_count", frame_dropped = 1u64);
+                                }
                             },
                         );
                         *self.screen_streamer.write() = Some(streamer);
-                        self.push_log(
+                        self.push_log("preview.started",
                             "info",
                             format!("已开始向 {host_name} 推送实时屏幕缩略画面 ({quality:?})"),
                         );
                     }
                 } else {
-                    self.push_log("info", "已停止实时屏幕画面推送");
+                    self.push_log("preview.stopped", "info", "已停止实时屏幕画面推送");
                 }
             }
             ControlMessage::SidecarControl {
@@ -4330,13 +4507,13 @@ impl KvmEngine {
                         width,
                         height,
                     });
-                    self.push_log(
+                    self.push_log("sidecar.viewer_open",
                         "info",
                         format!("主控端 {host_name} 已开启 Sidecar 借屏扩展模式（{width}×{height}）"),
                     );
                 } else {
                     self.emit_ui_action(UiActionEvent::CloseSidecar);
-                    self.push_log("info", "已关闭 Sidecar 借屏扩展显示");
+                    self.push_log("sidecar.viewer_close", "info", "已关闭 Sidecar 借屏扩展显示");
                 }
             }
             _ => {}
@@ -4378,6 +4555,9 @@ impl KvmEngine {
             let mut g = self.inner.write();
             if let Some(ref mut d) = g.outgoing_file_drag {
                 if d.transfer_id == transfer_id {
+                    if d.target_kind != Some(target.kind) {
+                        tracing::debug!(target: "crosslink_audit", event = "drag.target", transfer = audit::id(&transfer_id), target_kind = ?target.kind);
+                    }
                     d.target_kind = Some(target.kind);
                     d.target_label = Some(target.display_label.clone());
                     let pct = if d.total_bytes > 0 {
@@ -4470,7 +4650,7 @@ impl KvmEngine {
             destination_path,
             target_kind,
         });
-        self.push_log(
+        self.push_log("drag.confirmed",
             if success { "info" } else { "warn" },
             format!("{title}: {subtitle}"),
         );
@@ -4566,19 +4746,21 @@ impl KvmEngine {
             target_label: None,
             target_kind: None,
         });
-        self.push_log(
+        self.push_log("drag.started",
             "info",
             format!("跨屏拖拽开始: 正在向 {target_name} 拖入 {file_count} 个文件 ({summary})"),
         );
 
         if let Some(btx) = bulk_tx {
-            let _ = btx
+            if let Err(error) = btx
                 .send(BulkSendJob::Files {
                     transfer_id,
                     entries,
                     drop_behavior: FileDropBehavior::CrossScreenDrop,
                 })
-                .await;
+                .await {
+                tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+            }
         }
         self.emit_snapshot().await;
     }
@@ -4671,7 +4853,9 @@ impl KvmEngine {
             self.remote_left_down.store(false, Ordering::Release);
             self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
             self.bump_hot_version();
-            let _ = reply_tx.try_send(ControlMessage::Leave);
+            if reply_tx.try_send(ControlMessage::Leave).is_err() {
+                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+            }
             if let Some(cap) = cap_opt {
                 cap.exit_remote_mode(rx, ry);
             }
@@ -4702,12 +4886,14 @@ impl KvmEngine {
                     }
                 }
             }
-            let _ = rtx.try_send(ControlMessage::FileDragTargetUpdate {
+            if rtx.try_send(ControlMessage::FileDragTargetUpdate {
                 transfer_id: transfer_id.clone(),
                 target: initial_target,
-            });
+            }).is_err() {
+                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+            }
             eng.spawn_incoming_drag_tracker(transfer_id, rtx, watch_local_lbutton);
-            eng.push_log(
+            eng.push_log("drag.incoming",
                 "info",
                 format!("正在从对端跨屏拖入 {file_count} 个文件（{summary}），松开鼠标即可放入目标位置"),
             );
@@ -4772,7 +4958,7 @@ impl KvmEngine {
             )
             .await;
         } else {
-            self.push_log("info", "已松开鼠标，等待文件传输完成后自动写入目标位置...");
+            self.push_log("drag.waiting", "info", "已松开鼠标，等待文件传输完成后自动写入目标位置...");
             self.emit_snapshot().await;
         }
     }
@@ -4805,7 +4991,7 @@ impl KvmEngine {
                 target_label: String::new(),
                 target_path: None,
             });
-            self.push_log("info", "已取消跨屏文件拖拽");
+            self.push_log("drag.cancelled", "info", "已取消跨屏文件拖拽");
             self.emit_snapshot().await;
         }
     }
@@ -4924,10 +5110,12 @@ impl KvmEngine {
                             }
                             if last_sent_target.as_ref() != Some(&probed) {
                                 last_sent_target = Some(probed.clone());
-                                let _ = reply_tx.try_send(ControlMessage::FileDragTargetUpdate {
+                                if reply_tx.try_send(ControlMessage::FileDragTargetUpdate {
                                     transfer_id: transfer_id.clone(),
                                     target: probed,
-                                });
+                                }).is_err() {
+                                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                }
                             }
                         }
                     }
@@ -5001,9 +5189,11 @@ impl KvmEngine {
             } else {
                 // Fallback: if drag metadata already cleared, still put onto clipboard safely.
                 if !saved_paths.is_empty() {
-                    let _ = self.clipboard.write_remote_files(&saved_paths);
+                    if let Err(error) = self.clipboard.write_remote_files(&saved_paths) {
+                        tracing::warn!(target: "crosslink_audit", event = "clipboard.files_failed", error = %error);
+                    }
                 }
-                self.push_log(
+                self.push_log("drag.received",
                     "info",
                     format!("已接收跨屏拖入的 {} 个文件（已存入接收目录与剪贴板）", saved_paths.len()),
                 );
@@ -5047,6 +5237,7 @@ impl KvmEngine {
         reply_tx: Option<mpsc::Sender<ControlMessage>>,
         injector: Option<Arc<Box<dyn InputInjector>>>,
     ) {
+        tracing::info!(target: "crosslink_audit", event = "drag.deliver", transfer = audit::id(&transfer_id), file_count, target_kind = ?target.kind);
         // Dismiss the live cursor ghost immediately before firing the completion ripple/toast.
         self.emit_overlay(OverlayEffectEvent::DragCursor {
             visible: false,
@@ -5105,7 +5296,9 @@ impl KvmEngine {
                         }
                         if !placed_paths.is_empty() {
                             // Also mirror final landed paths onto OS clipboard as convenient backup.
-                            let _ = cb.write_remote_files(&placed_paths);
+                            if let Err(error) = cb.write_remote_files(&placed_paths) {
+                                tracing::warn!(target: "crosslink_audit", event = "clipboard.files_failed", error = %error);
+                            }
                             let short_dir = shorten_display_path(&target_dir);
                             let (title, log_prefix) = if target.kind == DropTargetKind::Desktop {
                                 ("✓ 跨屏拖放成功 · 已放入桌面".to_string(), "已直接放入桌面")
@@ -5135,7 +5328,9 @@ impl KvmEngine {
                             };
                         } else if let Some(err) = first_err {
                             // Target directory was not writable (e.g. /System or C:\Windows) -> safe fallback!
-                            let _ = cb.write_remote_files(&top_paths);
+                            if let Err(error) = cb.write_remote_files(&top_paths) {
+                                tracing::warn!(target: "crosslink_audit", event = "clipboard.files_failed", error = %error);
+                            }
                             let short_recv = shorten_display_path(&dest_dir_clone);
                             let note = format!("目标目录无写入权限（{err}），已安全保存至 {short_recv} 并复制到剪贴板");
                             return DeliveryOutcome {
@@ -5167,35 +5362,43 @@ impl KvmEngine {
                     } else {
                         KeyCode::ControlLeft
                     };
-                    let _ = inj.inject(
+                    if inj.inject(
                         InputEvent::Key {
                             code: mod_key,
                             pressed: true,
                         },
                         false,
-                    );
-                    let _ = inj.inject(
+                    ).is_err() {
+                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                    }
+                    if inj.inject(
                         InputEvent::Key {
                             code: KeyCode::KeyV,
                             pressed: true,
                         },
                         false,
-                    );
+                    ).is_err() {
+                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                    }
                     std::thread::sleep(Duration::from_millis(24));
-                    let _ = inj.inject(
+                    if inj.inject(
                         InputEvent::Key {
                             code: KeyCode::KeyV,
                             pressed: false,
                         },
                         false,
-                    );
-                    let _ = inj.inject(
+                    ).is_err() {
+                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                    }
+                    if inj.inject(
                         InputEvent::Key {
                             code: mod_key,
                             pressed: false,
                         },
                         false,
-                    );
+                    ).is_err() {
+                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                    }
                 }
 
                 let app_label = if target.display_label.is_empty() {
@@ -5267,7 +5470,7 @@ impl KvmEngine {
                     target_kind: res.target_kind,
                 });
                 if let Some(tx) = reply_tx {
-                    let _ = tx.try_send(ControlMessage::FileDragResult {
+                    if tx.try_send(ControlMessage::FileDragResult {
                         transfer_id,
                         success: res.success,
                         file_count: display_count,
@@ -5276,12 +5479,14 @@ impl KvmEngine {
                         destination_label: res.destination_label,
                         destination_path: res.destination_path,
                         note: res.note,
-                    });
+                    }).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
                 }
-                self.push_log(if res.success { "info" } else { "warn" }, res.log_msg);
+                self.push_log("drag.delivered", if res.success { "info" } else { "warn" }, res.log_msg);
             }
             Err(err) => {
-                self.push_log("warn", format!("跨屏拖放任务异常: {err}"));
+                self.push_log("drag.task_failed", "warn", format!("跨屏拖放任务异常: {err}"));
             }
         }
         self.emit_snapshot().await;
@@ -5298,14 +5503,16 @@ impl KvmEngine {
         let cfg = self.inner.read().config.clone();
         match payload {
             ClipboardPayload::Text(text) => {
+                tracing::debug!(target: "crosslink_audit", event = "clipboard.incoming", kind = "text", bytes = text.len());
                 if !cfg.clipboard_sync_text {
                     return;
                 }
                 let size_bytes = text.len() as u64;
                 let preview: String = text.chars().take(80).collect();
                 if let Err(err) = self.clipboard.write_remote_text(&text, content_hash) {
-                    self.push_log("warn", format!("写入剪贴板文本失败: {err}"));
+                    self.push_log("clipboard.text_failed", "warn", format!("写入剪贴板文本失败: {err}"));
                 } else {
+                    tracing::info!(target: "crosslink_audit", event = "clipboard.applied", kind = "text", peer = audit::id(sender_id), bytes = size_bytes);
                     let ts = now_hms();
                     self.inner.write().vault.record_text(
                         ts.clone(),
@@ -5330,6 +5537,7 @@ impl KvmEngine {
                 height,
                 data,
             } => {
+                tracing::debug!(target: "crosslink_audit", event = "clipboard.incoming", kind = "image", width, height, bytes = data.len());
                 if !cfg.clipboard_sync_image {
                     return;
                 }
@@ -5348,6 +5556,7 @@ impl KvmEngine {
                 .await;
                 match write_res {
                     Ok((Ok(()), thumb)) => {
+                        tracing::info!(target: "crosslink_audit", event = "clipboard.applied", kind = "image", peer = audit::id(sender_id), bytes = size_bytes);
                         let ts = now_hms();
                         let disk_job = {
                             let mut g = self.inner.write();
@@ -5379,10 +5588,10 @@ impl KvmEngine {
                         self.emit_snapshot().await;
                     }
                     Ok((Err(err), _)) => {
-                        self.push_log("warn", format!("写入剪贴板图片失败: {err}"));
+                        self.push_log("clipboard.image_failed", "warn", format!("写入剪贴板图片失败: {err}"));
                     }
                     Err(err) => {
-                        self.push_log("warn", format!("图片剪贴板处理任务异常: {err}"));
+                        self.push_log("clipboard.task_failed", "warn", format!("图片剪贴板处理任务异常: {err}"));
                     }
                 }
             }
@@ -5391,6 +5600,7 @@ impl KvmEngine {
                 files,
                 total_bytes,
             } => {
+                tracing::debug!(target: "crosslink_audit", event = "clipboard.incoming", kind = "files", transfer = audit::id(&transfer_id), bytes = total_bytes, files = files.len());
                 if !cfg.clipboard_sync_files {
                     return;
                 }
@@ -5485,6 +5695,7 @@ impl KvmEngine {
             let ts = now_hms();
             match &item {
                 LocalClipboardItem::Text { text, hash } => {
+                    tracing::debug!(target: "crosslink_audit", event = "clipboard.local", kind = "text", bytes = text.len());
                     engine.inner.write().vault.record_text(
                         ts.clone(),
                         local_label.clone(),
@@ -5498,6 +5709,7 @@ impl KvmEngine {
                     png_bytes,
                     hash,
                 } => {
+                    tracing::debug!(target: "crosslink_audit", event = "clipboard.local", kind = "image", bytes = png_bytes.len());
                     // Generate compact JPEG thumbnail BEFORE acquiring inner write lock!
                     let thumb = make_png_thumbnail_data_url(png_bytes);
                     let disk_job = {
@@ -5520,6 +5732,7 @@ impl KvmEngine {
                     }
                 }
                 LocalClipboardItem::Files { paths, hash } => {
+                    tracing::debug!(target: "crosslink_audit", event = "clipboard.local", kind = "files", files = paths.len());
                     let path_strs: Vec<String> = paths
                         .iter()
                         .map(|p| p.to_string_lossy().to_string())
@@ -5570,7 +5783,7 @@ impl KvmEngine {
                     for (btx, ctx) in ctrl_targets {
                         if offload {
                             if let Some(tx) = btx {
-                                let _ = tx
+                                if let Err(error) = tx
                                     .send(BulkSendJob::ClipboardImage {
                                         origin_device_id: local_id.clone(),
                                         content_hash: hash,
@@ -5578,11 +5791,13 @@ impl KvmEngine {
                                         height,
                                         png_bytes: png_bytes.clone(),
                                     })
-                                    .await;
+                                    .await {
+                                    tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                                }
                                 continue;
                             }
                         }
-                        let _ = ctx
+                        if let Err(error) = ctx
                             .send(ControlMessage::ClipboardSync {
                                 seq,
                                 origin_device_id: local_id.clone(),
@@ -5593,7 +5808,9 @@ impl KvmEngine {
                                     data: png_bytes.clone(),
                                 },
                             })
-                            .await;
+                            .await {
+                            tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                        }
                     }
                     eng_emit.emit_snapshot().await;
                 });
@@ -5671,7 +5888,9 @@ impl KvmEngine {
             let eng_emit = engine.clone();
             rt.spawn(async move {
                 for (_, tx) in ctrl_targets {
-                    let _ = tx.send(msg.clone()).await;
+                    if let Err(error) = tx.send(msg.clone()).await {
+                        tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                    }
                 }
                 eng_emit.emit_snapshot().await;
             });
@@ -5723,6 +5942,8 @@ impl KvmEngine {
                     d.transferred_bytes = progress.transferred_bytes;
                 }
             }
+            let previous = g.transfers.get(&progress.transfer_id);
+            audit::progress(previous, &progress);
             if !g.transfers.contains_key(&progress.transfer_id) {
                 g.transfer_order.push_back(progress.transfer_id.clone());
             }
@@ -5830,7 +6051,7 @@ impl KvmEngine {
             .await
             .map_err(|_| "文件发送队列已关闭".to_string())?;
 
-        self.push_log(
+        self.push_log("files.sending",
             "info",
             format!("开始向 {peer_name} 发送 {total_files} 个文件"),
         );
@@ -5872,9 +6093,9 @@ impl KvmEngine {
                 let _ = tx.send(ControlMessage::Input(InputEvent::ReleaseAll)).await;
                 let _ = tx.send(ControlMessage::Leave).await;
             }
-            self.push_log("info", "已暂停键鼠与剪贴板共享");
+            self.push_log("session.pause", "info", "已暂停键鼠与剪贴板共享");
         } else {
-            self.push_log("info", "已恢复键鼠与剪贴板共享");
+            self.push_log("session.resume", "info", "已恢复键鼠与剪贴板共享");
         }
         self.emit_snapshot().await;
     }
@@ -5909,7 +6130,7 @@ impl KvmEngine {
             let _ = tx.send(ControlMessage::Input(InputEvent::ReleaseAll)).await;
             let _ = tx.send(ControlMessage::Leave).await;
         }
-        self.push_log("info", "已手动将焦点释放回本机");
+        self.push_log("focus.local", "info", "已手动将焦点释放回本机");
         self.broadcast_topology_sync();
         self.emit_snapshot().await;
     }
@@ -5919,6 +6140,7 @@ impl KvmEngine {
         device_id: String,
         pos: GridPos,
     ) -> Result<(), String> {
+        tracing::info!(target: "crosslink_audit", event = "topology.request", peer = audit::id(&device_id), x = pos.x, y = pos.y);
         let role = self.inner.read().role;
         if role == DeviceRole::Client {
             let tx = self
@@ -5953,7 +6175,7 @@ impl KvmEngine {
         self.bump_hot_version();
         self.sync_connected_edges();
         self.broadcast_topology_sync();
-        self.push_log("info", format!("已调整屏幕拓扑位置至 ({}, {})", pos.x, pos.y));
+        self.push_log("topology.moved", "info", format!("已调整屏幕拓扑位置至 ({}, {})", pos.x, pos.y));
         self.emit_snapshot().await;
         Ok(())
     }
@@ -5982,6 +6204,7 @@ impl KvmEngine {
             new_cfg
                 .save()
                 .map_err(|e| format!("保存配置失败: {e}"))?;
+            audit::settings(&g.config, &new_cfg);
             g.config = new_cfg.clone();
         }
         self.bump_hot_version();
@@ -6018,7 +6241,7 @@ impl KvmEngine {
             g.config.pin = pin.clone();
             let _ = g.config.save();
         }
-        self.push_log("info", "已重新生成 6 位配对 PIN 码");
+        self.push_log("pairing.pin_changed", "info", "已重新生成 6 位配对 PIN 码");
         self.emit_snapshot().await;
         pin
     }
@@ -6038,6 +6261,9 @@ impl KvmEngine {
         profile.audio_volume = profile.audio_volume.clamp(0.0, 1.5);
         {
             let mut g = self.inner.write();
+            tracing::info!(target: "crosslink_audit", event = "profile.update", peer = audit::id(&device_id),
+                sensitivity = profile.sensitivity, volume = profile.audio_volume, muted = profile.audio_muted,
+                invert_x = profile.invert_scroll_x, invert_y = profile.invert_scroll_y, spaces = profile.side_buttons_as_spaces);
             g.config
                 .peer_profiles
                 .insert(device_id.clone(), profile.clone());
@@ -6108,19 +6334,21 @@ impl KvmEngine {
                     mixer_arc.set_peer_gain(id, prof.audio_volume, prof.audio_muted);
                 }
                 *self.audio_mixer.write() = Some(mixer_arc);
-                self.push_log(
+                self.push_log("audio.mixer_started",
                     "info",
                     format!("已开启局域网音频聚合桥接（混音输出设备: {dev_name}）"),
                 );
             }
         } else if let Some(m) = self.audio_mixer.write().take() {
             m.stop();
-            self.push_log("info", "已关闭局域网音频聚合桥接");
+            self.push_log("audio.mixer_stopped", "info", "已关闭局域网音频聚合桥接");
         }
 
         if role == DeviceRole::Host {
             for (_, _, tx, _) in peers_ctrl {
-                let _ = tx.try_send(ControlMessage::AudioControl { enabled });
+                if tx.try_send(ControlMessage::AudioControl { enabled }).is_err() {
+                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                }
             }
         }
         self.emit_snapshot().await;
@@ -6137,11 +6365,16 @@ impl KvmEngine {
                 DeviceRole::Stopped => Vec::new(),
             }
         };
-        let count = senders.len();
+        let mut count = 0usize;
         for tx in senders {
-            let _ = tx.send(ControlMessage::LockScreen).await;
+            if let Err(error) = tx.send(ControlMessage::LockScreen).await {
+                tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+            } else {
+                count += 1;
+            }
         }
-        self.push_log(
+        tracing::info!(target: "crosslink_audit", event = "lock.queued", count);
+        self.push_log("lock.broadcast",
             "info",
             format!("已向 {count} 台联机设备广播联动锁屏指令，即将锁定本机"),
         );
@@ -6158,7 +6391,7 @@ impl KvmEngine {
     ) -> Result<(), String> {
         send_wol_magic_packet(&mac_address, ip.as_deref())
             .map_err(|e| format!("唤醒失败: {e}"))?;
-        self.push_log(
+        self.push_log("wol.sent",
             "info",
             format!("已发送 Wake-on-LAN 魔术包唤醒设备 ({mac_address})"),
         );
@@ -6244,6 +6477,7 @@ impl KvmEngine {
         };
 
         let preview: String = content.chars().take(72).collect();
+        let content_bytes = content.len();
         target_tx
             .send(ControlMessage::HandoffOpen {
                 kind,
@@ -6253,10 +6487,10 @@ impl KvmEngine {
             .await
             .map_err(|_| "发送 Handoff 失败".to_string())?;
 
-        let msg = format!("已将当前上下文瞬移至 {target_name}: {preview}");
-        self.push_log("info", &msg);
+        let msg = format!("已将当前上下文瞬移至 {target_name}（{content_bytes} 字节）");
+        self.push_log("handoff.sent", "info", &msg);
         self.emit_snapshot().await;
-        Ok(msg)
+        Ok(format!("已将当前上下文瞬移至 {target_name}: {preview}"))
     }
 
     async fn handle_incoming_handoff(
@@ -6275,9 +6509,9 @@ impl KvmEngine {
                 .await;
                 match res {
                     Ok(Ok(())) => {
-                        self.push_log(
+                        self.push_log("handoff.opened",
                             "info",
-                            format!("Handoff：已从 {from_device} 接力打开网页 {preview}"),
+                            format!("Handoff：已从 {from_device} 接力打开网页"),
                         );
                         self.emit_overlay(OverlayEffectEvent::HandoffToast {
                             from_device,
@@ -6286,23 +6520,23 @@ impl KvmEngine {
                         });
                     }
                     _ => {
-                        self.push_log("warn", format!("Handoff 打开网页失败: {preview}"));
+                        self.push_log("handoff.open_failed", "warn", "Handoff 打开网页失败");
                     }
                 }
             }
             HandoffKind::Text => {
                 let hash = crosslink_clipboard::sha256_bytes(content.as_bytes());
-                let _ = self.clipboard.write_remote_text(&content, hash);
+                let written = self.clipboard.write_remote_text(&content, hash);
                 self.inner.write().vault.record_text(
                     now_hms(),
                     format!("{from_device} (Handoff)"),
                     content,
                     hash,
                 );
-                self.push_log(
-                    "info",
-                    format!("Handoff：已接收来自 {from_device} 的文本并写入剪贴板"),
-                );
+                match written {
+                    Ok(()) => self.push_log("handoff.text", "info", format!("Handoff：已接收来自 {from_device} 的文本并写入剪贴板")),
+                    Err(error) => self.push_log("handoff.write_failed", "warn", format!("Handoff 写入剪贴板失败: {error}")),
+                }
                 self.emit_overlay(OverlayEffectEvent::HandoffToast {
                     from_device,
                     kind: "text".into(),
@@ -6338,12 +6572,14 @@ impl KvmEngine {
         };
 
         if let Some((tx, nx, ny)) = remote_target {
-            let _ = tx
+            if let Err(error) = tx
                 .send(ControlMessage::SonarPing {
                     norm_x: nx,
                     norm_y: ny,
                 })
-                .await;
+                .await {
+                tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+            }
         } else {
             let (cx, cy) = get_cursor_position();
             let (screen, label) = {
@@ -6377,6 +6613,7 @@ impl KvmEngine {
             .cloned()
             .ok_or_else(|| "剪贴板条目不存在".to_string())?;
 
+        tracing::info!(target: "crosslink_audit", event = "vault.paste", kind = ?item.kind, auto_paste);
         match item.kind {
             ClipboardEntryKind::Text => {
                 if let Some(ref text) = item.full_text {
@@ -6429,35 +6666,43 @@ impl KvmEngine {
                     } else {
                         KeyCode::ControlLeft
                     };
-                    let _ = inj.inject(
+                    if inj.inject(
                         InputEvent::Key {
                             code: mod_key,
                             pressed: true,
                         },
                         false,
-                    );
-                    let _ = inj.inject(
+                    ).is_err() {
+                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                    }
+                    if inj.inject(
                         InputEvent::Key {
                             code: KeyCode::KeyV,
                             pressed: true,
                         },
                         false,
-                    );
+                    ).is_err() {
+                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                    }
                     std::thread::sleep(Duration::from_millis(20));
-                    let _ = inj.inject(
+                    if inj.inject(
                         InputEvent::Key {
                             code: KeyCode::KeyV,
                             pressed: false,
                         },
                         false,
-                    );
-                    let _ = inj.inject(
+                    ).is_err() {
+                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                    }
+                    if inj.inject(
                         InputEvent::Key {
                             code: mod_key,
                             pressed: false,
                         },
                         false,
-                    );
+                    ).is_err() {
+                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                    }
                 });
             }
         }
@@ -6483,17 +6728,21 @@ impl KvmEngine {
             payload: ClipboardPayload::Text(text),
         };
         for tx in senders {
-            let _ = tx.send(msg.clone()).await;
+            if let Err(error) = tx.send(msg.clone()).await {
+                tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+            }
         }
     }
 
     pub async fn toggle_vault_pin(self: &Arc<Self>, item_id: String) {
-        self.inner.write().vault.toggle_pin(&item_id);
+        let changed = self.inner.write().vault.toggle_pin(&item_id);
+        tracing::info!(target: "crosslink_audit", event = "vault.toggle_pin", changed);
         self.emit_snapshot().await;
     }
 
     pub async fn delete_vault_item(self: &Arc<Self>, item_id: String) {
-        self.inner.write().vault.delete(&item_id);
+        let changed = self.inner.write().vault.delete(&item_id);
+        tracing::info!(target: "crosslink_audit", event = "vault.delete", changed);
         self.emit_snapshot().await;
     }
 
@@ -6545,13 +6794,15 @@ impl KvmEngine {
             g.peers.values().map(|p| p.control_tx.clone()).collect()
         };
         for tx in senders {
-            let _ = tx.try_send(ControlMessage::ScreenStreamControl {
+            if tx.try_send(ControlMessage::ScreenStreamControl {
                 enabled,
                 quality: StreamQuality::OledThumb,
                 monitor_index: Some(0),
-            });
+            }).is_err() {
+                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+            }
         }
-        self.push_log(
+        self.push_log("preview.changed",
             "info",
             if enabled {
                 "已开启拓扑仪实时副屏缩略预览 (Live OLED Peek)"
@@ -6624,14 +6875,16 @@ impl KvmEngine {
             StreamQuality::SidecarHd,
             move || bulk_gate.capacity() >= 28,
             move |frame| {
-                let _ = bulk_tx.try_send(BulkSendJob::ScreenFrame {
+                if bulk_tx.try_send(BulkSendJob::ScreenFrame {
                     device_id: local_id.clone(),
                     monitor_index: frame.monitor_index,
                     width: frame.width,
                     height: frame.height,
                     quality: StreamQuality::SidecarHd,
                     jpeg_bytes: frame.jpeg_bytes,
-                });
+                }).is_err() {
+                    tracing::trace!(target: "crosslink_count", frame_dropped = 1u64);
+                }
             },
         );
         *self.sidecar_streamer.write() = Some(streamer);
@@ -6657,7 +6910,7 @@ impl KvmEngine {
         } else {
             format!("已开启 Cross-OS Sidecar 借屏串流 → {peer_name}（主屏镜像 {actual_w}×{actual_h}；如需独立扩展屏请在系统接入副屏或虚拟显示器）")
         };
-        self.push_log("info", &msg);
+        self.push_log("sidecar.started", "info", &msg);
         self.emit_snapshot().await;
         Ok(msg)
     }
@@ -6684,7 +6937,7 @@ impl KvmEngine {
                     fps: 0,
                 })
                 .await;
-            self.push_log("info", "已关闭 Cross-OS Sidecar 借屏扩展模式");
+            self.push_log("sidecar.stopped", "info", "已关闭 Cross-OS Sidecar 借屏扩展模式");
         }
         self.emit_snapshot().await;
     }
@@ -6692,11 +6945,13 @@ impl KvmEngine {
     /// Client-side helper: forward pointer/keyboard interactions inside the Sidecar window to Host.
     pub async fn send_sidecar_input(&self, monitor_index: u32, event: InputEvent) {
         if let Some(tx) = self.inner.read().client_control_tx.clone() {
-            let _ = tx
+            if tx
                 .try_send(ControlMessage::SidecarInput {
                     monitor_index,
                     event,
-                });
+                }).is_err() {
+                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+            }
         }
     }
 
@@ -6789,6 +7044,7 @@ impl KvmEngine {
         let now = now_epoch_ms();
         let prev = self.last_snip_trigger_ms.load(Ordering::Acquire);
         if now.saturating_sub(prev) < 250 {
+            tracing::debug!(target: "crosslink_audit", event = "snip.debounced");
             return;
         }
         self.last_snip_trigger_ms.store(now, Ordering::Release);
@@ -6813,8 +7069,11 @@ impl KvmEngine {
         };
 
         if let Some((tx, peer_name)) = remote_tx {
-            let _ = tx.send(ControlMessage::SnipStart).await;
-            self.push_log("info", format!("已在对端 {peer_name} 唤起自由截图"));
+            if let Err(error) = tx.send(ControlMessage::SnipStart).await {
+                tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                return;
+            }
+            self.push_log("snip.remote", "info", format!("已向对端 {peer_name} 发送截图请求"));
         } else {
             self.emit_ui_action(UiActionEvent::OpenSnip);
         }
@@ -6824,9 +7083,11 @@ impl KvmEngine {
         let mut g = self.inner.write();
         if let Some((pid, pin_id)) = g.carrying_pin.take() {
             if let Some(peer) = g.peers.get(&pid) {
-                let _ = peer
+                if peer
                     .control_tx
-                    .try_send(ControlMessage::PinCarryDrop { pin_id });
+                    .try_send(ControlMessage::PinCarryDrop { pin_id }).is_err() {
+                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                }
             }
         }
     }
@@ -6903,12 +7164,16 @@ impl KvmEngine {
                 self.carrying_pin_active.store(true, Ordering::Release);
                 self.bump_hot_version();
                 if let Some(ltx) = leave_tx {
-                    let _ = ltx.try_send(ControlMessage::Leave);
+                    if ltx.try_send(ControlMessage::Leave).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
                 }
-                let _ = tctrl_tx.try_send(ControlMessage::Enter {
+                if tctrl_tx.try_send(ControlMessage::Enter {
                     edge: edge_in,
                     normalized_pos,
-                });
+                }).is_err() {
+                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                }
                 self.broadcast_topology_sync();
             }
 
@@ -6930,7 +7195,7 @@ impl KvmEngine {
             if carry_mode && !is_left_button_down() && self.carrying_pin_active.swap(false, Ordering::AcqRel) {
                 self.complete_host_pin_carry_drop();
             }
-            self.push_log(
+            self.push_log("pin.relay",
                 "info",
                 format!("已中继来自 {sender_name} 的跨屏贴图至 {tname}"),
             );
@@ -6964,7 +7229,9 @@ impl KvmEngine {
                 self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 self.bump_hot_version();
                 if let Some(ltx) = leave_tx {
-                    let _ = ltx.try_send(ControlMessage::Leave);
+                    if ltx.try_send(ControlMessage::Leave).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
                 }
                 if let Some(cap) = cap_opt {
                     cap.exit_remote_mode(rx, ry);
@@ -6980,7 +7247,7 @@ impl KvmEngine {
             }
         }
 
-        self.push_log(
+        self.push_log("pin.received",
             "info",
             format!("收到来自 {origin_device_name} 的跨屏贴图（{logical_width}×{logical_height}）"),
         );
@@ -7068,7 +7335,7 @@ impl KvmEngine {
             .await
             .map_err(|_| "发送贴图失败：传输通道已关闭".to_string())?;
 
-        self.push_log("info", format!("已将贴图瞬移至 {target_name}"));
+        self.push_log("pin.sent", "info", format!("已将贴图瞬移至 {target_name}"));
         self.emit_snapshot().await;
         Ok(target_name)
     }
@@ -7150,10 +7417,12 @@ impl KvmEngine {
                 // Enter remote cursor capture immediately and beam the Pin over BulkTransfer.
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
                 let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
-                let _ = ctrl_tx.try_send(ControlMessage::Enter {
+                if ctrl_tx.try_send(ControlMessage::Enter {
                     edge: edge.opposite(),
                     normalized_pos,
-                });
+                }).is_err() {
+                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                }
                 if let Some(cap) = cap_opt {
                     cap.enter_remote_mode(anchor_x, anchor_y);
                 }
@@ -7198,7 +7467,7 @@ impl KvmEngine {
                     self.complete_host_pin_carry_drop();
                 }
 
-                self.push_log("info", format!("已将悬浮贴图跨屏拖入 {peer_name}"));
+                self.push_log("pin.carry", "info", format!("已将悬浮贴图跨屏拖入 {peer_name}"));
                 self.broadcast_topology_sync();
                 self.emit_snapshot().await;
                 Ok(peer_name)
@@ -7247,7 +7516,7 @@ impl KvmEngine {
                     .await
                     .map_err(|_| "跨屏拖出贴图失败：传输通道已关闭".to_string())?;
 
-                self.push_log("info", format!("已将悬浮贴图跨屏拖至 {target_name}"));
+                self.push_log("pin.carry", "info", format!("已将悬浮贴图跨屏拖至 {target_name}"));
                 self.emit_snapshot().await;
                 Ok(target_name)
             }
@@ -7339,7 +7608,7 @@ impl KvmEngine {
             for (btx, ctx) in targets {
                 if offload {
                     if let Some(tx) = btx {
-                        let _ = tx
+                        if let Err(error) = tx
                             .send(BulkSendJob::ClipboardImage {
                                 origin_device_id: local_id.clone(),
                                 content_hash: hash,
@@ -7347,11 +7616,13 @@ impl KvmEngine {
                                 height,
                                 png_bytes: png_bytes.clone(),
                             })
-                            .await;
+                            .await {
+                            tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                        }
                         continue;
                     }
                 }
-                let _ = ctx
+                if let Err(error) = ctx
                     .send(ControlMessage::ClipboardSync {
                         seq,
                         origin_device_id: local_id.clone(),
@@ -7362,11 +7633,13 @@ impl KvmEngine {
                             data: png_bytes.clone(),
                         },
                     })
-                    .await;
+                    .await {
+                    tracing::warn!(target: "crosslink_audit", event = "queue.closed", error = %error);
+                }
             }
         }
 
-        self.push_log(
+        self.push_log("snip.copied",
             "info",
             format!("{local_name} 截图已复制到剪贴板（{width}×{height}）并同步至联机设备"),
         );
