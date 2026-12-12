@@ -3,7 +3,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,6 +111,9 @@ pub struct AppConfig {
     pub port: u16,
     pub pin: String,
     pub preferred_role: DeviceRole,
+    /// Absent on versions which remembered the last role even after Stop.
+    #[serde(default)]
+    pub session_paused: Option<bool>,
     pub last_host_addr: String,
     pub edge_switch_delay_ms: u64,
     pub corner_dead_zone_px: i32,
@@ -159,6 +162,7 @@ impl Default for AppConfig {
             port: DEFAULT_PORT,
             pin: generate_pin(),
             preferred_role: DeviceRole::Stopped,
+            session_paused: Some(false),
             last_host_addr: String::new(),
             edge_switch_delay_ms: 30,
             corner_dead_zone_px: 28,
@@ -202,8 +206,11 @@ pub fn config_path() -> PathBuf {
 
 impl AppConfig {
     pub fn load_or_create() -> Self {
-        let path = config_path();
-        match fs::read_to_string(&path) {
+        Self::load_from(&config_path())
+    }
+
+    pub(crate) fn load_from(path: &Path) -> Self {
+        match fs::read_to_string(path) {
             Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
                 Ok(cfg) => {
                     tracing::info!(target: "crosslink_audit", event = "config.loaded");
@@ -217,12 +224,18 @@ impl AppConfig {
             Err(e) => tracing::warn!(target: "crosslink_audit", event = "config.read_failed", kind = ?e.kind()),
         }
         let cfg = AppConfig::default();
-        let _ = cfg.save();
+        if !path.exists() {
+            let _ = cfg.save_to(path);
+        }
         cfg
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let result = self.write_config();
+        self.save_to(&config_path())
+    }
+
+    pub(crate) fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let result = self.write_config(path);
         match &result {
             Ok(()) => tracing::debug!(target: "crosslink_audit", event = "config.saved"),
             Err(e) => tracing::error!(target: "crosslink_audit", event = "config.write_failed", kind = ?e.kind()),
@@ -230,14 +243,18 @@ impl AppConfig {
         result
     }
 
-    fn write_config(&self) -> std::io::Result<()> {
-        let path = config_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(path, json)
+    fn write_config(&self, path: &Path) -> std::io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        // Never truncate the current pairing and layout during an update or restart.
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut file, self).map_err(std::io::Error::other)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|err| err.error)?;
+        Ok(())
     }
 
     pub fn profile_for(&self, device_id: &str, remote_os: OsKind) -> PeerProfile {

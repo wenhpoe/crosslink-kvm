@@ -8,7 +8,7 @@
 - **官方网站 / 下载页**：https://wenhpoe.github.io/crosslink-kvm/
 - **最新版本（Releases）**：https://github.com/wenhpoe/crosslink-kvm/releases/latest
 - **支持平台**：Windows 10/11 (`x64`) · macOS Universal (`Apple Silicon + Intel`) · Linux (`AppImage` / `.deb` / `.rpm`，X11 & Wayland)
-- **当前版本**：`v0.3.5`（内置签名 OTA 自动更新）
+- **当前版本**：`v0.3.6`（内置签名 OTA 自动更新）
 
 ---
 
@@ -21,7 +21,7 @@
 | [用户使用与权限排障手册](docs/USER_GUIDE.md) | Windows / macOS / Linux 安装与权限配置、键位映射、跨屏拖文件与贴图操作指南、常见问题排查 |
 | [跨平台工程踩坑与稳定性沉淀](docs/ENGINEERING_NOTES.md) | macOS 事件钩子/TCC/全屏检测、Windows Raw Input 与 WebView2 防死锁、Wi-Fi 防抖、双向拖拽边界处理 |
 | [发版与运维 SOP](docs/RELEASE.md) | 多文件版本同步清单、Tauri 签名密钥管理、三平台 CI/Release 流水线与 GitHub Pages 官网联动 |
-| [版本变更日志](CHANGELOG.md) | 从 `v0.1.0` 到 `v0.3.5` 的完整演进记录 |
+| [版本变更日志](CHANGELOG.md) | 从 `v0.1.0` 到 `v0.3.6` 的完整演进记录 |
 
 ---
 
@@ -124,7 +124,7 @@ pnpm tauri build
 
 ### 网络端口与系统权限概要
 - **网络端口**：主控端默认监听 `TCP 24800`（控制流 + 文件流）与 `UDP 24800`（加密低延迟快车道），局域网自动发现广播使用 `UDP 24801`。
-- **macOS**：首次运行需在「系统设置 → 隐私与安全性」中授予 **辅助功能**（被控/主控必需）与 **输入监控**（主控捕获建议）；如遇安装包提示「已损坏」或覆盖更新后权限失效，可直接使用应用内「一键修复权限」或参考 [用户使用与权限排障手册](docs/USER_GUIDE.md)。
+- **macOS**：首次运行需在「系统设置 → 隐私与安全性」中授予 **辅助功能**（被控/主控必需）与 **输入监控**（主控捕获建议）；更新后若系统重新要求授权，请核对当前应用的辅助功能开关。应用重启会恢复上次的主控、被控或暂停状态，主动停止后保持停止。详见[使用与权限排障手册](docs/USER_GUIDE.md)。
 - **Windows**：如需操作管理员权限窗口（任务管理器、UAC 等），请以管理员身份运行 CrossLink。
 - **Linux (Wayland)**：使用 `/dev/uinput` 注入键鼠需配置 `input` 用户组与 udev 规则，详见 [USER_GUIDE.md](docs/USER_GUIDE.md)。
 

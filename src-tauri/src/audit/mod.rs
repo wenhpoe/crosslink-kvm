@@ -1,4 +1,5 @@
 mod counters;
+mod legacy;
 pub mod frontend;
 pub use frontend::window_kind;
 mod storage;
@@ -154,6 +155,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Audit {
 }
 
 pub struct Guard {
+    run: Uuid,
     tx: mpsc::SyncSender<writer::Message>,
     done: mpsc::Receiver<()>,
 }
@@ -226,5 +228,5 @@ fn install_at(dir: std::path::PathBuf) -> Option<Guard> {
         writer::panic_report(&store, run, info);
         previous(info);
     }));
-    Some(Guard { tx, done })
+    Some(Guard { run, tx, done })
 }

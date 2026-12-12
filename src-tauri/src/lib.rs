@@ -212,14 +212,14 @@ async fn start_client(
 #[tauri::command]
 #[tracing::instrument(target = "command", skip_all, err)]
 async fn stop_session(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
-    state.engine.stop().await;
+    state.engine.stop().await?;
     Ok(state.engine.snapshot().await)
 }
 
 #[tauri::command]
 #[tracing::instrument(target = "command", skip_all, err)]
 async fn set_paused(state: State<'_, AppState>, paused: bool) -> Result<EngineSnapshot, String> {
-    state.engine.set_paused(paused).await;
+    state.engine.set_paused(paused).await?;
     Ok(state.engine.snapshot().await)
 }
 
@@ -2156,6 +2156,7 @@ pub fn run() {
     let startup = std::time::Instant::now();
     let mut logger = audit::install();
     let engine = KvmEngine::new();
+    engine.migrate_legacy_session(|id, role| logger.as_ref()?.previous_session(id, role));
     let snip_pins = SnipPinStore::new();
     let engine_setup = engine.clone();
     let engine_close = engine.clone();
@@ -2277,7 +2278,9 @@ pub fn run() {
                         "toggle_pause" => {
                             tauri::async_runtime::spawn(async move {
                                 let paused = eng.snapshot().await.paused;
-                                eng.set_paused(!paused).await;
+                                if let Err(error) = eng.set_paused(!paused).await {
+                                    tracing::warn!(target: "crosslink_audit", event = "session.pause_failed", error = %error);
+                                }
                             });
                         }
                         "release_focus" => {
@@ -2287,13 +2290,15 @@ pub fn run() {
                         }
                         "stop" => {
                             tauri::async_runtime::spawn(async move {
-                                eng.stop().await;
+                                if let Err(error) = eng.stop().await {
+                                    tracing::warn!(target: "crosslink_audit", event = "session.stop_failed", error = %error);
+                                }
                             });
                         }
                         "quit" => {
                             let app_quit = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                eng.stop().await;
+                                eng.shutdown().await;
                                 app_quit.exit(0);
                             });
                         }
@@ -2369,8 +2374,8 @@ pub fn run() {
             // Pre-create hidden click-through Overlay window & Vault Spotlight window so first trigger has 0ms lag.
             let _ = ensure_overlay_window(&app_handle);
 
-            // On macOS, automatically self-heal bundle signature & stale TCC entry once per app version
-            // whenever Accessibility permission is missing (e.g. right after an OTA auto-update!).
+            // A transient denial after an update must never rewrite the bundle or reset TCC.
+            // Only request the system Accessibility prompt, at most once per version.
             #[cfg(target_os = "macos")]
             {
                 let cfg_dir = app.path().app_config_dir().ok();
@@ -2391,7 +2396,7 @@ pub fn run() {
                                 }
                                 let _ = std::fs::write(p, current_ver);
                             }
-                            let _ = crosslink_input::repair_accessibility_permissions(false);
+                            crosslink_input::prompt_accessibility_permission();
                         }
                     }
                 });
@@ -2403,8 +2408,8 @@ pub fn run() {
 
             // Subscribe to engine events -> route to main, overlay, vault, pip & sidecar windows
             tauri::async_runtime::spawn(async move {
-                eng_bg.start_services();
                 let mut rx = eng_bg.subscribe();
+                eng_bg.start_services();
                 let mut last_permissions = None;
                 loop {
                     match rx.recv().await {

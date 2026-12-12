@@ -70,12 +70,12 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 本地诊断与跨设备故障排查
+            ## CrossLink KVM v__VERSION__ — macOS 权限保护与自动恢复连接
 
-            - 新增默认开启的本地诊断日志，退出或重启后仍可查阅。覆盖连接与重连、键鼠和焦点切换、剪贴板、文件拖放、截图贴图、音频、借屏、窗口及更新等功能。
-            - 按时间、设备和传输编号对照两端记录。高频事件按约 10 秒汇总，Rust panic 单独记录，重启时检查上次是否异常中断。
-            - 日志仅保存在本机，最多保留 7 天，合计上限 100 MiB。日志不记录按键值、配对 PIN、剪贴板正文、文件路径或音视频内容。
-            - Windows 用户按 `Win + R`，输入 `%LOCALAPPDATA%\CrossLink\logs` 即可查看。其他系统路径见[排障手册](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.5/docs/USER_GUIDE.md#查看本地诊断日志)。
+            - 更新或重启后，主控端会重新监听原端口，被控端会自动连接上次的主控。主控暂时离线时每隔 3 秒重试，配对被拒绝时停止重试。
+            - 暂停后退出会保留暂停状态，手动停止共享后保持停止。首次升级若无法确认旧版的共享状态，请手动启动一次所需角色。
+            - macOS 启动时不再自动重签应用或重置辅助功能权限。手动修复会保留有效授权。控制中途撤销授权后，主控会在收到通知时收回焦点。
+            - 建议两端同步更新。受 macOS 临时签名限制，升级后系统仍可能要求重新授权。详见[权限排障和恢复连接说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.6/docs/USER_GUIDE.md#重启和更新后恢复连接)。
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

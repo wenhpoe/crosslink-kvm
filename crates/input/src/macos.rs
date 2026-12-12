@@ -1346,67 +1346,62 @@ pub fn open_accessibility_settings() {
         .spawn();
 }
 
-/// One-click & auto-heal macOS Accessibility repair:
-/// 1. Verifies the `.app` bundle signature; if missing or bare `linker-signed`, runs `codesign --force --deep --sign -`.
-/// 2. Clears any quarantine extended attributes (`xattr -cr`).
-/// 3. Resets stale old-version TCC entries (`tccutil reset Accessibility dev.crosslink.kvm`).
-/// 4. Prompts native macOS Accessibility dialog & opens System Settings -> Accessibility.
+/// Never replace a working distribution signature with a local ad-hoc one.
+fn repair_app_bundle() -> Vec<&'static str> {
+    use std::process::Command;
+
+    let Some(bundle) = current_app_bundle_path() else {
+        return Vec::new();
+    };
+    let check = Command::new("/usr/bin/codesign")
+        .arg("-dv")
+        .arg(&bundle)
+        .output();
+    let Ok(check) = check else {
+        return Vec::new();
+    };
+    if check.status.success() && !String::from_utf8_lossy(&check.stderr).contains("linker-signed") {
+        return Vec::new();
+    }
+
+    let mut steps = Vec::new();
+    if Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&bundle)
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        steps.push("已自动整包封签 (.app)");
+    }
+    if Command::new("/usr/bin/xattr")
+        .args(["-d", "com.apple.quarantine"])
+        .arg(&bundle)
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        steps.push("已清除隔离属性");
+    }
+    steps
+}
+
+fn reset_accessibility() -> bool {
+    use std::process::Command;
+
+    Command::new("/usr/bin/tccutil")
+        .args(["reset", "Accessibility", "dev.crosslink.kvm"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 pub fn repair_accessibility_permissions(force_resign: bool) -> Result<String, InputError> {
     use std::process::Command;
 
-    let mut steps = Vec::new();
-    let bundle_path = current_app_bundle_path()
-        .unwrap_or_else(|| PathBuf::from("/Applications/CrossLink KVM.app"));
-
-    if bundle_path.exists() {
-        let needs_sign = force_resign || {
-            let check = Command::new("/usr/bin/codesign")
-                .args(["-dv"])
-                .arg(&bundle_path)
-                .output();
-            match check {
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    !out.status.success()
-                        || stderr.contains("linker-signed")
-                        || !stderr.contains("Identifier=dev.crosslink.kvm")
-                }
-                Err(_) => false,
-            }
-        };
-
-        if needs_sign {
-            if let Ok(out) = Command::new("/usr/bin/codesign")
-                .args(["--force", "--deep", "--sign", "-"])
-                .arg(&bundle_path)
-                .output()
-            {
-                if out.status.success() {
-                    steps.push("已自动整包封签 (.app)");
-                }
-            }
-        }
-
-        if let Ok(out) = Command::new("/usr/bin/xattr")
-            .arg("-cr")
-            .arg(&bundle_path)
-            .output()
-        {
-            if out.status.success() {
-                steps.push("已清除隔离属性");
-            }
-        }
-    }
-
-    if let Ok(out) = Command::new("/usr/bin/tccutil")
-        .args(["reset", "Accessibility", "dev.crosslink.kvm"])
-        .output()
-    {
-        if out.status.success() {
-            steps.push("已重置旧版 TCC 权限缓存");
-        }
-    }
-
+    let steps = crate::macos_repair::prepare(
+        force_resign && current_app_bundle_path().is_some(),
+        || unsafe { AXIsProcessTrusted() },
+        repair_app_bundle,
+        reset_accessibility,
+    );
     let already_trusted = prompt_accessibility_permission();
     let listen_ok = unsafe {
         if CGPreflightListenEventAccess() {

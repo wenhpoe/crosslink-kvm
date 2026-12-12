@@ -11,6 +11,10 @@ use thiserror::Error;
 mod windows;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::prompt_accessibility_permission;
+#[cfg(any(target_os = "macos", test))]
+mod macos_repair;
 #[cfg(target_os = "linux")]
 mod linux;
 
@@ -1058,9 +1062,8 @@ pub fn open_accessibility_settings() {
     }
 }
 
-/// Automatically repair macOS bundle signature (`codesign --force --deep --sign -`),
-/// clear quarantine (`xattr -cr`), reset stale TCC entries (`tccutil reset Accessibility`),
-/// and trigger the native macOS Accessibility prompt.
+/// Repair macOS permissions, preserving working Accessibility grants.
+/// Only a manual repair may touch an unsigned bundle or reset stale permissions.
 pub fn repair_accessibility_permissions(force_resign: bool) -> Result<String, InputError> {
     #[cfg(windows)]
     {
