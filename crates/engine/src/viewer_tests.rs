@@ -1,0 +1,310 @@
+use super::*;
+use crate::recovery_tests::isolated_engine;
+use crosslink_net::crypto::{compute_auth_proof, verify_auth_proof};
+use tempfile::TempDir;
+
+fn route(engine: &Arc<KvmEngine>, event: CapturedEvent) {
+    let cap: Arc<Box<dyn InputCaptureHandle>> = Arc::new(Box::new(crate::recovery_tests::NoCapture));
+    let mut before = Instant::now() - Duration::from_secs(5);
+    if matches!(event, CapturedEvent::RemoteInput(_)) {
+        engine.last_switch_ms.store(0, Ordering::Release);
+    }
+    engine.process_host_captured_event(
+        event,
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut None,
+        &tokio::runtime::Handle::current(),
+    );
+}
+
+#[tokio::test]
+async fn left_edge_round_trip_preserves_height_and_right_edge_controls_mac() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let mut rx = configure(&engine);
+    let mut mac = configure_mac(&engine);
+    let left = || CapturedEvent::LocalMouseMove { x: 0, y: 270 };
+    route(&engine, left());
+    let id = {
+        let g = engine.inner.read();
+        assert!(matches!(g.active_target, ActiveTarget::Local));
+        g.viewer.as_ref().unwrap().id.clone()
+    };
+    render(&engine, &id);
+    route(&engine, left());
+    assert!(matches!(rx.try_recv(), Ok(ControlMessage::DesktopStream(Some(_)))));
+    assert!(matches!(rx.try_recv(), Ok(ControlMessage::Enter { edge: Edge::Right, normalized_pos: 0.25 })));
+    route(&engine, CapturedEvent::RemoteInput(InputEvent::MouseMoveRel { dx: 15, dy: 0 }));
+    assert!(matches!(engine.inner.read().active_target, ActiveTarget::Local));
+    assert!(engine.inner.read().viewer.is_none());
+    let mut left_remote = false;
+    while let Ok(event) = rx.try_recv() {
+        left_remote |= event == ControlMessage::Leave;
+    }
+    assert!(left_remote);
+    engine.last_switch_ms.store(0, Ordering::Release);
+    route(&engine, CapturedEvent::LocalMouseMove { x: 1919, y: 270 });
+    let mut entered = false;
+    while let Ok(event) = mac.try_recv() {
+        entered |= matches!(event, ControlMessage::Enter { edge: Edge::Left, .. });
+    }
+    assert!(entered);
+    assert!(engine.inner.read().viewer.is_none());
+}
+
+fn configure_mac(engine: &KvmEngine) -> mpsc::Receiver<ControlMessage> {
+    let (tx, rx) = mpsc::channel(12);
+    let mut g = engine.inner.write();
+    g.config.fullscreen_guard_enabled = false;
+    g.config.edge_switch_delay_ms = 0;
+    g.peers.insert("mac".into(), PeerHandle {
+        identity: DeviceIdentity {
+            device_id: "mac".into(), device_name: "Mac".into(),
+            os: OsKind::MacOS, fingerprint: compute_fingerprint("mac"),
+        },
+        ip: "127.0.0.1".into(), mac_address: None,
+        virtual_display_supported: false, screen_streaming: false,
+        desktop_status: DesktopStatus::Unsupported, desktop_capable: false, inject_ready: Some(true),
+        screen: ScreenInfo::default(), rtt_ms: None, control_tx: tx, bulk_tx: None, udp_peer: None,
+        shutdown_tx: watch::channel(false).0,
+    });
+    rx
+}
+
+#[tokio::test]
+async fn superseded_consent_cannot_enable_another_connection() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    {
+        let mut g = engine.inner.write();
+        g.role = DeviceRole::Client;
+        g.grant_id = "new".into();
+        g.sender.capable = true;
+    }
+    assert!(engine.allow_desktop(true, "old".into()).await.is_err());
+    assert!(!engine.inner.read().sender.allowed);
+}
+
+
+fn configure(engine: &Arc<KvmEngine>) -> mpsc::Receiver<ControlMessage> {
+    let (tx, rx) = mpsc::channel(12);
+    let mut g = engine.inner.write();
+    g.role = DeviceRole::Host;
+    let screen = ScreenInfo::default();
+    g.local_screen = screen.clone();
+    g.topology = TopologyMap::new(screen.clone());
+    g.topology.upsert_client("win".into(), screen.clone(), Some(GridPos { x: -1, y: 0 }));
+    g.topology.upsert_client("mac".into(), screen.clone(), Some(GridPos { x: 1, y: 0 }));
+    g.config.peer_profiles.entry("win".into()).or_default().display_mode = DisplayMode::Headless;
+    g.peers.insert("win".into(), PeerHandle {
+        identity: DeviceIdentity {
+            device_id: "win".into(), device_name: "work".into(),
+            os: OsKind::Windows, fingerprint: compute_fingerprint("win"),
+        },
+        ip: "127.0.0.1".into(), mac_address: None,
+        virtual_display_supported: false, screen_streaming: false,
+        desktop_status: DesktopStatus::Ready, desktop_capable: true, inject_ready: Some(true),
+        screen, rtt_ms: None, control_tx: tx, bulk_tx: None, udp_peer: None,
+        shutdown_tx: watch::channel(false).0,
+    });
+    rx
+}
+
+fn request(engine: &Arc<KvmEngine>) -> (String, [u8; 32]) {
+    let mut g = engine.inner.write();
+    assert!(!engine.prepare_view(&mut g, "win", Edge::Left));
+    assert!(matches!(g.active_target, ActiveTarget::Local));
+    let v = g.viewer.as_ref().unwrap();
+    (v.id.clone(), v.key)
+}
+
+#[tokio::test]
+async fn stop_and_revocation_survive_queue_pressure_and_pause() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let mut rx = configure(&engine);
+    let (id, _) = request(&engine);
+    let (tx, mut status) = watch::channel(DesktopStatus::Ready);
+    {
+        let mut g = engine.inner.write();
+        let control = g.peers["win"].control_tx.clone();
+        while control.try_send(ControlMessage::Leave).is_ok() {}
+        g.client_control_tx = Some(control);
+        g.role = DeviceRole::Client;
+        g.paused = true;
+        g.grant_id = "current".into();
+        g.sender.capable = true;
+        g.sender.allowed = true;
+        g.sender.status = Some(tx);
+    }
+    engine.dismiss_view(&id);
+    let revoke = engine.allow_desktop(false, "current".into());
+    tokio::time::timeout(Duration::from_secs(2), revoke).await.unwrap().unwrap();
+    assert!(!engine.inner.read().sender.allowed);
+    assert_eq!(*status.borrow_and_update(), DesktopStatus::Paused);
+    let mut stopped = false;
+    while let Ok(msg) = rx.try_recv() {
+        stopped |= msg == ControlMessage::DesktopStream(None);
+    }
+    assert!(stopped);
+    engine.stop().await.unwrap();
+    let g = engine.inner.read();
+    assert!(!g.sender.allowed && g.grant_id.is_empty() && g.viewer.is_none());
+}
+
+fn frame() -> DesktopFrame {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode(&[0; 12], 2, 2, image::ExtendedColorType::Rgb8).unwrap();
+    DesktopFrame { width: 2, height: 2, cursor: Some((0.5, 0.2)), jpeg }
+}
+
+fn render(engine: &Arc<KvmEngine>, id: &str) {
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        v.frame = Some(Arc::new(frame()));
+        v.seq = 1;
+    }
+    assert!(!engine.confirm_frame("expired", 1));
+    assert!(!engine.confirm_frame(id, 2));
+    assert!(engine.confirm_frame(id, 1));
+    assert!(!engine.confirm_frame(id, 1));
+    assert!(!engine.prepare_view(&mut engine.inner.write(), "win", Edge::Left));
+    assert!(engine.window_ready(id));
+}
+
+#[tokio::test]
+async fn cancelled_request_or_old_socket_cannot_activate_replacement() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let mut rx = configure(&engine);
+    let (old, key) = request(&engine);
+    assert!(!engine.window_ready(&old));
+    engine.inner.write().cancel_pending(None);
+    assert_eq!(rx.try_recv().unwrap(), ControlMessage::DesktopStream(Some(key)));
+    assert_eq!(rx.try_recv().unwrap(), ControlMessage::DesktopStream(None));
+    let (current, _) = request(&engine);
+    engine.end_view(key);
+    engine.dismiss_view(&old);
+    assert!(!engine.confirm_frame(&old, 1));
+    engine.report_peer_status("win", DesktopStatus::Paused, &mpsc::channel(1).0);
+    assert_eq!(engine.viewer_active(&current), Some(false));
+    render(&engine, &current);
+    let tx = {
+        let mut g = engine.inner.write();
+        assert!(engine.prepare_view(&mut g, "win", Edge::Left));
+        g.active_target = ActiveTarget::Remote {
+            device_id: "win".into(), device_name: "work".into(), os: OsKind::Windows,
+            screen: ScreenInfo::default(), cursor_x: 100, cursor_y: 200,
+        };
+        g.peers["win"].control_tx.clone()
+    };
+    engine.report_peer_status("win", DesktopStatus::NeedsConsent, &tx);
+    let mut g = engine.inner.write();
+    assert!(g.viewer.is_none());
+    assert!(matches!(g.active_target, ActiveTarget::Local));
+    assert!(!engine.prepare_view(&mut g, "win", Edge::Left));
+    assert!(engine.prepare_view(&mut g, "mac", Edge::Right));
+}
+
+#[tokio::test]
+async fn timeout_legacy_peer_and_invalid_output_leave_local_in_control() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let _rx = configure(&engine);
+    let (id, _) = request(&engine);
+    engine.inner.write().viewer.as_mut().unwrap().started -= Duration::from_secs(10);
+    assert!(engine.expire_view());
+    assert!(!engine.window_ready(&id));
+    assert_eq!(engine.inner.read().blocked_edge, Some(Edge::Left));
+    route(&engine, CapturedEvent::LocalMouseMove { x: 0, y: 270 });
+    assert!(engine.inner.read().viewer.is_none());
+    route(&engine, CapturedEvent::LocalMouseMove { x: 240, y: 270 });
+    assert_eq!(engine.inner.read().blocked_edge, None);
+    engine.last_switch_ms.store(0, Ordering::Release);
+    let _mac = configure_mac(&engine);
+    route(&engine, CapturedEvent::LocalMouseMove { x: 0, y: 270 });
+    assert!(engine.inner.read().viewer.is_some());
+    engine.inner.write().close_view();
+    let mut g = engine.inner.write();
+    g.peers.get_mut("win").unwrap().desktop_capable = false;
+    assert!(!engine.prepare_view(&mut g, "win", Edge::Left));
+    assert!(g.viewer.is_none());
+    let mut screen = ScreenInfo::default();
+    screen.monitors[0].height = 0;
+    assert!(!desktop::valid_screen(&screen));
+    screen.monitors.clear();
+    assert!(!desktop::valid_screen(&screen));
+    let mut data = frame();
+    assert!(desktop::valid_frame(&data));
+    data.cursor = Some((f32::NAN, -0.5));
+    assert!(!desktop::valid_frame(&data));
+    data.cursor = None;
+    data.width = 9000;
+    assert!(!desktop::valid_frame(&data));
+}
+
+#[tokio::test]
+async fn invalid_profile_and_failed_persist_keep_the_previous_mode() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let _rx = configure(&engine);
+    let normal = PeerProfile::default();
+    assert!(engine.update_peer_profile(" ".into(), normal.clone()).await.is_err());
+    let invalid = PeerProfile { sensitivity: -1.0, ..normal.clone() };
+    assert!(engine.update_peer_profile("win".into(), invalid).await.is_err());
+    std::fs::remove_file(&engine.config_file).unwrap();
+    std::fs::create_dir(&engine.config_file).unwrap();
+    assert!(engine.update_peer_profile("win".into(), normal).await.is_err());
+    assert!(engine.inner.read().headless("win"));
+}
+
+#[tokio::test]
+async fn encrypted_video_rejects_wrong_request_before_accepting_valid_frame() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = TempDir::new().unwrap();
+        let engine = isolated_engine(&dir);
+        let _rx = configure(&engine);
+        let (id, key) = request(&engine);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (local, screen, pin) = engine.local_identity();
+        let peer = engine.inner.read().peers["win"].identity.clone();
+        for valid in [false, true] {
+            let accept = async {
+                let (stream, addr) = listener.accept().await.unwrap();
+                accept_handshake(stream, addr, local.clone(), screen.clone(), &pin).await.unwrap()
+            };
+            let connect = connect_handshake(&address, ChannelKind::Desktop, peer.clone(), screen.clone(), &pin);
+            let (server, client) = tokio::join!(accept, connect);
+            let mut client = client.unwrap();
+            assert!(server.desktop_capable && client.desktop_capable);
+            let receiver = engine.clone();
+            let task = tokio::spawn(async move { receiver.receive_desktop(server).await });
+            let request_key = if valid { key } else { [0; 32] };
+            let proof = compute_auth_proof(&request_key, &client.binding, "", b"desktop-sender");
+            client.writer.send(&proof).await.unwrap();
+            let reply = client.reader.recv::<[u8; 32]>().await;
+            if valid {
+                let expected = compute_auth_proof(&key, &client.binding, "", b"desktop-receiver");
+                verify_auth_proof(&expected, &reply.unwrap()).unwrap();
+                client.writer.send(&frame()).await.unwrap();
+                client.reader.recv::<()>().await.unwrap();
+                assert!(engine.next_desktop_frame(&id, 0).is_some());
+                assert!(engine.next_desktop_frame(&id, 1).is_none());
+            } else {
+                assert!(reply.is_err());
+                assert_eq!(engine.viewer_active(&id), Some(false));
+            }
+            drop(client);
+            task.await.unwrap();
+        }
+        assert!(engine.inner.read().viewer.is_none());
+    }).await.unwrap();
+}

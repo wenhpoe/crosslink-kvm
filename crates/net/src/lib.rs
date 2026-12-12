@@ -26,6 +26,16 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use x25519_dalek::PublicKey;
 
+// This prefix is covered by both handshake proofs. Keep 192 random bits and
+// the exact v1 layout, including retired discriminants. Never use it as authority.
+const DESKTOP_V1: &[u8; 8] = b"CLK-DS01";
+
+fn hello_nonce() -> [u8; 32] {
+    let mut nonce = random_nonce32();
+    nonce[..DESKTOP_V1.len()].copy_from_slice(DESKTOP_V1);
+    nonce
+}
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
@@ -182,6 +192,8 @@ impl EncryptedWriter {
 }
 
 pub struct HandshakedConnection {
+    pub desktop_capable: bool,
+    pub binding: [u8; 32],
     pub channel: ChannelKind,
     pub peer_identity: DeviceIdentity,
     pub peer_screen: ScreenInfo,
@@ -221,7 +233,7 @@ pub async fn accept_handshake(
         }
 
         let (server_secret, server_pub) = generate_ephemeral_keypair();
-        let server_nonce = random_nonce32();
+        let server_nonce = hello_nonce();
         let shared = server_secret
             .diffie_hellman(&PublicKey::from(client_hello.ephemeral_pub))
             .to_bytes();
@@ -281,6 +293,8 @@ pub async fn accept_handshake(
         tune_low_latency_tcp(&stream, client_hello.channel == ChannelKind::ControlInput);
         let (read_half, write_half) = stream.into_split();
         Ok(HandshakedConnection {
+            binding: transcript,
+            desktop_capable: client_hello.client_nonce.starts_with(DESKTOP_V1),
             channel: client_hello.channel,
             peer_identity: client_hello.identity,
             peer_screen: client_hello.screen,
@@ -319,7 +333,7 @@ pub async fn connect_handshake(
 
     timeout(HANDSHAKE_TIMEOUT, async move {
         let (client_secret, client_pub) = generate_ephemeral_keypair();
-        let client_nonce = random_nonce32();
+        let client_nonce = hello_nonce();
 
         write_plain_frame(
             &mut stream,
@@ -378,6 +392,8 @@ pub async fn connect_handshake(
         tune_low_latency_tcp(&stream, channel == ChannelKind::ControlInput);
         let (read_half, write_half) = stream.into_split();
         Ok(HandshakedConnection {
+            binding: transcript,
+            desktop_capable: server_hello.server_nonce.starts_with(DESKTOP_V1),
             channel,
             peer_identity: server_hello.identity,
             peer_screen: server_hello.screen,

@@ -139,6 +139,7 @@ impl Default for ScreenInfo {
 pub enum ChannelKind {
     ControlInput = 1,
     BulkTransfer = 2,
+    Desktop = 3,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,7 +236,9 @@ pub enum HandoffKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamQuality {
-    OledThumb,
+    /// Keep bincode's v1 discriminant 0 unused. Never capture or deliver these frames.
+    #[doc(hidden)]
+    Reserved,
     PipLive,
     SidecarHd,
 }
@@ -324,7 +327,8 @@ pub enum ControlMessage {
     /// Advertise peer hardware capabilities and primary MAC address for Wake-on-LAN.
     PeerInfo {
         mac_address: Option<String>,
-        audio_supported: bool,
+        // Protocol v1 includes a capability bit here. Always send false.
+        reserved: bool,
         virtual_display_supported: bool,
     },
     /// Lock the remote OS desktop/screen immediately (Sync Lock).
@@ -335,11 +339,10 @@ pub enum ControlMessage {
         content: String,
         from_device: String,
     },
-    /// Toggle encrypted UDP loopback audio streaming from Client -> Host.
-    AudioControl {
-        enabled: bool,
-    },
-    /// Toggle Live OLED Peek / PiP / Sidecar screen frame streaming.
+    /// Preserve the v1 discriminant and payload so older peers remain decodable.
+    #[doc(hidden)]
+    Reserved17(bool),
+    /// Start or stop picture-in-picture streaming.
     ScreenStreamControl {
         enabled: bool,
         quality: StreamQuality,
@@ -398,6 +401,28 @@ pub enum ControlMessage {
         edge: Edge,
         normalized_pos: f32,
     },
+    DesktopStatus(DesktopStatus),
+    DesktopStream(Option<[u8; 32]>),
+}
+
+/// Desktop video is negotiated separately from PiP and Sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopStatus {
+    #[default]
+    Unsupported,
+    NoDisplay,
+    NeedsConsent,
+    Ready,
+    Paused,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DesktopFrame {
+    pub width: u32,
+    pub height: u32,
+    pub cursor: Option<(f32, f32)>,
+    pub jpeg: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +526,27 @@ pub fn decode_message<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_retired_slots_do_not_renumber_screen_streams() {
+        let legacy_info = [14, 0, 0, 0, 0, 1, 0];
+        assert!(matches!(
+            decode_message::<ControlMessage>(&legacy_info).unwrap(),
+            ControlMessage::PeerInfo { virtual_display_supported: false, .. }
+        ));
+        assert_eq!(
+            decode_message::<ControlMessage>(&[17, 0, 0, 0, 1]).unwrap(),
+            ControlMessage::Reserved17(true)
+        );
+        let message = ControlMessage::ScreenStreamControl {
+            enabled: true,
+            quality: StreamQuality::PipLive,
+            monitor_index: None,
+        };
+        assert_eq!(encode_message(&message).unwrap(), [18, 0, 0, 0, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(encode_message(&StreamQuality::SidecarHd).unwrap(), [2, 0, 0, 0]);
+        assert_eq!(decode_message::<StreamQuality>(&[0; 4]).unwrap(), StreamQuality::Reserved);
+    }
 
     #[test]
     fn windows_scancode_roundtrip() {

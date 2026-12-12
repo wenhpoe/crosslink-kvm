@@ -1,16 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import {
-  Headphones,
   MonitorUp,
   PictureInPicture2,
   RotateCcw,
   Send,
   SlidersHorizontal,
-  Volume2,
-  VolumeX,
   X,
 } from "lucide-react";
+import { DesktopMode } from "./DesktopMode";
 import { ConnectedPeerInfo, PeerProfile } from "../types";
 import { ToggleSwitch } from "./ToggleSwitch";
 
@@ -42,11 +40,9 @@ export const PeerControlModal: React.FC<Props> = ({
   }, [peer.device_id, peer.profile]);
 
   const commit = (next: PeerProfile) => {
-    setProfile(next);
+    if (next.display_mode === profile.display_mode) setProfile(next);
     onSaveProfile(peer.device_id, next);
   };
-
-  const vuPct = Math.min(100, Math.round(peer.audio_level * 100));
 
   return (
     <motion.div
@@ -58,7 +54,7 @@ export const PeerControlModal: React.FC<Props> = ({
     >
       <motion.div
         className="update-modal"
-        style={{ maxWidth: 500 }}
+        style={{ maxWidth: 500, maxHeight: "calc(100vh - 40px)", overflowY: "auto" }}
         initial={{ opacity: 0, scale: 0.94, y: 14 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95, y: 10 }}
@@ -83,6 +79,8 @@ export const PeerControlModal: React.FC<Props> = ({
             <X size={14} />
           </button>
         </div>
+
+        <DesktopMode peer={peer} profile={profile} commit={commit} />
 
         {/* Section 1: Pro Ergonomics */}
         <div className="modal-section">
@@ -173,63 +171,7 @@ export const PeerControlModal: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Section 2: LAN Audio Bridge Per-Peer Mixer */}
-        <div className="modal-section">
-          <div className="modal-section-head">
-            <span
-              className="panel-eyebrow"
-              style={{ margin: 0, display: "inline-flex", alignItems: "center", gap: 5 }}
-            >
-              <Headphones size={12} color="var(--signal-orange)" /> LAN AUDIO MIXER // 独立声道混音
-            </span>
-            <span className={`tag-chip ${peer.audio_streaming ? "ok" : ""}`}>
-              {peer.audio_streaming
-                ? "音频流实时接入"
-                : peer.audio_supported
-                ? "待开启音频聚合"
-                : "对端无音频捕获设备"}
-            </span>
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 9 }}>
-            <button
-              className={`key-icon-btn ${profile.audio_muted ? "muted-active" : ""}`}
-              title={profile.audio_muted ? "取消静音" : "静音此设备"}
-              onClick={() => commit({ ...profile, audio_muted: !profile.audio_muted })}
-            >
-              {profile.audio_muted ? (
-                <VolumeX size={14} color="var(--signal-orange)" />
-              ) : (
-                <Volume2 size={14} />
-              )}
-            </button>
-            <input
-              type="range"
-              className="hardware-slider"
-              min={0}
-              max={1.5}
-              step={0.05}
-              value={profile.audio_volume}
-              onChange={(e) => setProfile({ ...profile, audio_volume: Number(e.target.value) })}
-              onMouseUp={() => onSaveProfile(peer.device_id, profile)}
-              onTouchEnd={() => onSaveProfile(peer.device_id, profile)}
-            />
-            <span className="tag-chip mono" style={{ minWidth: 48, justifyContent: "center" }}>
-              {Math.round(profile.audio_volume * 100)}%
-            </span>
-          </div>
-
-          <div className="vu-meter-track" style={{ marginTop: 9 }}>
-            <div
-              className="vu-meter-fill"
-              style={{
-                width: `${profile.audio_muted ? 0 : vuPct}%`,
-              }}
-            />
-          </div>
-        </div>
-
-        {/* Section 3: Live PiP, Sidecar & Handoff */}
+        {/* Section 2: Live PiP, Sidecar & Handoff */}
         <div className="modal-section">
           <div className="modal-section-head" style={{ marginBottom: 9 }}>
             <span className="panel-eyebrow" style={{ margin: 0 }}>

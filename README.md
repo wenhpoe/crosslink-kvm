@@ -1,14 +1,14 @@
 # CrossLink KVM
 
 <p align="center">
-  <strong>跨平台局域网键鼠共享（Software KVM）· 双向跨屏拖放 · 跨机自由截图贴图 · 音频聚合 · 实时预览与借屏</strong><br/>
+  <strong>跨平台局域网键鼠共享（Software KVM）· 双向跨屏拖放 · 跨机自由截图贴图 · 画中画与借屏</strong><br/>
   基于 <strong>Rust + Tauri v2 + React / TypeScript</strong> 构建，零云端依赖、端到端加密、开箱即用。
 </p>
 
 - **官方网站 / 下载页**：https://wenhpoe.github.io/crosslink-kvm/
 - **最新版本（Releases）**：https://github.com/wenhpoe/crosslink-kvm/releases/latest
 - **支持平台**：Windows 10/11 (`x64`) · macOS Universal (`Apple Silicon + Intel`) · Linux (`AppImage` / `.deb` / `.rpm`，X11 & Wayland)
-- **当前版本**：`v0.3.6`（内置签名 OTA 自动更新）
+- **当前版本**：`v0.3.7`（内置签名 OTA 自动更新）
 
 ---
 
@@ -16,12 +16,12 @@
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [系统架构与多窗口设计](docs/ARCHITECTURE.md) | 8 个 Rust Crate 分层架构、三通道零队头阻塞设计、7 类 Tauri 窗口生命周期与性能/内存预算 |
+| [系统架构与多窗口设计](docs/ARCHITECTURE.md) | 7 个 Rust Crate 分层架构、控制、文件与桌面画面分流、8 类 Tauri 窗口生命周期与性能/内存预算 |
 | [加密通信协议与状态机](docs/PROTOCOL.md) | X25519 + HKDF-SHA256 + ChaCha20-Poly1305 握手与双向 PIN 认证、UDP 快车道防重放、跨屏与拖放时序 |
 | [用户使用与权限排障手册](docs/USER_GUIDE.md) | Windows / macOS / Linux 安装与权限配置、键位映射、跨屏拖文件与贴图操作指南、常见问题排查 |
 | [跨平台工程踩坑与稳定性沉淀](docs/ENGINEERING_NOTES.md) | macOS 事件钩子/TCC/全屏检测、Windows Raw Input 与 WebView2 防死锁、Wi-Fi 防抖、双向拖拽边界处理 |
 | [发版与运维 SOP](docs/RELEASE.md) | 多文件版本同步清单、Tauri 签名密钥管理、三平台 CI/Release 流水线与 GitHub Pages 官网联动 |
-| [版本变更日志](CHANGELOG.md) | 从 `v0.1.0` 到 `v0.3.6` 的完整演进记录 |
+| [版本变更日志](CHANGELOG.md) | 从 `v0.1.0` 到 `v0.3.7` 的完整演进记录 |
 
 ---
 
@@ -29,8 +29,10 @@
 
 ### 1. 无缝多屏空间拓扑与超低延迟操控
 - **5×3 虚拟多屏空间拓扑仪**：支持鼠标拖拽排布本机与多台设备（左/右/上/下及多机串联），主控端与被控端双向实时同步布局与当前焦点。
-- **三通道零队头阻塞网络架构**：
-  - **加密 UDP 快车道**（与控制端口同端口复用）：承载高频相对鼠标位移与局域网音频流，内置 RFC 6479 64-bit 滑动防重放窗口与抗 Wi-Fi 802.11 DTIM 休眠微心跳，消除 100–200ms 偶发无线延迟尖峰。
+- **[Windows 无屏模式](docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)**：两端更新后，鼠标移向工作机即可在主控上全屏操作它的桌面，沿原路移回即可返回。工作机需要先登录 Windows，仅启用一块显示输出（可用虚拟屏）并允许本次共享。重连需重新授权，暂不支持开机或锁屏界面登录。
+- **局域网传输通道**：
+  - **无屏桌面画面通道**：单独建立加密连接，首帧绘制且窗口可见后才切换键鼠。
+  - **加密 UDP 快车道**（与控制端口同端口复用）：承载高频相对鼠标位移和延迟探测，内置 RFC 6479 64-bit 滑动防重放窗口与抗 Wi-Fi 802.11 DTIM 休眠微心跳，消除 100–200ms 偶发无线延迟尖峰。
   - **TCP 控制通道（`TCP_NODELAY`）**：承载键盘事件、焦点切换、剪贴板小包、拖拽信令与贴图落点同步。
   - **独立 `BulkTransfer` 加密流**：承载大文件分块（`256 KiB` + SHA-256 校验）、大尺寸 PNG 截图与视频帧，绝不阻塞鼠标移动。
 - **端到端强加密**：纯 Rust 实现 **X25519 临时 ECDH + HKDF-SHA256 + ChaCha20-Poly1305 AEAD + 6 位 PIN 双向 HMAC 认证**，TCP 与 UDP 使用独立派生密钥与方向前缀。
@@ -52,8 +54,7 @@
 ### 4. 跨平台生产力工具箱
 - **剪贴板同步 & 时光机（Clipboard Vault）**：防回环同步文本、PNG 图片与文件，本地持久化历史（支持置顶、搜索与一键回贴），严格控制内存 PNG 预算（`≤ 24 MiB`）杜绝长期运行内存溢出。
 - **跨系统按键逻辑与独立手感调校**：默认「按目标系统键位」（操作 Mac 按 Mac 逻辑，操作 Windows 按 Windows 逻辑），可选「互换 Ctrl/Cmd」或「物理 Mac 键位」；每台设备独立配置灵敏度、滚轮反转（默认关闭）、侧键切换 macOS 桌面空间。
-- **局域网音频聚合（LAN Audio Bridge）**：将被控电脑系统声音通过加密 UDP 实时汇聚到主控端耳机统一混音播放，支持单机音量与静音调节。
-- **实时屏幕预览与借屏扩展**：支持卡片 OLED 实时缩略图、独立悬浮画中画（PiP）与跨系统 Sidecar 借屏扩展。
+- **画中画与借屏扩展**：支持独立悬浮画中画（PiP）与跨系统 Sidecar 借屏扩展。
 - **效率联动**：Handoff 快捷接力（`Ctrl + Alt + B` 一键在对方浏览器打开链接或发送文本）、声呐寻标（`Ctrl + Alt + F`）、全网一键锁屏（`Ctrl + Alt + L`）、局域网 Wake-on-LAN 远程唤醒、全屏防误触、深浅双主题与系统托盘常驻。
 
 ---
@@ -80,11 +81,10 @@ crosslink/
 │   ├── net/           # X25519+ChaCha20-Poly1305 加密、UDP 快车道、局域网发现、分块文件传输与 WoL
 │   ├── input/         # Win32 Raw Input/OLE、macOS CGEventTap/Drag Pasteboard、Linux X11/Wayland uinput
 │   ├── clipboard/     # 防回环剪贴板监听与读写（文本 / PNG / 文件列表）
-│   ├── audio/         # 跨平台系统回环音频采集、重采样与主控端多路混音播放
-│   ├── capture/       # 实时屏幕缩略流、Sidecar 抓屏与原分辨率区域截图捕获
+│   ├── capture/       # 画中画、Sidecar 抓屏与原分辨率区域截图捕获
 │   └── engine/        # 核心 KVM 状态机、2D 拓扑、跨屏拖放协调、剪贴板时光机与端到端集成测试
-├── src-tauri/         # Tauri v2 桌面宿主、7 类窗口管理、系统原生托盘/右键菜单与 IPC 命令
-├── src/               # React 19 + TypeScript 控制台与 6 个专用功能子窗口
+├── src-tauri/         # Tauri v2 桌面宿主、8 类窗口管理、系统原生托盘/右键菜单与 IPC 命令
+├── src/               # React 19 + TypeScript 控制台与 7 个专用功能子窗口
 ├── website/           # 产品官网源码（自动拉取最新 GitHub Release 并部署至 GitHub Pages）
 ├── docs/              # 完整架构、协议、用户手册、工程踩坑与发版文档
 └── .github/workflows/ # 三平台 CI（ci.yml）、签名发版（release.yml）与官网部署（pages.yml）
@@ -101,7 +101,7 @@ crosslink/
   ```bash
   sudo apt-get install -y \
     libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
-    patchelf libx11-dev libxtst-dev libasound2-dev
+    patchelf libx11-dev libxtst-dev
   ```
 
 ### 本地开发与测试

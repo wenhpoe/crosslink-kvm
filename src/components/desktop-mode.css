@@ -1,0 +1,53 @@
+.desktop-mode {
+  display: grid;
+  gap: 10px;
+}
+
+.desktop-mode button[aria-pressed="true"] {
+  color: var(--signal-orange);
+  border-color: currentColor;
+}
+
+.desktop-consent {
+  margin-top: 14px;
+  padding: 12px 0;
+  border-block: 1px solid var(--hairline-strong);
+}
+
+.desktop-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.display-chassis[data-headless] {
+  container-type: inline-size;
+}
+
+.display-chassis[data-headless] .unit-row:last-child {
+  flex-wrap: wrap;
+}
+
+@container (max-width: 125px) {
+  .display-chassis[data-headless] .unit-row:last-child > div {
+    flex-wrap: wrap;
+  }
+
+  .display-chassis[data-headless] .unit-meta {
+    display: none;
+  }
+}
+
+.desktop-consent .panel-desc {
+  overflow-wrap: anywhere;
+}
+
+.remote-desktop {
+  display: block;
+  width: 100vw;
+  height: 100vh;
+  background: black;
+  object-fit: contain;
+  cursor: none;
+}

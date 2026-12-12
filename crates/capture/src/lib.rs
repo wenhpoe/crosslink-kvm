@@ -44,12 +44,12 @@ pub struct SnipCaptureResult {
     pub png_bytes: Vec<u8>,
 }
 
-pub fn quality_params(quality: StreamQuality) -> (u32, u8, u64) {
-    // Returns (max_width, jpeg_quality, frame_interval_ms)
+fn quality_params(quality: StreamQuality) -> Option<(u32, u8, u64)> {
+    // Maximum width, JPEG quality, frame interval in milliseconds.
     match quality {
-        StreamQuality::OledThumb => (400, 56, 500),  // 2 FPS lightweight OLED tile
-        StreamQuality::PipLive => (960, 70, 90),     // ~11 FPS crisp PiP live view
-        StreamQuality::SidecarHd => (1600, 76, 45),  // ~22 FPS HD Sidecar display
+        StreamQuality::Reserved => None,
+        StreamQuality::PipLive => Some((960, 70, 90)),
+        StreamQuality::SidecarHd => Some((1600, 76, 45)),
     }
 }
 
@@ -219,7 +219,8 @@ fn capture_monitor_jpeg_with_scratch(
     mon: &MonitorRect,
     scratch: &mut CaptureScratch,
 ) -> Result<CapturedFrame, CaptureError> {
-    let (max_w, jpeg_q, _) = quality_params(quality);
+    let (max_w, jpeg_q, _) = quality_params(quality)
+        .ok_or_else(|| CaptureError::Failed("Retired stream quality".into()))?;
 
     #[cfg(windows)]
     {
@@ -240,6 +241,29 @@ fn capture_monitor_jpeg_with_scratch(
     }
 }
 
+/// Capture the exact output approved locally. Recheck after capture so a
+/// display hotplug cannot silently redirect a stream to a different monitor.
+pub fn capture_desktop(output: &crosslink_input::DesktopOutput) -> Result<CapturedFrame, CaptureError> {
+    let mon = &output.monitor;
+    if !(2..=8192).contains(&mon.width) || !(2..=8192).contains(&mon.height)
+        || mon.width * mon.height > 16_777_216
+        || crosslink_input::desktop_output().as_ref() != Some(output)
+    {
+        return Err(CaptureError::Failed("显示输出已改变或分辨率不支持".into()));
+    }
+    #[cfg(windows)]
+    {
+        let mut scratch = CaptureScratch::default();
+        let frame = win_capture::capture_rect_jpeg(mon, 0, 1920, 82, &mut scratch)?;
+        if crosslink_input::desktop_output().as_ref() != Some(output) {
+            return Err(CaptureError::Failed("显示输出已改变".into()));
+        }
+        Ok(frame)
+    }
+    #[cfg(not(windows))]
+    Err(CaptureError::Failed("仅支持 Windows 被控机".into()))
+}
+
 /// Capture a single JPEG frame of `monitor_index` scaled to `quality`.
 pub fn capture_monitor_jpeg(
     monitor_index: u32,
@@ -250,7 +274,7 @@ pub fn capture_monitor_jpeg(
     capture_monitor_jpeg_with_scratch(monitor_index, quality, &mon, &mut scratch)
 }
 
-/// Background adaptive-rate display streamer for Live OLED Peek, PiP, and Sidecar HD.
+/// Background adaptive-rate display streamer for PiP and Sidecar HD.
 pub struct ScreenStreamer {
     stop: Arc<AtomicBool>,
 }
@@ -277,7 +301,9 @@ impl ScreenStreamer {
     {
         let stop = Arc::new(AtomicBool::new(false));
         let th_stop = Arc::clone(&stop);
-        let (_, _, interval_ms) = quality_params(quality);
+        let Some((_, _, interval_ms)) = quality_params(quality) else {
+            return Self { stop };
+        };
         let interval = Duration::from_millis(interval_ms);
 
         let _ = thread::Builder::new()

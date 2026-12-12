@@ -9,8 +9,8 @@
 | 通道 | 协议与默认端口 | 用途与特征 |
 | :--- | :--- | :--- |
 | **ControlInput** | `TCP 24800`（`TCP_NODELAY`） | 键盘/按钮/滚轮事件、焦点切换（`Enter`/`Leave`）、拓扑同步、剪贴板小包、拖拽信令、贴图落点与权限状态 |
-| **BulkTransfer** | `TCP 24800`（独立连接） | 文件分块流（`256 KiB` + SHA-256）、大图剪贴板（`ClipboardImageBulk`）、悬浮贴图 PNG（`PinImage`）、屏幕预览帧（`ScreenFrame`） |
-| **UDP Fast-Lane** | `UDP 24800`（同端口复用） | 高频相对鼠标位移（`TAG_MOUSE_REL`）、局域网音频 PCM 帧（`TAG_AUDIO_PCM`）、抗 Wi-Fi DTIM 微心跳与线级 RTT 探测（`TAG_UDP_PING`/`PONG`） |
+| **BulkTransfer** | `TCP 24800`（独立连接） | 文件分块流（`256 KiB` + SHA-256）、大图剪贴板（`ClipboardImageBulk`）、悬浮贴图 PNG（`PinImage`）、画中画与随航视频帧（`ScreenFrame`） |
+| **UDP Fast-Lane** | `UDP 24800`（同端口复用） | 高频相对鼠标位移（`TAG_MOUSE_REL`）、抗 Wi-Fi DTIM 微心跳与线级 RTT 探测（`TAG_UDP_PING`/`PONG`） |
 | **LAN Discovery** | `UDP 24801`（局域网广播） | `DiscoveryBeacon` 局域网自动发现广播（广播设备名、OS、角色、端口、指纹与分辨率） |
 | **Wake-on-LAN** | `UDP 9`（局域网广播） | 标准 102 字节 WoL 魔术包（`6×0xFF + 16×MAC`） |
 
@@ -68,7 +68,7 @@ sequenceDiagram
 | **双向文件拖拽** | `FileDragStart`、`FileDragDrop`、`FileDragCancel`、`FileDragTargetUpdate`、`FileDragResult`、`EdgeDragProbe` | 双向跨屏拖放生命周期、实时目标目录/窗口反馈、落盘结果回执与边缘拖拽探针 |
 | **剪贴板与文件** | `ClipboardSync`、`RequestFileTransfer` | 带 `seq` 与 `content_hash` 的文本/小图/文件要约同步 |
 | **截图与悬浮贴图** | `SnipStart`、`PinCarryDrop` | 在焦点对端唤起 `#snip` 截屏；释放左键锚定跨屏携带中的贴图 |
-| **生产力与监控** | `PeerInfo`、`PermissionStatus`、`LockScreen`、`HandoffOpen`、`AudioControl`、`ScreenStreamControl`、`SidecarControl`、`SonarPing`、`Ping`/`Pong`、`Disconnect` | 能力宣告、权限就绪上报、一键锁屏、Handoff、音视频流开关与心跳 |
+| **生产力与监控** | `PeerInfo`、`PermissionStatus`、`LockScreen`、`HandoffOpen`、`ScreenStreamControl`、`SidecarControl`、`SonarPing`、`Ping`/`Pong`、`Disconnect` | 能力宣告、权限就绪上报、一键锁屏、Handoff、视频流开关与心跳 |
 
 ### 3.3 `BulkMessage` 核心枚举摘要
 
@@ -76,10 +76,18 @@ sequenceDiagram
 | :--- | :--- |
 | `FileHeader` / `FileChunk` / `FileFinish` / `TransferComplete` / `TransferCancel` | 流式文件传输（`FILE_CHUNK_SIZE = 256 KiB`），每文件末尾校验完整 SHA-256，支持 `SaveOnly` / `SetClipboard` / `CrossScreenDrop` 三种落盘语义 |
 | `ClipboardImageBulk` | 超过内联阈值的剪贴板 PNG 旁路分流，防止阻塞 TCP 控制流 |
-| `ScreenFrame` | `OledThumb` / `PipLive` / `SidecarHd` JPEG 画面帧 |
+| `ScreenFrame` | `PipLive` / `SidecarHd` JPEG 画面帧 |
 | `PinImage` | 悬浮贴图完整 PNG 传输，支持 `carry_mode`、入边坐标与 `target_device_id` 多机中继（Client A → Host → Client B） |
 
 ---
+
+### 3.4 已登录 Windows 的无屏桌面通道
+
+双方在 v1 握手 nonce 中声明 CLK-DS01 前缀，保留 192 位随机数。前缀由原握手证明覆盖，只表示协议支持。原有枚举序号不变，旧端不接收新消息。工作机对本次连接单独授权，断开即失效。
+
+- 工作机通过 DesktopStatus 报告可用性。主控触边后用 DesktopStream 请求本次画面。工作机通过相同端口另建 Desktop 加密连接，双方使用本次请求的随机值及新握手摘要按方向验证证明。文件、PiP 和 Sidecar 保留原有路径。
+- 每个 DesktopFrame 带宽高、归一化指针坐标和 JPEG。发送方等待确认后再发下一帧，主控只保留最新帧。画面宽度上限 1920、编码大小上限 8 MiB。预览窗口先完成解码与绘制，再由宿主确认可见，最后输入路由复核相邻设备、连接与授权后才接管。
+- 准备阶段最多等待 5 秒，接管后若 2 秒内收不到有效帧或绘制确认则收回焦点。取消时关闭该窗口并停止该流，旧窗口、旧控制连接和已失效请求的消息不得再次切入。断线恢复不自动切换焦点。
 
 ## 4. 加密 UDP 快车道格式与防重放
 
@@ -99,7 +107,7 @@ sequenceDiagram
 | `0x01` | `TAG_REGISTER` | 客户端注册 UDP 源地址至主控端 |
 | `0x02` | `TAG_REGISTER_ACK` | 主控端确认注册，激活 UDP 快车道 |
 | `0x03` | `TAG_MOUSE_REL` | `dx: i32_be + dy: i32_be`（整包仅 `41 B`） |
-| `0x04` | `TAG_AUDIO_PCM` | 采样率、声道数与最多 `640` 样本（`1280 B` PCM，`320` 立体声帧 ≈ `6.6ms @ 48kHz`，严格小于 `1472 B` 以太网 UDP MTU） |
+| `0x04` | 保留 | 兼容协议 v1，收到后忽略 |
 | `0x05` / `0x06` | `TAG_UDP_PING` / `TAG_UDP_PONG` | `sent_us: u64_be`（整包 `41 B`），驱动 EWMA RTT 计算并防止 Wi-Fi 802.11 DTIM 休眠 |
 
 ### 4.3 防重放与乱序容忍（RFC 6479）

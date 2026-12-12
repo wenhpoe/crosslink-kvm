@@ -1,14 +1,12 @@
+import { desktopLabel } from "./DesktopMode";
 import React, { useEffect, useMemo, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { motion } from "framer-motion";
 import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
-  Eye,
   GripHorizontal,
-  Headphones,
   MonitorUp,
   PictureInPicture2,
   Send,
@@ -18,7 +16,7 @@ import {
   Wifi,
   Zap,
 } from "lucide-react";
-import { EngineSnapshot, ScreenFrameEvent, TopologyDeviceSnapshot } from "../types";
+import { EngineSnapshot, TopologyDeviceSnapshot } from "../types";
 
 interface Props {
   snapshot: EngineSnapshot;
@@ -28,7 +26,6 @@ interface Props {
   onConfigurePeer: (deviceId: string) => void;
   onOpenPip: (deviceId: string, deviceName: string) => void;
   onToggleSidecar: (deviceId: string) => void;
-  onToggleLivePeek: (enabled: boolean) => void;
 }
 
 const COLS = [-2, -1, 0, 1, 2];
@@ -73,50 +70,14 @@ export const TopologyCanvas: React.FC<Props> = ({
   onConfigurePeer,
   onOpenPip,
   onToggleSidecar,
-  onToggleLivePeek,
 }) => {
   const [drag, setDrag] = useState<DragState | null>(null);
   const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [liveThumbs, setLiveThumbs] = useState<Record<string, string>>({});
 
   const [demoMode, setDemoMode] = useState(false);
   const [demoDevices, setDemoDevices] = useState<TopologyDeviceSnapshot[]>([]);
   const [demoFocusId, setDemoFocusId] = useState<string>("");
-
-  // Listen to live OLED screen thumbnails when Live OLED Peek is enabled (skip updates while hidden)
-  useEffect(() => {
-    if (!snapshot.config.live_oled_peek_enabled) {
-      setLiveThumbs({});
-      return;
-    }
-    const unlisten = listen<ScreenFrameEvent>("crosslink://screen-frame", (event) => {
-      if (document.hidden) return;
-      if (event.payload.quality === "oledthumb" || event.payload.quality === "piplive") {
-        setLiveThumbs((prev) => ({
-          ...prev,
-          [event.payload.device_id]: event.payload.data_url,
-        }));
-      }
-    });
-    return () => {
-      unlisten.then((fn) => fn());
-    };
-  }, [snapshot.config.live_oled_peek_enabled]);
-
-  // Prune stale thumbnail strings for disconnected peers so WebView heap never accumulates them.
-  useEffect(() => {
-    const activeIds = new Set(snapshot.peers.map((p) => p.device_id));
-    setLiveThumbs((prev) => {
-      const keys = Object.keys(prev);
-      if (keys.every((k) => activeIds.has(k))) return prev;
-      const next: Record<string, string> = {};
-      for (const k of keys) {
-        if (activeIds.has(k)) next[k] = prev[k];
-      }
-      return next;
-    });
-  }, [snapshot.peers]);
 
   const hasRealPeers = snapshot.topology_devices.length > 1;
   const isShowingDemo = !hasRealPeers && demoMode;
@@ -366,23 +327,6 @@ export const TopologyCanvas: React.FC<Props> = ({
               {demoMode ? "退出演示" : "演示多屏"}
             </button>
           )}
-          {hasRealPeers && snapshot.role === "host" && (
-            <button
-              className={`key-btn key-btn-sm ${
-                snapshot.config.live_oled_peek_enabled ? "key-btn-orange" : ""
-              }`}
-              title="在 OLED 拓扑屏幕上实时显示对端低帧率桌面缩略图"
-              onClick={() => onToggleLivePeek(!snapshot.config.live_oled_peek_enabled)}
-            >
-              <Eye size={12} />
-              LIVE PEEK
-            </button>
-          )}
-          {snapshot.audio_bridge_active && (
-            <span className="tag-chip ok" title="局域网音频聚合已开启：多机声音实时混音输出">
-              <Headphones size={11} /> AUDIO MIX
-            </span>
-          )}
           {snapshot.sidecar_active_peer_id && (
             <span className="tag-chip orange" title="跨系统随航副屏已激活">
               <MonitorUp size={11} /> SIDECAR
@@ -480,10 +424,6 @@ export const TopologyCanvas: React.FC<Props> = ({
               const peerInfo = dev
                 ? snapshot.peers.find((p) => p.device_id === dev.device_id)
                 : undefined;
-              const liveThumb =
-                dev && snapshot.config.live_oled_peek_enabled
-                  ? liveThumbs[dev.device_id]
-                  : undefined;
               const isSidecarTarget = Boolean(
                 dev && snapshot.sidecar_active_peer_id === dev.device_id
               );
@@ -538,16 +478,11 @@ export const TopologyCanvas: React.FC<Props> = ({
                         }}
                       >
                         <div
+                          data-headless={peerInfo?.profile.display_mode === "headless" || undefined}
                           className={`display-chassis ${dev.is_host ? "host-unit" : ""} ${
                             dev.device_id === activeFocusId ? "focused-unit" : ""
                           } ${isSelected ? "selected-unit" : ""}`}
                         >
-                          {liveThumb && (
-                            <>
-                              <img className="display-live-bg" src={liveThumb} alt="" />
-                              <div className="display-live-scrim" />
-                            </>
-                          )}
                           <div className="unit-row" style={{ position: "relative", zIndex: 1 }}>
                             <span
                               className="unit-title"
@@ -572,7 +507,9 @@ export const TopologyCanvas: React.FC<Props> = ({
                             ) : dev.is_host ? (
                               <span className="oled-pill orange">主控端</span>
                             ) : (
-                              <span className="oled-pill">{osLabel(dev.os)}</span>
+                              <span className="oled-pill">
+                                {peerInfo?.profile.display_mode === "headless" ? "无屏" : osLabel(dev.os)}
+                              </span>
                             )}
                           </div>
 
@@ -623,6 +560,12 @@ export const TopologyCanvas: React.FC<Props> = ({
                           <div className="unit-row" style={{ position: "relative", zIndex: 1 }}>
                             {dev.device_id === activeFocusId ? (
                               <span className="oled-pill green">FOCUS</span>
+                            ) : peerInfo?.profile.display_mode === "headless" ? (
+                              <span
+                                className={peerInfo.desktop_status === "ready" ? "oled-pill green" : "oled-pill orange"}
+                              >
+                                {desktopLabel[peerInfo.desktop_status]}
+                              </span>
                             ) : peerInfo && !peerInfo.inject_ready ? (
                               <span
                                 className="oled-pill orange"
@@ -640,7 +583,7 @@ export const TopologyCanvas: React.FC<Props> = ({
                                 <div style={{ display: "flex", gap: 3 }}>
                                   <button
                                     className="oled-mini-btn"
-                                    title="灵敏度 / 滚轮 / 独立混音控制"
+                                    title="灵敏度 / 滚轮 / 侧键设置"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       onConfigurePeer(dev.device_id);
@@ -695,17 +638,6 @@ export const TopologyCanvas: React.FC<Props> = ({
                                 </div>
                               )}
                           </div>
-
-                          {peerInfo?.audio_streaming && (
-                            <div className="display-vu-track">
-                              <div
-                                className="display-vu-fill"
-                                style={{
-                                  width: `${Math.min(100, Math.round(peerInfo.audio_level * 100))}%`,
-                                }}
-                              />
-                            </div>
-                          )}
                         </div>
                         <div className="display-foot-stem" />
                         <div className="display-foot-base" />

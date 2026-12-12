@@ -57,7 +57,12 @@ fn every_desktop_command_has_a_span_or_a_counter() {
         if name.is_empty() || name == "audit::frontend::frontend_event" {
             continue;
         }
-        let start = source.split_once(&format!("fn {name}(")).unwrap();
+        let (module, function) = match name.strip_prefix("desktop::") {
+            Some(function) => (include_str!("../desktop.rs"), function),
+            None => (source, name),
+        };
+        let start = module.split_once(&format!("fn {function}("))
+            .unwrap_or_else(|| panic!("missing command {name}"));
         let attr = start.0.rsplit_once("#[tauri::command]").unwrap().1;
         let body = start.1.split_once("\n}").unwrap().0;
         assert!(
@@ -91,7 +96,7 @@ fn installed_logger_handles_restart_panic_and_private_payloads() {
         tracing::info!(target:"crosslink_audit",event="device.ready",device=1234u64);
         tracing::info!(target:"crosslink_audit",event="host.started");
         let _ = sample("PRIVATE_SAMPLE");
-        tracing::trace!(target:"crosslink_count",audio_sent=8u64);
+        tracing::trace!(target:"crosslink_count",frame_sent=8u64);
         let caught = std::panic::catch_unwind(|| panic!("PRIVATE_PANIC"));
         assert!(caught.is_err());
         tracing::info!(target:"crosslink_audit",event="session.stop");
@@ -113,7 +118,7 @@ fn installed_logger_handles_restart_panic_and_private_payloads() {
         let get = |name: &str| rows.iter().find(|v| v["event"] == name).unwrap();
         assert_eq!(get("command.end")["status"], "failed");
         assert_eq!(get("probe")["device"], 1234);
-        assert_eq!(get("activity")["counts"]["audio_sent"], 8);
+        assert_eq!(get("activity")["counts"]["frame_sent"], 8);
         assert!(get("host.started")["session"].is_string());
         assert_eq!(
             get("host.started")["session"],

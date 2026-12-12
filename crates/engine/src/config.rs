@@ -48,10 +48,19 @@ impl Default for EdgeModifierGate {
     }
 }
 
-/// Per-device ergonomic tuning & audio mixer profile persisted across sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayMode {
+    #[default]
+    Normal,
+    Headless,
+}
+
+/// Per-device input preferences persisted across sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PeerProfile {
+    pub display_mode: DisplayMode,
     /// Cursor speed multiplier (`0.3` .. `3.0`, default `1.0`).
     pub sensitivity: f32,
     /// Invert vertical mouse wheel direction (auto-enabled across Windows <-> macOS).
@@ -60,21 +69,16 @@ pub struct PeerProfile {
     pub invert_scroll_x: bool,
     /// Map Mouse Back/Forward side buttons to macOS Desktop Space switching (`Ctrl+Left`/`Ctrl+Right`).
     pub side_buttons_as_spaces: bool,
-    /// LAN Audio Bridge playback gain for this peer (`0.0` .. `1.5`, default `1.0`).
-    pub audio_volume: f32,
-    /// Mute this peer in the Host LAN Audio Bridge mixer.
-    pub audio_muted: bool,
 }
 
 impl Default for PeerProfile {
     fn default() -> Self {
         Self {
+            display_mode: DisplayMode::Normal,
             sensitivity: 1.0,
             invert_scroll_y: false,
             invert_scroll_x: false,
             side_buttons_as_spaces: true,
-            audio_volume: 1.0,
-            audio_muted: false,
         }
     }
 }
@@ -86,8 +90,7 @@ impl PeerProfile {
             invert_scroll_y: false,
             invert_scroll_x: false,
             side_buttons_as_spaces: remote_os == OsKind::MacOS,
-            audio_volume: 1.0,
-            audio_muted: false,
+            display_mode: DisplayMode::Normal,
         }
     }
 }
@@ -124,9 +127,6 @@ pub struct AppConfig {
     pub edge_barrier_threshold_px: i32,
     pub edge_modifier_gate: EdgeModifierGate,
     pub overlay_effects_enabled: bool,
-    // LAN Audio Bridge & Live Preview (v0.2.0)
-    pub audio_bridge_enabled: bool,
-    pub live_oled_peek_enabled: bool,
     // Clipboard & Transfer
     pub clipboard_sync_text: bool,
     pub clipboard_sync_image: bool,
@@ -172,8 +172,6 @@ impl Default for AppConfig {
             edge_barrier_threshold_px: 0,
             edge_modifier_gate: EdgeModifierGate::None,
             overlay_effects_enabled: true,
-            audio_bridge_enabled: false,
-            live_oled_peek_enabled: false,
             clipboard_sync_text: true,
             clipboard_sync_image: true,
             clipboard_sync_files: true,
@@ -277,5 +275,32 @@ impl AppConfig {
                 self.remembered_peers.remove(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_toolbox_settings_are_ignored_without_resetting_peer_preferences() {
+        let input = serde_json::json!({
+            "device_id": "old-device",
+            "audio_bridge_enabled": true,
+            "live_oled_peek_enabled": true,
+            "peer_profiles": {
+                "peer": { "sensitivity": 1.75, "audio_volume": 0.5, "audio_muted": true }
+            }
+        });
+        let config: AppConfig = serde_json::from_value(input).unwrap();
+        assert_eq!(config.device_id, "old-device");
+        assert_eq!(config.peer_profiles["peer"].display_mode, DisplayMode::Normal);
+        assert_eq!(config.peer_profiles["peer"].sensitivity, 1.75);
+        let saved = serde_json::to_value(config).unwrap();
+        assert!(saved.get("audio_bridge_enabled").is_none());
+        assert!(saved.get("live_oled_peek_enabled").is_none());
+        let profile = &saved["peer_profiles"]["peer"];
+        assert!(profile.get("audio_volume").is_none());
+        assert!(profile.get("audio_muted").is_none());
     }
 }

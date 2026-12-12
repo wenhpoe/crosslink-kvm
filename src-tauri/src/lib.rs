@@ -1,4 +1,7 @@
 mod audit;
+mod desktop;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod display_driver;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -333,7 +336,7 @@ fn set_window_theme(app: AppHandle, theme: String) {
 }
 
 // =========================================================================
-// v0.2.0 Breakthrough Commands (Audio, Ergonomics, Lock, WoL, Handoff, Vault, Peek, Sidecar)
+// Device controls, Handoff, clipboard history, picture-in-picture and Sidecar
 // =========================================================================
 
 #[tauri::command]
@@ -344,29 +347,6 @@ async fn update_peer_profile(
     profile: PeerProfile,
 ) -> Result<EngineSnapshot, String> {
     state.engine.update_peer_profile(device_id, profile).await?;
-    Ok(state.engine.snapshot().await)
-}
-
-#[tauri::command]
-fn set_peer_audio_gain(
-    state: State<'_, AppState>,
-    device_id: String,
-    volume: f32,
-    muted: bool,
-) {
-    tracing::trace!(target: "crosslink_count", gain_updates = 1u64);
-    state
-        .engine
-        .set_peer_audio_gain_live(&device_id, volume, muted);
-}
-
-#[tauri::command]
-#[tracing::instrument(target = "command", skip_all, err)]
-async fn set_audio_bridge_enabled(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<EngineSnapshot, String> {
-    state.engine.set_audio_bridge_enabled(enabled).await?;
     Ok(state.engine.snapshot().await)
 }
 
@@ -464,16 +444,6 @@ async fn open_clipboard_vault_popup(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 #[tracing::instrument(target = "command", skip_all, err)]
-async fn set_live_oled_peek_enabled(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<EngineSnapshot, String> {
-    state.engine.set_live_oled_peek_enabled(enabled).await?;
-    Ok(state.engine.snapshot().await)
-}
-
-#[tauri::command]
-#[tracing::instrument(target = "command", skip_all, err)]
 async fn open_pip_window(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -482,7 +452,7 @@ async fn open_pip_window(
 ) -> Result<EngineSnapshot, String> {
     state
         .engine
-        .set_peer_screen_stream(device_id.clone(), true, StreamQuality::PipLive, Some(0))
+        .set_peer_pip(device_id.clone(), true)
         .await?;
 
     let url = format!(
@@ -513,18 +483,7 @@ async fn stop_peer_pip(
     state: State<'_, AppState>,
     device_id: String,
 ) -> Result<EngineSnapshot, String> {
-    let keep_oled = state.engine.snapshot().await.config.live_oled_peek_enabled;
-    if keep_oled {
-        let _ = state
-            .engine
-            .set_peer_screen_stream(device_id, true, StreamQuality::OledThumb, Some(0))
-            .await;
-    } else {
-        let _ = state
-            .engine
-            .set_peer_screen_stream(device_id, false, StreamQuality::OledThumb, Some(0))
-            .await;
-    }
+    state.engine.set_peer_pip(device_id, false).await?;
     Ok(state.engine.snapshot().await)
 }
 
@@ -2480,31 +2439,8 @@ pub fn run() {
                                             tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
                                         }
                                     }
-                                    if let Some(main_w) = app_handle.get_webview_window("main") {
-                                        if main_w.is_visible().unwrap_or(false) {
-                                            if app_handle.emit_to(
-                                                "main",
-                                                "crosslink://screen-frame",
-                                                &frame,
-                                            ).is_err() {
-                                                tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
-                                            }
-                                        }
-                                    }
                                 }
-                                StreamQuality::OledThumb => {
-                                    if let Some(main_w) = app_handle.get_webview_window("main") {
-                                        if main_w.is_visible().unwrap_or(false) {
-                                            if app_handle.emit_to(
-                                                "main",
-                                                "crosslink://screen-frame",
-                                                &frame,
-                                            ).is_err() {
-                                                tracing::trace!(target: "crosslink_count", bridge_errors = 1u64);
-                                            }
-                                        }
-                                    }
-                                }
+                                StreamQuality::Reserved => continue,
                             }
                         }
                         Ok(EngineEvent::OverlayEffect(effect)) => {
@@ -2556,6 +2492,9 @@ pub fn run() {
                             });
                         }
                         Ok(EngineEvent::UiAction(action)) => match action {
+                            UiActionEvent::OpenDesktop { id } => {
+                                tauri::async_runtime::spawn(desktop::present(app_handle.clone(), eng_bg.clone(), id));
+                            }
                             UiActionEvent::ToggleClipboardVault => {
                                 if let Err(error) = toggle_vault_window(&app_handle, false) {
                                     tracing::warn!(target: "crosslink_audit", event = "vault.window_failed", error = %error);
@@ -2759,8 +2698,10 @@ pub fn run() {
             open_local_path,
             set_window_theme,
             update_peer_profile,
-            set_peer_audio_gain,
-            set_audio_bridge_enabled,
+            desktop::open_display_manager,
+            desktop::allow_desktop,
+            desktop::desktop_frame,
+            desktop::desktop_rendered,
             sync_lock_all,
             wake_device,
             forget_remembered_peer,
@@ -2771,7 +2712,6 @@ pub fn run() {
             delete_vault_item,
             clear_vault_unpinned,
             open_clipboard_vault_popup,
-            set_live_oled_peek_enabled,
             open_pip_window,
             stop_peer_pip,
             start_sidecar,

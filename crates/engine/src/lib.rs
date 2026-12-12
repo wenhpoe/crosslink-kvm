@@ -1,5 +1,10 @@
 pub mod audit;
 pub mod config;
+mod desktop;
+mod viewer;
+pub use viewer::ViewFrame;
+use config::DisplayMode;
+use crosslink_protocol::DesktopStatus;
 mod permissions;
 mod session;
 #[cfg(test)]
@@ -22,11 +27,6 @@ use crate::vault::{make_png_thumbnail_data_url, ClipboardVault};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::Local;
-#[cfg(not(test))]
-use crosslink_audio::is_audio_capture_supported;
-use crosslink_audio::{AudioBridgeMixer, AudioLoopbackCapture};
-#[cfg(test)]
-use recovery_tests::is_audio_capture_supported;
 use crosslink_capture::{
     is_virtual_display_supported, open_sidecar_display, ScreenStreamer, VirtualDisplayHandle,
 };
@@ -147,11 +147,11 @@ enum BulkSendJob {
 }
 
 struct PeerHandle {
+    desktop_status: DesktopStatus,
+    desktop_capable: bool,
     identity: DeviceIdentity,
     ip: String,
     mac_address: Option<String>,
-    audio_supported: bool,
-    audio_streaming: bool,
     virtual_display_supported: bool,
     screen_streaming: bool,
     // A Mac must confirm its grant on each new connection before taking focus.
@@ -253,6 +253,10 @@ enum ActiveTarget {
 }
 
 struct RuntimeInner {
+    viewer: Option<viewer::Viewer>,
+    blocked_edge: Option<Edge>,
+    sender: desktop::Sender,
+    grant_id: String,
     role: DeviceRole,
     paused: bool,
     config: AppConfig,
@@ -299,8 +303,6 @@ pub struct KvmEngine {
     discovery: RwLock<Option<DiscoveryService>>,
     client_injector: RwLock<Option<Arc<Box<dyn InputInjector>>>>,
     host_injector: RwLock<Option<Arc<Box<dyn InputInjector>>>>,
-    audio_mixer: Arc<RwLock<Option<Arc<AudioBridgeMixer>>>>,
-    audio_capture: RwLock<Option<AudioLoopbackCapture>>,
     client_udp_handle: RwLock<Option<Arc<UdpFastClient>>>,
     screen_streamer: RwLock<Option<ScreenStreamer>>,
     sidecar_streamer: RwLock<Option<ScreenStreamer>>,
@@ -368,6 +370,10 @@ impl KvmEngine {
             client_connected_host: None,
             client_host_device_id: None,
             client_status_message: "未连接".to_string(),
+            viewer: None,
+            blocked_edge: None,
+            sender: desktop::Sender::default(),
+            grant_id: String::new(),
             client_is_focused: false,
             client_topology_devices: Vec::new(),
             client_active_focus_id: None,
@@ -403,8 +409,6 @@ impl KvmEngine {
             discovery: RwLock::new(None),
             client_injector: RwLock::new(None),
             host_injector: RwLock::new(None),
-            audio_mixer: Arc::new(RwLock::new(None)),
-            audio_capture: RwLock::new(None),
             client_udp_handle: RwLock::new(None),
             screen_streamer: RwLock::new(None),
             sidecar_streamer: RwLock::new(None),
@@ -469,15 +473,13 @@ impl KvmEngine {
             startup.watch_macos_permissions().await;
         });
 
-        // Periodic UI refresh ONLY when LAN discovery peers changed or Audio Bridge VU meters are live
-        // (eliminates constant idle JSON snapshot broadcasts and keeps idle WebView CPU near 0%).
+        // Broadcast snapshots only when LAN discovery changes.
         let eng = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(3));
             let mut last_disc_sig: Vec<(String, String, u16, DeviceRole)> = Vec::new();
             loop {
                 ticker.tick().await;
-                let audio_active = eng.audio_mixer.read().is_some();
                 let disc_opt = eng.discovery.read().as_ref().map(|d| d.peers_handle());
                 let cur_sig: Vec<(String, String, u16, DeviceRole)> = match disc_opt {
                     Some(fut) => {
@@ -497,7 +499,7 @@ impl KvmEngine {
                 for peer in last_disc_sig.iter().filter(|p| !cur_sig.contains(p)) {
                     tracing::info!(target: "crosslink_audit", event = "discovery.lost", peer = audit::id(&peer.0));
                 }
-                if cur_sig != last_disc_sig || audio_active {
+                if cur_sig != last_disc_sig {
                     last_disc_sig = cur_sig;
                     eng.emit_snapshot().await;
                 }
@@ -616,17 +618,6 @@ impl KvmEngine {
             DeviceRole::Stopped => (g.config.device_id.clone(), g.config.device_name.clone()),
         };
 
-        let audio_levels = self
-            .audio_mixer
-            .read()
-            .as_ref()
-            .map(|m| m.peer_levels())
-            .unwrap_or_default();
-        let (audio_bridge_active, audio_device_name) = match self.audio_mixer.read().as_ref() {
-            Some(m) => (true, Some(m.device_name().to_string())),
-            None => (false, None),
-        };
-
         let mut peers: Vec<ConnectedPeerInfo> = g
             .peers
             .values()
@@ -641,10 +632,6 @@ impl KvmEngine {
                     ActiveTarget::Remote { device_id, .. } if device_id == &p.identity.device_id
                 );
                 let profile = g.config.profile_for(&p.identity.device_id, p.identity.os);
-                let audio_level = audio_levels
-                    .get(&p.identity.device_id)
-                    .copied()
-                    .unwrap_or(0.0);
                 ConnectedPeerInfo {
                     device_id: p.identity.device_id.clone(),
                     device_name: p.identity.device_name.clone(),
@@ -661,11 +648,9 @@ impl KvmEngine {
                         .as_ref()
                         .map(|u| u.is_active())
                         .unwrap_or(false),
-                    audio_supported: p.audio_supported,
-                    audio_streaming: p.audio_streaming,
-                    audio_level,
                     virtual_display_supported: p.virtual_display_supported,
                     screen_streaming: p.screen_streaming,
+                    desktop_status: p.desktop_status,
                     inject_ready: p.inject_ready == Some(true),
                     profile,
                     is_focused,
@@ -756,9 +741,11 @@ impl KvmEngine {
             active_focus_device_name: active_name,
             client_connected_host: g.client_connected_host.clone(),
             client_status_message: g.client_status_message.clone(),
+            desktop_status: g.desktop_status(),
+            desktop_virtual: g.sender.output.as_ref().is_some_and(|o| o.virtual_display),
+            desktop_allowed: g.sender.allowed,
+            grant_id: g.grant_id.clone(),
             udp_fast_lane_active,
-            audio_bridge_active,
-            audio_device_name,
             sidecar_active_peer_id: g.sidecar_active_peer_id.clone(),
             sidecar_is_virtual: g.sidecar_is_virtual,
             active_file_drag,
@@ -999,12 +986,6 @@ impl KvmEngine {
         }
         *self.client_injector.write() = None;
         *self.host_injector.write() = None;
-        if let Some(m) = self.audio_mixer.write().take() {
-            m.stop();
-        }
-        if let Some(c) = self.audio_capture.write().take() {
-            c.stop();
-        }
         if let Some(u) = self.client_udp_handle.write().take() {
             u.stop();
         }
@@ -1018,6 +999,10 @@ impl KvmEngine {
         self.emit_ui_action(UiActionEvent::CloseSidecar);
         {
             let mut g = self.inner.write();
+            g.close_view();
+            g.blocked_edge = None;
+            g.sender = desktop::Sender::default();
+            g.grant_id.clear();
             if let Some(cap) = g.capture_handle.take() {
                 cap.stop();
             }
@@ -1062,13 +1047,9 @@ impl KvmEngine {
     /// Start Host (主控端) mode: listen for encrypted client connections & capture local input edges.
     async fn run_host(self: &Arc<Self>, paused: bool) -> Result<(), String> {
 
-        let (port, want_audio, snip_hotkey_str) = {
+        let (port, snip_hotkey_str) = {
             let g = self.inner.read();
-            (
-                g.config.port,
-                g.config.audio_bridge_enabled,
-                g.config.snip_hotkey.clone(),
-            )
+            (g.config.port, g.config.snip_hotkey.clone())
         };
         #[cfg(not(test))]
         use crosslink_input::start_capture;
@@ -1102,47 +1083,26 @@ impl KvmEngine {
             *self.host_injector.write() = Some(Arc::new(inj));
         }
 
-        // Start Host LAN Audio Bridge mixer immediately if enabled in config.
-        if want_audio {
-            match AudioBridgeMixer::start() {
-                Ok(mixer) => {
-                    *self.audio_mixer.write() = Some(Arc::new(mixer));
-                }
-                Err(err) => {
-                    self.push_log("audio.mixer_failed", "warn", format!("启动音频桥接混音器失败: {err}"));
-                }
-            }
-        }
-
-        // Bind encrypted UDP Fast-Lane (mouse + lossless 48kHz stereo audio bridge receiver).
+        // Bind the encrypted UDP mouse fast lane.
         let rt_for_udp = tokio::runtime::Handle::current();
         let eng_for_udp = self.clone();
-        let mixer_for_udp = self.audio_mixer.clone();
-        let udp_host = match UdpFastHost::bind_with_audio(
-            port,
-            move |peer_id| {
-                let eng = eng_for_udp.clone();
-                rt_for_udp.spawn(async move {
-                    let peer_name = eng
-                        .inner
-                        .read()
-                        .peers
-                        .get(&peer_id)
-                        .map(|p| p.identity.device_name.clone())
-                        .unwrap_or(peer_id);
-                    eng.push_log("udp.active",
-                        "info",
-                        format!("已激活与 {peer_name} 的加密 UDP 超低延迟快车道"),
-                    );
-                    eng.emit_snapshot().await;
-                });
-            },
-            move |peer_id, sr, ch, samples| {
-                if let Some(mixer) = mixer_for_udp.read().as_ref() {
-                    mixer.push_remote_pcm(peer_id, sr, ch, samples);
-                }
-            },
-        ) {
+        let udp_host = match UdpFastHost::bind(port, move |peer_id| {
+            let eng = eng_for_udp.clone();
+            rt_for_udp.spawn(async move {
+                let peer_name = eng
+                    .inner
+                    .read()
+                    .peers
+                    .get(&peer_id)
+                    .map(|p| p.identity.device_name.clone())
+                    .unwrap_or(peer_id);
+                eng.push_log("udp.active",
+                    "info",
+                    format!("已激活与 {peer_name} 的加密 UDP 超低延迟快车道"),
+                );
+                eng.emit_snapshot().await;
+            });
+        }) {
             Ok(h) => Some(Arc::new(h)),
             Err(err) => {
                 self.push_log("udp.fallback",
@@ -1265,6 +1225,13 @@ impl KvmEngine {
                         }
                     };
 
+                    if engine_cap.expire_view() {
+                        let engine = engine_cap.clone();
+                        rt_handle.spawn(async move { engine.emit_snapshot().await });
+                        edge_dwell = None;
+                        hot_remote = None;
+                        continue;
+                    }
                     // Auto-complete edge dwell even when cursor stops moving right at the screen
                     // boundary (common on MacBook Trackpads with inertia stopping at the edge).
                     if incoming.is_none()
@@ -1379,12 +1346,13 @@ impl KvmEngine {
         tracing::info!(target: "crosslink_audit", event = "handshake.accepted", kind = ?conn.channel,
             peer = audit::id(&peer_id), elapsed_ms = started.elapsed().as_millis() as u64);
         match conn.channel {
+            ChannelKind::Desktop => self.receive_desktop(conn).await,
             ChannelKind::ControlInput => {
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(1024);
                 let (peer_shutdown_tx, mut peer_shutdown_rx) = watch::channel(false);
                 let fresh_host_screen = get_screen_info();
 
-                let (want_audio, want_peek, local_mac, peer_profile, udp_peer_for_ping) = {
+                let (local_mac, udp_peer_for_ping) = {
                     let mut g = self.inner.write();
                     if g.role != DeviceRole::Host {
                         return;
@@ -1403,15 +1371,15 @@ impl KvmEngine {
                         .as_ref()
                         .map(|h| h.register_peer(peer_id.clone(), conn.udp_keys));
 
+                    if g.viewer.as_ref().is_some_and(|v| v.peer == peer_id) {
+                        self.recover_view(&mut g);
+                    }
                     if let Some(old) = g.peers.remove(&peer_id) {
                         if let (Some(ref h), Some(ref u)) = (&g.udp_host, &old.udp_peer) {
                             h.unregister_peer(&u.token);
                         }
                         let _ = old.shutdown_tx.send(true);
                     }
-                    let want_audio = g.config.audio_bridge_enabled;
-                    let want_peek = g.config.live_oled_peek_enabled;
-                    let prof = g.config.profile_for(&peer_id, conn.peer_identity.os);
                     let local_mac = g.local_mac_address.clone();
                     g.peers.insert(
                         peer_id.clone(),
@@ -1419,10 +1387,10 @@ impl KvmEngine {
                             identity: conn.peer_identity.clone(),
                             ip: peer_addr.ip().to_string(),
                             mac_address: None,
-                            audio_supported: false,
-                            audio_streaming: want_audio,
                             virtual_display_supported: false,
-                            screen_streaming: want_peek,
+                            screen_streaming: false,
+                            desktop_capable: conn.desktop_capable,
+                            desktop_status: DesktopStatus::Unsupported,
                             inject_ready: (conn.peer_identity.os != OsKind::MacOS).then_some(true),
                             screen: conn.peer_screen.clone(),
                             rtt_ms: None,
@@ -1432,31 +1400,14 @@ impl KvmEngine {
                             shutdown_tx: peer_shutdown_tx,
                         },
                     );
-                    (want_audio, want_peek, local_mac, prof, udp_peer)
+                    (local_mac, udp_peer)
                 };
-                if let Some(mixer) = self.audio_mixer.read().as_ref() {
-                    mixer.set_peer_gain(&peer_id, peer_profile.audio_volume, peer_profile.audio_muted);
-                }
                 if ctrl_tx.try_send(ControlMessage::PeerInfo {
                     mac_address: local_mac,
-                    audio_supported: is_audio_capture_supported(),
+                    reserved: false,
                     virtual_display_supported: is_virtual_display_supported(),
                 }).is_err() {
                     tracing::trace!(target: "crosslink_count", queue_full = 1u64);
-                }
-                if want_audio {
-                    if ctrl_tx.try_send(ControlMessage::AudioControl { enabled: true }).is_err() {
-                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
-                    }
-                }
-                if want_peek {
-                    if ctrl_tx.try_send(ControlMessage::ScreenStreamControl {
-                        enabled: true,
-                        quality: StreamQuality::OledThumb,
-                        monitor_index: Some(0),
-                    }).is_err() {
-                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
-                    }
                 }
                 self.bump_hot_version();
                 self.sync_connected_edges();
@@ -1937,6 +1888,7 @@ impl KvmEngine {
     ) {
         audit::control(&msg, "receive", peer_id);
         match msg {
+            ControlMessage::DesktopStatus(status) => self.report_peer_status(peer_id, status, source),
             ControlMessage::Pong { timestamp_ms } => {
                 let tcp_rtt = now_epoch_ms().saturating_sub(timestamp_ms);
                 tracing::debug!(target: "crosslink_audit", event = "tcp.rtt", peer = audit::id(peer_id), rtt_ms = tcp_rtt);
@@ -2083,6 +2035,9 @@ impl KvmEngine {
             ControlMessage::ScreenUpdate(screen) => {
                 {
                     let mut g = self.inner.write();
+                    if g.viewer.as_ref().is_some_and(|v| v.peer == peer_id) {
+                        self.recover_view(&mut g);
+                    }
                     if let Some(p) = g.peers.get_mut(peer_id) {
                         p.screen = screen.clone();
                     }
@@ -2163,7 +2118,7 @@ impl KvmEngine {
             }
             ControlMessage::PeerInfo {
                 mac_address,
-                audio_supported,
+                reserved: _,
                 virtual_display_supported,
             } => {
                 {
@@ -2171,7 +2126,6 @@ impl KvmEngine {
                     let mut remembered = None;
                     if let Some(p) = g.peers.get_mut(peer_id) {
                         p.mac_address = mac_address.clone();
-                        p.audio_supported = audio_supported;
                         p.virtual_display_supported = virtual_display_supported;
                         if let Some(mac) = mac_address {
                             remembered = Some(RememberedPeer {
@@ -2303,6 +2257,9 @@ impl KvmEngine {
                     return;
                 }
             }
+            if g.viewer.as_ref().is_some_and(|v| v.peer == peer_id) {
+                g.close_view();
+            }
             if let Some(peer) = g.peers.remove(peer_id) {
                 if let (Some(ref h), Some(ref u)) = (&g.udp_host, &peer.udp_peer) {
                     h.unregister_peer(&u.token);
@@ -2325,9 +2282,6 @@ impl KvmEngine {
             Self::sync_udp_focus_locked(&g);
             (g.capture_handle.clone(), g.local_screen.clone())
         };
-        if let Some(mixer) = self.audio_mixer.read().as_ref() {
-            mixer.remove_peer(peer_id);
-        }
         let was_sidecar = self
             .inner
             .read()
@@ -2423,6 +2377,8 @@ impl KvmEngine {
                     };
                     let drag_id = g.outgoing_file_drag.take().map(|d| d.transfer_id);
                     g.carrying_pin = None;
+                    g.close_view();
+                    *edge_dwell = None;
                     g.active_target = ActiveTarget::Local;
                     Self::sync_udp_focus_locked(&g);
                     (tx, drag_id)
@@ -2494,6 +2450,11 @@ impl KvmEngine {
                     if let Some(neighbor) = g.topology.neighbor_of(HOST_NODE_ID, edge) {
                         let target_id = neighbor.device_id.clone();
                         let host_screen = g.local_screen.clone();
+                        if g.headless(&target_id) {
+                            g.cancel_pending(None);
+                            capture.set_remote_file_dragging(false);
+                            return;
+                        }
                         if let Some(peer) = g.peers.get(&target_id) {
                             if peer.inject_ready != Some(true) {
                                 let name = peer.identity.device_name.clone();
@@ -2774,13 +2735,6 @@ impl KvmEngine {
             CapturedEvent::LocalMouseMove { x, y } => {
                 let prev_pos = *last_local_pos;
                 *last_local_pos = (x, y);
-                if self.paused_atomic.load(Ordering::Relaxed)
-                    || last_switch_time.elapsed() < Duration::from_millis(120)
-                    || now_epoch_ms().saturating_sub(self.last_switch_ms.load(Ordering::Relaxed))
-                        < 220
-                {
-                    return;
-                }
                 let (host_screen, delay_ms, dead_zone, fs_guard, barrier_px, mod_gate) = {
                     let g = self.inner.read();
                     if g.paused || !matches!(g.active_target, ActiveTarget::Local) {
@@ -2798,7 +2752,30 @@ impl KvmEngine {
                     )
                 };
 
-                let Some((edge, norm_pos)) = detect_edge_hit(&host_screen, x, y, dead_zone) else {
+                let hit = detect_edge_hit(&host_screen, x, y, dead_zone);
+                let edge_now = hit.map(|(edge, _)| edge);
+                let (pending, blocked) = {
+                    let g = self.inner.read();
+                    (g.viewer.is_some(), g.blocked_edge)
+                };
+                if pending || blocked.is_some() {
+                    let mut g = self.inner.write();
+                    g.cancel_pending(edge_now);
+                    if g.blocked_edge.is_some() && g.blocked_edge == edge_now {
+                        *edge_dwell = None;
+                        return;
+                    }
+                    g.blocked_edge = None;
+                }
+                if self.paused_atomic.load(Ordering::Relaxed)
+                    || last_switch_time.elapsed() < Duration::from_millis(120)
+                    || now_epoch_ms().saturating_sub(self.last_switch_ms.load(Ordering::Relaxed))
+                        < 220
+                {
+                    *edge_dwell = None;
+                    return;
+                }
+                let Some((edge, norm_pos)) = hit else {
                     *edge_dwell = None;
                     *edge_push_px = 0;
                     return;
@@ -2814,6 +2791,7 @@ impl KvmEngine {
                         EdgeModifierGate::Shift => mods.shift,
                     };
                     if !passed {
+                        self.inner.write().cancel_pending(None);
                         *edge_dwell = None;
                         *edge_push_px = 0;
                         return;
@@ -2827,6 +2805,7 @@ impl KvmEngine {
                         last_fs_check.0 = Instant::now();
                     }
                     if last_fs_check.1 {
+                        self.inner.write().cancel_pending(None);
                         *edge_dwell = None;
                         *edge_push_px = 0;
                         let now = now_epoch_ms();
@@ -2871,12 +2850,37 @@ impl KvmEngine {
                 let target = {
                     let mut g = self.inner.write();
                     let Some(neighbor) = g.topology.neighbor_of(HOST_NODE_ID, edge) else {
+                        g.cancel_pending(None);
+                        *edge_dwell = None;
                         return;
                     };
                     let target_id = neighbor.device_id.clone();
-                    let Some(peer) = g.peers.get(&target_id) else {
+                    if g.paused || !matches!(g.active_target, ActiveTarget::Local) { return; }
+                    if g.headless(&target_id)
+                        && (capture.left_button_down() || self.carrying_pin_active.load(Ordering::Acquire))
+                    {
+                        g.cancel_pending(None);
+                        *edge_dwell = None;
                         return;
-                    };
+                    }
+                    if !self.prepare_view(&mut g, &target_id, edge) {
+                        if g.viewer.is_none() {
+                            g.blocked_edge = Some(edge);
+                            drop(g);
+                            *edge_dwell = None;
+                            *edge_push_px = 0;
+                            if last_switch_time.elapsed() >= Duration::from_secs(3) {
+                                *last_switch_time = Instant::now();
+                                self.emit_overlay(OverlayEffectEvent::HandoffToast {
+                                    from_device: "无屏模式".into(),
+                                    kind: "尚未就绪".into(),
+                                    preview: "请在工作机确认显示输出和本次连接授权".into(),
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    let Some(peer) = g.peers.get(&target_id) else { return };
                     if peer.inject_ready != Some(true) {
                         blocked_peer_name = Some(peer.identity.device_name.clone());
                         None
@@ -2963,13 +2967,25 @@ impl KvmEngine {
 
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
                 let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
-                if target.6.try_send(ControlMessage::Enter {
-                    edge: edge.opposite(),
-                    normalized_pos: norm_pos,
-                }).is_err() {
-                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                {
+                    let mut g = self.inner.write();
+                    if !matches!(&g.active_target, ActiveTarget::Remote { device_id, .. }
+                        if g.peers.get(device_id).is_some_and(|p| p.control_tx.same_channel(&target.6))) {
+                        *hot_remote = None;
+                        return;
+                    }
+                    if target.6.try_send(ControlMessage::Enter {
+                        edge: edge.opposite(),
+                        normalized_pos: norm_pos,
+                    }).is_err() {
+                        g.close_view();
+                        g.active_target = ActiveTarget::Local;
+                        Self::sync_udp_focus_locked(&g);
+                        *hot_remote = None;
+                        return;
+                    }
+                    capture.enter_remote_mode(anchor_x, anchor_y);
                 }
-                capture.enter_remote_mode(anchor_x, anchor_y);
                 self.emit_overlay(OverlayEffectEvent::EdgePortal {
                     edge,
                     normalized_pos: norm_pos,
@@ -3280,6 +3296,7 @@ impl KvmEngine {
                                                 norm_pos,
                                             );
                                             let local_name = g.config.device_name.clone();
+                                            g.close_view();
                                             g.active_target = ActiveTarget::Local;
                                             Self::sync_udp_focus_locked(&g);
                                             switch_action = Some((
@@ -3289,7 +3306,7 @@ impl KvmEngine {
                                                 Some((rx, ry, out_edge.opposite(), norm_pos, local_name)),
                                             ));
                                         } else if let Some(next_peer) = g.peers.get(&next_id)
-                                            .filter(|p| p.inject_ready == Some(true))
+                                            .filter(|p| p.inject_ready == Some(true) && !g.headless(&next_id))
                                         {
                                             let next_screen = next_peer.screen.clone();
                                             let next_name = next_peer.identity.device_name.clone();
@@ -3302,6 +3319,7 @@ impl KvmEngine {
                                                 out_edge.opposite(),
                                                 norm_pos,
                                             );
+                                            g.close_view();
                                             g.active_target = ActiveTarget::Remote {
                                                 device_id: next_id.clone(),
                                                 device_name: next_name.clone(),
@@ -3620,6 +3638,7 @@ impl KvmEngine {
                         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(512);
                         let (bulk_tx, mut bulk_rx) = mpsc::channel::<BulkSendJob>(32);
                         let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
+                        let (status_tx, mut status_rx) = watch::channel(DesktopStatus::Unsupported);
 
                         // Launch zero-hop encrypted UDP Fast-Lane receiver on its own OS thread.
                         let udp_inj = injector_arc.clone();
@@ -3648,7 +3667,7 @@ impl KvmEngine {
                                         }
                                         g.client_udp_active = true;
                                     }
-                                    e.push_log("udp.active", "info", "已激活加密 UDP 超低延迟鼠标与音频快车道");
+                                    e.push_log("udp.active", "info", "已激活加密 UDP 超低延迟鼠标快车道");
                                     e.emit_snapshot().await;
                                 });
                             },
@@ -3664,6 +3683,15 @@ impl KvmEngine {
                             g.client_host_device_id = Some(host_id.clone());
                             g.client_status_message = format!("已连接到 {host_name}");
                             g.client_control_tx = Some(ctrl_tx.clone());
+                            g.grant_id = Uuid::new_v4().to_string();
+                            g.sender.capable = conn.desktop_capable && cfg!(windows);
+                            if g.sender.capable {
+                                g.sender.status = Some(status_tx.clone());
+                                g.sender.output = crosslink_input::desktop_output();
+                                if g.report_desktop().is_err() {
+                                    tracing::warn!("未能报告无屏模式状态");
+                                }
+                            }
                             g.client_bulk_tx = Some(bulk_tx);
                             g.client_udp_active = udp_client
                                 .as_ref()
@@ -3673,7 +3701,7 @@ impl KvmEngine {
                         };
                         if ctrl_tx.try_send(ControlMessage::PeerInfo {
                             mac_address: local_mac,
-                            audio_supported: is_audio_capture_supported(),
+                            reserved: false,
                             virtual_display_supported: is_virtual_display_supported(),
                         }).is_err() {
                             tracing::trace!(target: "crosslink_count", queue_full = 1u64);
@@ -3996,6 +4024,15 @@ impl KvmEngine {
                                     _ = w_stop.changed() => {
                                         if *w_stop.borrow() { break; }
                                     }
+                                    Ok(()) = status_rx.changed(), if conn.desktop_capable && cfg!(windows) => {
+                                        let status = *status_rx.borrow_and_update();
+                                        let message = ControlMessage::DesktopStatus(status);
+                                        let sent = tokio::time::timeout(Duration::from_secs(2), writer.send(&message)).await;
+                                        if !matches!(sent, Ok(Ok(()))) {
+                                            tracing::warn!("工作机状态发送失败，关闭连接");
+                                            break;
+                                        }
+                                    }
                                     msg = ctrl_rx.recv() => {
                                         match msg {
                                             Some(m) => {
@@ -4013,7 +4050,7 @@ impl KvmEngine {
                         });
 
                         // Zero-HoL Control reader loop: latency-critical Input/Enter/Leave/Ping run inline,
-                        // while heavy messages (Clipboard, FileDrag, Audio, Topology, Handoff) spawn.
+                        // while heavy messages (Clipboard, FileDrag, Topology, Handoff) spawn.
                         let mut reader = conn.reader;
                         loop {
                             tokio::select! {
@@ -4046,9 +4083,6 @@ impl KvmEngine {
                         if let Some(w) = eng.client_file_drag_watcher.write().take() {
                             w.stop();
                         }
-                        if let Some(c) = eng.audio_capture.write().take() {
-                            c.stop();
-                        }
                         if let Some(s) = eng.screen_streamer.write().take() {
                             s.stop();
                         }
@@ -4072,6 +4106,8 @@ impl KvmEngine {
                         }
                         {
                             let mut g = eng.inner.write();
+                            g.sender = desktop::Sender::default();
+                            g.grant_id.clear();
                             g.client_connected_host = None;
                             g.client_is_focused = false;
                             g.client_udp_active = false;
@@ -4122,7 +4158,7 @@ impl KvmEngine {
     }
 
     /// Zero-HoL Client control dispatcher: Input, Enter, Leave, Ping, SonarPing execute inline
-    /// with 0 `.await`s so clicks/keys/pings NEVER stall behind clipboard, file drag, or audio setup.
+    /// with 0 `.await`s so clicks/keys/pings NEVER stall behind clipboard or file drag handling.
     fn dispatch_client_incoming_control(
         self: &Arc<Self>,
         host_id: &str,
@@ -4133,6 +4169,7 @@ impl KvmEngine {
     ) {
         audit::control(&msg, "receive", host_id);
         match msg {
+            ControlMessage::DesktopStream(key) => self.desktop_request(reply_tx, key),
             ControlMessage::Input(ev) => {
                 if self.paused_atomic.load(Ordering::Relaxed) {
                     return;
@@ -4431,43 +4468,6 @@ impl KvmEngine {
                 )
                 .await;
             }
-            ControlMessage::AudioControl { enabled } => {
-                if enabled {
-                    let udp_opt = self.client_udp_handle.read().clone();
-                    if let Some(udp_arc) = udp_opt {
-                        let res = tokio::task::spawn_blocking(move || {
-                            AudioLoopbackCapture::start(move |sr, ch, pcm| {
-                                if udp_arc.send_audio_pcm(sr, ch, pcm) {
-                                    tracing::trace!(target: "crosslink_count", audio_sent = 1u64);
-                                } else {
-                                    tracing::trace!(target: "crosslink_count", audio_dropped = 1u64);
-                                }
-                            })
-                        })
-                        .await;
-                        match res {
-                            Ok(Ok(cap)) => {
-                                let src = cap.source_name().to_string();
-                                *self.audio_capture.write() = Some(cap);
-                                self.push_log("audio.capture_started",
-                                    "info",
-                                    format!("已开启局域网音频回传至 {host_name}（采集源: {src}）"),
-                                );
-                            }
-                            Ok(Err(err)) => {
-                                self.push_log("audio.capture_failed", "warn", format!("开启本机音频回传失败: {err}"));
-                            }
-                            Err(err) => {
-                                self.push_log("audio.task_failed", "warn", format!("启动音频回传任务异常: {err}"));
-                            }
-                        }
-                    }
-                } else if let Some(cap) = self.audio_capture.write().take() {
-                    cap.stop();
-                    self.push_log("audio.stopped", "info", "已关闭局域网音频回传");
-                }
-                self.emit_snapshot().await;
-            }
             ControlMessage::ScreenStreamControl {
                 enabled,
                 quality,
@@ -4476,7 +4476,8 @@ impl KvmEngine {
                 if let Some(old) = self.screen_streamer.write().take() {
                     old.stop();
                 }
-                if enabled {
+                // Old hosts can request a retired stream when closing a PiP window.
+                if enabled && quality == StreamQuality::PipLive {
                     let local_id = self.inner.read().config.device_id.clone();
                     let bulk_tx_opt = self.inner.read().client_bulk_tx.clone();
                     if let Some(btx) = bulk_tx_opt {
@@ -4502,7 +4503,7 @@ impl KvmEngine {
                         *self.screen_streamer.write() = Some(streamer);
                         self.push_log("preview.started",
                             "info",
-                            format!("已开始向 {host_name} 推送实时屏幕缩略画面 ({quality:?})"),
+                            format!("已开始向 {host_name} 推送画中画画面"),
                         );
                     }
                 } else {
@@ -4837,6 +4838,7 @@ impl KvmEngine {
                 matches!(&g.active_target, ActiveTarget::Remote { device_id, .. } if device_id == peer_id);
             let ret = if was_controlling {
                 let (rx, ry) = reentry_coords(&g.local_screen, edge, normalized_pos);
+                g.close_view();
                 g.active_target = ActiveTarget::Local;
                 g.carrying_pin = None;
                 Self::sync_udp_focus_locked(&g);
@@ -6091,7 +6093,12 @@ impl KvmEngine {
             self.bump_hot_version();
             g.paused = paused;
             saved = self.save_session(&mut g.config, role, paused);
+            if g.report_desktop().is_err() {
+                tracing::warn!("未能更新无屏模式状态");
+            }
             if paused {
+                g.close_view();
+                g.sender.stop();
                 if let ActiveTarget::Remote { device_id, .. } = &g.active_target {
                     release_tx = g.peers.get(device_id).map(|p| p.control_tx.clone());
                 }
@@ -6148,6 +6155,7 @@ impl KvmEngine {
                 ActiveTarget::Local => None,
             };
             let drag = g.outgoing_file_drag.take().map(|d| d.transfer_id);
+            g.close_view();
             g.active_target = ActiveTarget::Local;
             Self::sync_udp_focus_locked(&g);
             (tx, drag, g.capture_handle.clone(), g.local_screen.clone())
@@ -6240,6 +6248,7 @@ impl KvmEngine {
             new_cfg.swap_ctrl_meta_for_macos =
                 matches!(new_cfg.cross_os_key_mode, CrossOsKeyMode::SwapCtrlMeta);
             new_cfg.peer_positions = g.config.peer_positions.clone();
+            new_cfg.peer_profiles = g.config.peer_profiles.clone();
             new_cfg
                 .save_to(&self.config_file)
                 .map_err(|e| format!("保存配置失败: {e}"))?;
@@ -6289,107 +6298,38 @@ impl KvmEngine {
     // v0.2.0 Breakthrough Features API
     // =========================================================================
 
-    /// Update per-device ergonomics & LAN audio mixer profile (DPI sensitivity, wheel inversion,
-    /// macOS side-button Spaces gestures, volume, mute).
+    /// Update cursor speed, scroll direction, and side-button gestures for one device.
     pub async fn update_peer_profile(
         self: &Arc<Self>,
         device_id: String,
         mut profile: PeerProfile,
     ) -> Result<(), String> {
+        if device_id.trim().is_empty() || !profile.sensitivity.is_finite() || profile.sensitivity <= 0.0 {
+            return Err("设备或灵敏度无效".into());
+        }
         profile.sensitivity = profile.sensitivity.clamp(0.25, 3.5);
-        profile.audio_volume = profile.audio_volume.clamp(0.0, 1.5);
         {
             let mut g = self.inner.write();
             tracing::info!(target: "crosslink_audit", event = "profile.update", peer = audit::id(&device_id),
-                sensitivity = profile.sensitivity, volume = profile.audio_volume, muted = profile.audio_muted,
+                sensitivity = profile.sensitivity,
                 invert_x = profile.invert_scroll_x, invert_y = profile.invert_scroll_y, spaces = profile.side_buttons_as_spaces);
-            g.config
-                .peer_profiles
-                .insert(device_id.clone(), profile.clone());
-            g.config
-                .save_to(&self.config_file)
-                .map_err(|e| format!("保存设备配置失败: {e}"))?;
-        }
-        if let Some(mixer) = self.audio_mixer.read().as_ref() {
-            mixer.set_peer_gain(&device_id, profile.audio_volume, profile.audio_muted);
+            let peer = g.peers.get(&device_id).ok_or("设备已断开")?;
+            if profile.display_mode == DisplayMode::Headless && peer.identity.os != OsKind::Windows {
+                return Err("无屏模式仅适用于 Windows 工作机".into());
+            }
+            let changed = g.headless(&device_id) != (profile.display_mode == DisplayMode::Headless);
+            if changed && matches!(&g.active_target, ActiveTarget::Remote {device_id: id, ..} if *id == device_id) {
+                return Err("请先返回主控再更改显示模式".into());
+            }
+            let mut next = g.config.clone();
+            next.peer_profiles.insert(device_id.clone(), profile);
+            next.save_to(&self.config_file).map_err(|e| format!("保存设备配置失败: {e}"))?;
+            g.config = next;
+            if changed && g.viewer.as_ref().is_some_and(|v| v.peer == device_id) {
+                g.close_view();
+            }
         }
         self.bump_hot_version();
-        self.emit_snapshot().await;
-        Ok(())
-    }
-
-    /// Ultra-fast live gain adjustment for Audio Mixer sliders (updates DAC mixer in memory
-    /// immediately at 60fps without disk I/O or full snapshot serialization on every pixel).
-    pub fn set_peer_audio_gain_live(&self, device_id: &str, volume: f32, muted: bool) {
-        let vol = volume.clamp(0.0, 1.5);
-        if let Some(mixer) = self.audio_mixer.read().as_ref() {
-            mixer.set_peer_gain(device_id, vol, muted);
-        }
-        let mut g = self.inner.write();
-        let peer_os = g
-            .peers
-            .get(device_id)
-            .map(|p| p.identity.os)
-            .unwrap_or(OsKind::Unknown);
-        let mut prof = g.config.profile_for(device_id, peer_os);
-        prof.audio_volume = vol;
-        prof.audio_muted = muted;
-        g.config.peer_profiles.insert(device_id.to_string(), prof);
-    }
-
-    /// Enable or disable the encrypted UDP LAN Audio Bridge (listen to all connected peers
-    /// through the Host's headphones/speakers simultaneously with per-peer mixer).
-    pub async fn set_audio_bridge_enabled(
-        self: &Arc<Self>,
-        enabled: bool,
-    ) -> Result<(), String> {
-        let (role, peers_ctrl) = {
-            let mut g = self.inner.write();
-            g.config.audio_bridge_enabled = enabled;
-            let _ = g.config.save_to(&self.config_file);
-            let list: Vec<(String, OsKind, mpsc::Sender<ControlMessage>, PeerProfile)> = g
-                .peers
-                .iter()
-                .map(|(id, p)| {
-                    let prof = g.config.profile_for(id, p.identity.os);
-                    (id.clone(), p.identity.os, p.control_tx.clone(), prof)
-                })
-                .collect();
-            for p in g.peers.values_mut() {
-                p.audio_streaming = enabled;
-            }
-            (g.role, list)
-        };
-
-        if enabled {
-            if self.audio_mixer.read().is_none() {
-                let mixer = tokio::task::spawn_blocking(AudioBridgeMixer::start)
-                    .await
-                    .map_err(|e| format!("音频混音初始化任务异常: {e}"))?
-                    .map_err(|e| format!("无法启动音频混音输出: {e}"))?;
-                let dev_name = mixer.device_name().to_string();
-                let mixer_arc = Arc::new(mixer);
-                for (id, _, _, prof) in &peers_ctrl {
-                    mixer_arc.set_peer_gain(id, prof.audio_volume, prof.audio_muted);
-                }
-                *self.audio_mixer.write() = Some(mixer_arc);
-                self.push_log("audio.mixer_started",
-                    "info",
-                    format!("已开启局域网音频聚合桥接（混音输出设备: {dev_name}）"),
-                );
-            }
-        } else if let Some(m) = self.audio_mixer.write().take() {
-            m.stop();
-            self.push_log("audio.mixer_stopped", "info", "已关闭局域网音频聚合桥接");
-        }
-
-        if role == DeviceRole::Host {
-            for (_, _, tx, _) in peers_ctrl {
-                if tx.try_send(ControlMessage::AudioControl { enabled }).is_err() {
-                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
-                }
-            }
-        }
         self.emit_snapshot().await;
         Ok(())
     }
@@ -6790,13 +6730,11 @@ impl KvmEngine {
         self.emit_snapshot().await;
     }
 
-    /// Start or stop Live OLED Peek / PiP screen streaming from a specific connected peer.
-    pub async fn set_peer_screen_stream(
+    /// Start or stop picture-in-picture streaming from a single peer.
+    pub async fn set_peer_pip(
         self: &Arc<Self>,
         device_id: String,
         enabled: bool,
-        quality: StreamQuality,
-        monitor_index: Option<u32>,
     ) -> Result<(), String> {
         let tx = {
             let mut g = self.inner.write();
@@ -6809,46 +6747,11 @@ impl KvmEngine {
         };
         tx.send(ControlMessage::ScreenStreamControl {
             enabled,
-            quality,
-            monitor_index,
+            quality: StreamQuality::PipLive,
+            monitor_index: Some(0),
         })
         .await
         .map_err(|_| "发送画面预览控制指令失败".to_string())?;
-        self.emit_snapshot().await;
-        Ok(())
-    }
-
-    /// Toggle Live OLED Peek (2 FPS thumbnail feeds inside the OLED Topology Bay cards) for all peers.
-    pub async fn set_live_oled_peek_enabled(
-        self: &Arc<Self>,
-        enabled: bool,
-    ) -> Result<(), String> {
-        let senders: Vec<mpsc::Sender<ControlMessage>> = {
-            let mut g = self.inner.write();
-            g.config.live_oled_peek_enabled = enabled;
-            let _ = g.config.save_to(&self.config_file);
-            for p in g.peers.values_mut() {
-                p.screen_streaming = enabled;
-            }
-            g.peers.values().map(|p| p.control_tx.clone()).collect()
-        };
-        for tx in senders {
-            if tx.try_send(ControlMessage::ScreenStreamControl {
-                enabled,
-                quality: StreamQuality::OledThumb,
-                monitor_index: Some(0),
-            }).is_err() {
-                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
-            }
-        }
-        self.push_log("preview.changed",
-            "info",
-            if enabled {
-                "已开启拓扑仪实时副屏缩略预览 (Live OLED Peek)"
-            } else {
-                "已关闭拓扑仪实时缩略预览"
-            },
-        );
         self.emit_snapshot().await;
         Ok(())
     }
@@ -7162,7 +7065,7 @@ impl KvmEngine {
                                 p.screen.clone(),
                                 p.control_tx.clone(),
                                 btx,
-                                p.inject_ready == Some(true),
+                                p.inject_ready == Some(true) && !g.headless(tid),
                             )
                         })
                     })
@@ -7188,6 +7091,7 @@ impl KvmEngine {
                 let leave_tx = {
                     let mut g = self.inner.write();
                     let prev_tx = g.peers.get(sender_id).map(|p| p.control_tx.clone());
+                    g.close_view();
                     g.active_target = ActiveTarget::Remote {
                         device_id: tid.clone(),
                         device_name: tname.clone(),
@@ -7254,6 +7158,7 @@ impl KvmEngine {
                     let edge_in = entry_edge.unwrap_or(Edge::Right);
                     let (rx, ry) = reentry_coords(&g.local_screen, edge_in, normalized_pos);
                     let local_name = g.config.device_name.clone();
+                    g.close_view();
                     g.active_target = ActiveTarget::Local;
                     g.carrying_pin = None;
                     Self::sync_udp_focus_locked(&g);
@@ -7405,6 +7310,9 @@ impl KvmEngine {
                     let Some(peer) = g.peers.get(&target_id) else {
                         return Err("目标设备未连接".to_string());
                     };
+                    if g.headless(&target_id) {
+                        return Err("无屏模式下请先切入工作机再传送贴图".into());
+                    }
                     if peer.inject_ready != Some(true) {
                         return Err(format!(
                             "无法拖入 {}：对方尚未授予系统辅助功能权限",
@@ -7427,6 +7335,7 @@ impl KvmEngine {
                     let (cx, cy) =
                         edge_entry_coords(&peer_screen, edge.opposite(), normalized_pos);
 
+                    g.close_view();
                     g.active_target = ActiveTarget::Remote {
                         device_id: target_id.clone(),
                         device_name: peer_name.clone(),

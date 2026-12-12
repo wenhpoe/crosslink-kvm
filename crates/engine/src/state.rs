@@ -20,12 +20,10 @@ pub struct ConnectedPeerInfo {
     pub rtt_ms: Option<u64>,
     pub has_bulk_channel: bool,
     pub udp_fast_lane_active: bool,
-    pub audio_supported: bool,
-    pub audio_streaming: bool,
-    pub audio_level: f32,
     pub virtual_display_supported: bool,
     pub screen_streaming: bool,
     pub inject_ready: bool,
+    pub desktop_status: crosslink_protocol::DesktopStatus,
     pub profile: PeerProfile,
     pub is_focused: bool,
 }
@@ -153,6 +151,7 @@ pub struct ScreenFrameEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum UiActionEvent {
+    OpenDesktop { id: String },
     ToggleClipboardVault,
     OpenSidecar {
         host_name: String,
@@ -203,9 +202,11 @@ pub struct EngineSnapshot {
     pub active_focus_device_name: String,
     pub client_connected_host: Option<String>,
     pub client_status_message: String,
+    pub desktop_status: crosslink_protocol::DesktopStatus,
+    pub desktop_virtual: bool,
+    pub desktop_allowed: bool,
+    pub grant_id: String,
     pub udp_fast_lane_active: bool,
-    pub audio_bridge_active: bool,
-    pub audio_device_name: Option<String>,
     pub sidecar_active_peer_id: Option<String>,
     pub sidecar_is_virtual: bool,
     pub active_file_drag: Option<ActiveFileDragInfo>,

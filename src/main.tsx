@@ -4,6 +4,7 @@ import { App } from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { OverlayWindow } from "./windows/OverlayWindow";
 import { VaultPopupWindow } from "./windows/VaultPopupWindow";
+import { DesktopWindow } from "./windows/DesktopWindow";
 import { PipWindow } from "./windows/PipWindow";
 import { SidecarWindow } from "./windows/SidecarWindow";
 import { SnipWindow } from "./windows/SnipWindow";
@@ -18,6 +19,7 @@ const hash = window.location.hash;
 const RootView: React.FC = () => {
   if (hash.startsWith("#overlay")) return <OverlayWindow />;
   if (hash.startsWith("#vault")) return <VaultPopupWindow />;
+  if (hash === "#desktop") return <DesktopWindow />;
   if (hash.startsWith("#pip")) return <PipWindow />;
   if (hash.startsWith("#sidecar")) return <SidecarWindow />;
   if (hash.startsWith("#snip")) return <SnipWindow />;

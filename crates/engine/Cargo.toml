@@ -8,7 +8,6 @@ crosslink-protocol.workspace = true
 crosslink-net.workspace = true
 crosslink-input.workspace = true
 crosslink-clipboard.workspace = true
-crosslink-audio.workspace = true
 crosslink-capture.workspace = true
 tokio.workspace = true
 serde.workspace = true

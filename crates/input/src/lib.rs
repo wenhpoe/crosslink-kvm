@@ -9,6 +9,22 @@ use thiserror::Error;
 
 #[cfg(windows)]
 mod windows;
+
+/// Only an actual, unambiguous Windows display may be shared. Never use
+/// ScreenInfo::default() or the synthesized monitor from get_screen_info().
+#[derive(Clone, PartialEq)]
+pub struct DesktopOutput {
+    pub id: String,
+    pub virtual_display: bool,
+    pub monitor: crosslink_protocol::MonitorRect,
+}
+
+pub fn desktop_output() -> Option<DesktopOutput> {
+    #[cfg(windows)]
+    return windows::desktop_output();
+    #[cfg(not(windows))]
+    None
+}
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -421,6 +437,10 @@ pub struct PlatformDiagnostics {
 
 /// Control handle for a running native input capture thread.
 pub trait InputCaptureHandle: Send + Sync {
+    fn left_button_down(&self) -> bool {
+        is_left_button_down()
+    }
+
     /// Switch into remote capture mode: suppresses local input delivery and emits
     /// relative mouse deltas + keyboard/button events anchored at `(anchor_x, anchor_y)`.
     fn enter_remote_mode(&self, anchor_x: i32, anchor_y: i32);

@@ -64,8 +64,6 @@ pub(crate) fn settings(old: &AppConfig, new: &AppConfig) {
         edge_barrier_threshold_px,
         edge_modifier_gate,
         overlay_effects_enabled,
-        audio_bridge_enabled,
-        live_oled_peek_enabled,
         clipboard_sync_text,
         clipboard_sync_image,
         clipboard_sync_files,
@@ -188,9 +186,10 @@ pub(crate) fn control(msg: &ControlMessage, direction: &'static str, remote: &st
             return tracing::debug!(target:"crosslink_audit",
             event="clipboard.sync",peer=id(remote),phase=direction,origin=id(origin_device_id),seq=*seq)
         }
+        DesktopStream(_) | DesktopStatus(_) => return,
         PeerInfo { .. } => "peer_info",
         LockScreen => "lock",
-        AudioControl { .. } => "audio",
+        Reserved17(_) => return,
         HandoffOpen { kind, content, .. } => {
             return tracing::info!(target:"crosslink_audit",
             event="handoff", peer=id(remote),phase=direction,kind=?kind,bytes=content.len())

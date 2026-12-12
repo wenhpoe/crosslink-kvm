@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tracing::field::{Field, Visit};
 
-// The producer path for frame/audio/input events is only a relaxed increment.
+// The producer path for frame/input events is only a relaxed increment.
 macro_rules! counters {
     ($($key:ident),+) => {
         #[derive(Default)]
@@ -35,9 +35,6 @@ counters!(
     keyboard,
     inject_failed,
     input_captured,
-    audio_sent,
-    audio_received,
-    audio_dropped,
     frame_received,
     frame_sent,
     frame_dropped,
@@ -52,14 +49,11 @@ counters!(
     frame_skipped,
     mouse_blocked,
     keyboard_blocked,
-    audio_samples_discarded,
     sidecar_input,
-    gain_updates,
     snapshot,
     clipboard_echo,
     edge_probe,
     transfer_updates,
     queue_full,
-    audio_errors,
     capture_errors
 );

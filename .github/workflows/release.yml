@@ -39,8 +39,7 @@ jobs:
             librsvg2-dev \
             patchelf \
             libx11-dev \
-            libxtst-dev \
-            libasound2-dev
+            libxtst-dev
 
       - uses: pnpm/action-setup@v4
         with:
@@ -70,12 +69,14 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — macOS 权限保护与自动恢复连接
+            ## CrossLink KVM v__VERSION__ — Windows 无屏桌面切换与工具箱调整
 
-            - 更新或重启后，主控端会重新监听原端口，被控端会自动连接上次的主控。主控暂时离线时每隔 3 秒重试，配对被拒绝时停止重试。
-            - 暂停后退出会保留暂停状态，手动停止共享后保持停止。首次升级若无法确认旧版的共享状态，请手动启动一次所需角色。
-            - macOS 启动时不再自动重签应用或重置辅助功能权限。手动修复会保留有效授权。控制中途撤销授权后，主控会在收到通知时收回焦点。
-            - 建议两端同步更新。受 macOS 临时签名限制，升级后系统仍可能要求重新授权。详见[权限排障和恢复连接说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.6/docs/USER_GUIDE.md#重启和更新后恢复连接)。
+            - 两端更新后，可在拓扑仪中为 Windows 工作机选择「无屏」。鼠标移过相邻边缘，主控全屏显示工作机桌面，沿原路移回即可返回。
+            - 工作机须已登录 Windows，只启用一块显示输出（可用虚拟屏），并在本次连接中允许桌面共享。断线重连需重新授权，暂不支持开机或锁屏界面登录。
+            - 画面就绪后才切换键鼠，连接中断时自动返回主控。按 Ctrl + Alt + Esc 可紧急返回。
+            - 移除局域网音频聚合和拓扑卡片实时缩略预览，保留画中画和随航副屏。
+
+            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.7/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

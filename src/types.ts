@@ -3,7 +3,7 @@ export type DeviceRole = "stopped" | "host" | "client";
 export type Edge = "left" | "right" | "top" | "bottom";
 export type EdgeModifierGate = "none" | "ctrl" | "alt" | "shift";
 export type CrossOsKeyMode = "target_native" | "swap_ctrl_meta" | "physical_mac";
-export type StreamQuality = "oledthumb" | "piplive" | "sidecarhd";
+export type StreamQuality = "piplive" | "sidecarhd";
 export type DropTargetKind = "desktop" | "directory" | "app_window" | "receive_dir";
 
 export interface GridPos {
@@ -28,13 +28,14 @@ export interface ScreenInfo {
   monitors: MonitorRect[];
 }
 
+export type DesktopStatus = "unsupported" | "no_display" | "needs_consent" | "ready" | "paused";
+
 export interface PeerProfile {
+  display_mode: "normal" | "headless";
   sensitivity: number;
   invert_scroll_y: boolean;
   invert_scroll_x: boolean;
   side_buttons_as_spaces: boolean;
-  audio_volume: number;
-  audio_muted: boolean;
 }
 
 export interface RememberedPeer {
@@ -58,12 +59,10 @@ export interface ConnectedPeerInfo {
   rtt_ms: number | null;
   has_bulk_channel: boolean;
   udp_fast_lane_active: boolean;
-  audio_supported: boolean;
-  audio_streaming: boolean;
-  audio_level: number;
   virtual_display_supported: boolean;
   screen_streaming: boolean;
   inject_ready: boolean;
+  desktop_status: DesktopStatus;
   profile: PeerProfile;
   is_focused: boolean;
 }
@@ -234,8 +233,6 @@ export interface AppConfig {
   edge_barrier_threshold_px: number;
   edge_modifier_gate: EdgeModifierGate;
   overlay_effects_enabled: boolean;
-  audio_bridge_enabled: boolean;
-  live_oled_peek_enabled: boolean;
   clipboard_sync_text: boolean;
   clipboard_sync_image: boolean;
   clipboard_sync_files: boolean;
@@ -266,9 +263,11 @@ export interface EngineSnapshot {
   active_focus_device_name: string;
   client_connected_host: string | null;
   client_status_message: string;
+  desktop_status: DesktopStatus;
+  desktop_virtual: boolean;
+  desktop_allowed: boolean;
+  grant_id: string;
   udp_fast_lane_active: boolean;
-  audio_bridge_active: boolean;
-  audio_device_name: string | null;
   sidecar_active_peer_id: string | null;
   sidecar_is_virtual: boolean;
   active_file_drag: ActiveFileDragInfo | null;

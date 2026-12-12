@@ -12,10 +12,8 @@ import {
   Clock,
   Copy,
   Crosshair,
-  Eye,
   FileUp,
   FolderOpen,
-  Headphones,
   Laptop,
   Link2,
   Lock,
@@ -32,13 +30,12 @@ import {
   ShieldAlert,
   Sliders,
   Sun,
-  Volume2,
-  VolumeX,
   Wifi,
   Wrench,
   X,
   Zap,
 } from "lucide-react";
+import { DesktopConsent } from "./components/DesktopMode";
 import { AppConfig, EngineSnapshot, PeerProfile, TransferProgress } from "./types";
 import { TopologyCanvas } from "./components/TopologyCanvas";
 import { ClipboardTransfersTab } from "./components/ClipboardTransfersTab";
@@ -73,8 +70,7 @@ export const App: React.FC = () => {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [spinningRefresh, setSpinningRefresh] = useState(false);
   const [repairingPerms, setRepairingPerms] = useState(false);
-  const [busyTool, setBusyTool] = useState<string | null>(null);
-  const [liveAudioVols, setLiveAudioVols] = useState<Record<string, number>>({});
+  const [handoffBusy, setHandoffBusy] = useState(false);
   const bodyRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -229,16 +225,16 @@ export const App: React.FC = () => {
   };
 
   const handleTriggerHandoff = async (targetDeviceId: string | null) => {
-    if (busyTool === "handoff") return;
+    if (handoffBusy) return;
     setErrorMsg(null);
-    setBusyTool("handoff");
+    setHandoffBusy(true);
     try {
       const msg = await invoke<string>("trigger_handoff", { targetDeviceId });
       showToast(msg);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
-      setBusyTool((cur) => (cur === "handoff" ? null : cur));
+      setHandoffBusy(false);
     }
   };
 
@@ -434,7 +430,7 @@ export const App: React.FC = () => {
         )}
       </AnimatePresence>
 
-      {/* Per-Peer Ergonomics / Audio Mixer / Sidecar Control Modal */}
+      {/* Per-device controls */}
       <AnimatePresence>
         {modalPeer && (
           <PeerControlModal
@@ -810,9 +806,6 @@ export const App: React.FC = () => {
                       runAction(() => invoke("open_pip_window", { deviceId, deviceName }))
                     }
                     onToggleSidecar={handleToggleSidecar}
-                    onToggleLivePeek={(enabled) =>
-                      runAction(() => invoke("set_live_oled_peek_enabled", { enabled }))
-                    }
                   />
 
                   <div className="side-deck">
@@ -874,6 +867,7 @@ export const App: React.FC = () => {
                         </button>
                       </div>
 
+                      <DesktopConsent snapshot={snapshot} run={runAction} />
                       <div style={{ marginTop: 15 }}>
                         <div
                           style={{
@@ -1097,11 +1091,11 @@ export const App: React.FC = () => {
                     )}
                   </SpotlightCard>
 
-                  <SpotlightCard delay={0.14}>
+                  <SpotlightCard className="toolbox-panel" delay={0.14}>
                     <div className="panel-head" style={{ marginBottom: 12 }}>
                       <div>
-                        <div className="panel-eyebrow">PRO TOOLBOX // AUDIO & CONTINUITY</div>
-                        <h2 className="panel-title">音频聚合 · 实时预览 · 快捷接力</h2>
+                        <div className="panel-eyebrow">PRO TOOLBOX // CONTINUITY</div>
+                        <h2 className="panel-title">快捷接力 · 剪贴板时光机</h2>
                       </div>
                       <button
                         className="key-btn key-btn-sm"
@@ -1111,75 +1105,16 @@ export const App: React.FC = () => {
                       </button>
                     </div>
 
-                    {/* Flagship 4-Key Tactile Toolbox */}
                     <div className="toolbox-grid">
                       <button
-                        className={`toolbox-key ${snapshot.audio_bridge_active ? "active-green" : ""}`}
-                        disabled={busyTool === "audio"}
-                        onClick={async () => {
-                          if (busyTool === "audio") return;
-                          setBusyTool("audio");
-                          try {
-                            await runAction(() =>
-                              invoke("set_audio_bridge_enabled", {
-                                enabled: !snapshot.audio_bridge_active,
-                              })
-                            );
-                          } finally {
-                            setBusyTool((cur) => (cur === "audio" ? null : cur));
-                          }
-                        }}
-                      >
-                        <Headphones size={15} />
-                        <span>音频聚合</span>
-                        <span className="toolbox-state">
-                          {busyTool === "audio"
-                            ? "切换中…"
-                            : snapshot.audio_bridge_active
-                            ? "LIVE"
-                            : "OFF"}
-                        </span>
-                      </button>
-
-                      <button
-                        className={`toolbox-key ${
-                          snapshot.config.live_oled_peek_enabled ? "active-orange" : ""
-                        }`}
-                        disabled={snapshot.role !== "host" || busyTool === "oled"}
-                        onClick={async () => {
-                          if (busyTool === "oled") return;
-                          setBusyTool("oled");
-                          try {
-                            await runAction(() =>
-                              invoke("set_live_oled_peek_enabled", {
-                                enabled: !snapshot.config.live_oled_peek_enabled,
-                              })
-                            );
-                          } finally {
-                            setBusyTool((cur) => (cur === "oled" ? null : cur));
-                          }
-                        }}
-                      >
-                        <Eye size={15} />
-                        <span>OLED 预览</span>
-                        <span className="toolbox-state">
-                          {busyTool === "oled"
-                            ? "切换中…"
-                            : snapshot.config.live_oled_peek_enabled
-                            ? "ON"
-                            : "OFF"}
-                        </span>
-                      </button>
-
-                      <button
                         className="toolbox-key"
-                        disabled={!canSendFiles || busyTool === "handoff"}
+                        disabled={!canSendFiles || handoffBusy}
                         onClick={() => handleTriggerHandoff(null)}
                       >
                         <Send size={15} />
                         <span>Handoff</span>
                         <span className="toolbox-state">
-                          {busyTool === "handoff" ? "接力中…" : "CTRL+ALT+B"}
+                          {handoffBusy ? "接力中…" : "CTRL+ALT+B"}
                         </span>
                       </button>
 
@@ -1192,98 +1127,6 @@ export const App: React.FC = () => {
                         <span className="toolbox-state">{snapshot.vault_items.length} 条</span>
                       </button>
                     </div>
-
-                    {/* Inline Multi-Peer LAN Audio Mixer when active */}
-                    {snapshot.audio_bridge_active && snapshot.peers.length > 0 && (
-                      <div className="list-stack" style={{ marginTop: 11, marginBottom: 12 }}>
-                        {snapshot.peers.map((peer) => (
-                          <div key={peer.device_id} className="tactile-row" style={{ padding: "8px 11px" }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-                              <button
-                                className="key-icon-btn"
-                                style={{ width: 26, height: 26, flexShrink: 0 }}
-                                title={peer.profile.audio_muted ? "取消静音" : "静音"}
-                                onClick={() =>
-                                  handleUpdatePeerProfile(peer.device_id, {
-                                    ...peer.profile,
-                                    audio_muted: !peer.profile.audio_muted,
-                                  })
-                                }
-                              >
-                                {peer.profile.audio_muted ? (
-                                  <VolumeX size={12.5} color="var(--signal-orange)" />
-                                ) : (
-                                  <Volume2 size={12.5} color="#149954" />
-                                )}
-                              </button>
-                              <div style={{ minWidth: 0, flex: 1 }}>
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    fontSize: 12,
-                                    fontWeight: 650,
-                                  }}
-                                >
-                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                    {peer.device_name}
-                                  </span>
-                                  <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>
-                                    {Math.round(
-                                      (liveAudioVols[peer.device_id] ?? peer.profile.audio_volume) * 100
-                                    )}
-                                    %
-                                  </span>
-                                </div>
-                                <div className="vu-meter-track" style={{ marginTop: 4 }}>
-                                  <div
-                                    className="vu-meter-fill"
-                                    style={{
-                                      width: `${
-                                        peer.profile.audio_muted
-                                          ? 0
-                                          : Math.min(100, Math.round(peer.audio_level * 100))
-                                      }%`,
-                                    }}
-                                  />
-                                </div>
-                              </div>
-                            </div>
-                            <input
-                              type="range"
-                              className="hardware-slider"
-                              style={{ width: 78, flex: "none" }}
-                              min={0}
-                              max={1.5}
-                              step={0.05}
-                              value={liveAudioVols[peer.device_id] ?? peer.profile.audio_volume}
-                              onChange={(e) => {
-                                const vol = Number(e.target.value);
-                                setLiveAudioVols((prev) => ({ ...prev, [peer.device_id]: vol }));
-                                invoke("set_peer_audio_gain", {
-                                  deviceId: peer.device_id,
-                                  volume: vol,
-                                  muted: peer.profile.audio_muted,
-                                }).catch(() => {});
-                              }}
-                              onPointerUp={(e) => {
-                                const vol = Number((e.target as HTMLInputElement).value);
-                                setLiveAudioVols((prev) => {
-                                  const next = { ...prev };
-                                  delete next[peer.device_id];
-                                  return next;
-                                });
-                                handleUpdatePeerProfile(peer.device_id, {
-                                  ...peer.profile,
-                                  audio_volume: vol,
-                                });
-                              }}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
 
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 11, marginBottom: 12 }}>
                       <span

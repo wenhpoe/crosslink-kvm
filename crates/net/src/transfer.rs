@@ -251,7 +251,7 @@ pub async fn send_pin_image_bulk(
         .await
 }
 
-/// Send a Live OLED Peek / PiP / Sidecar JPEG display frame over the BulkTransfer stream.
+/// Send a PiP / Sidecar JPEG display frame over the BulkTransfer stream.
 pub async fn send_screen_frame_bulk(
     writer: &mut EncryptedWriter,
     device_id: String,
@@ -457,6 +457,9 @@ where
                 quality,
                 jpeg_bytes,
             } => {
+                if quality == StreamQuality::Reserved {
+                    continue;
+                }
                 return Ok(BulkReceivedItem::ScreenFrame {
                     device_id,
                     monitor_index,

@@ -1,16 +1,13 @@
 use super::*;
 use tempfile::TempDir;
 
-// The WASAPI enumerator is process-wide but its COM apartment belongs to the
-// first probing thread. Separate test runtimes must not share that device.
-pub(super) fn is_audio_capture_supported() -> bool {
-    false
-}
-
 // Exercise the host listener without installing system-wide hooks.
-struct NoCapture;
+pub(super) struct NoCapture;
 
 impl InputCaptureHandle for NoCapture {
+    fn left_button_down(&self) -> bool {
+        false
+    }
     fn enter_remote_mode(&self, _: i32, _: i32) {}
     fn exit_remote_mode(&self, _: i32, _: i32) {}
     fn is_remote_captured(&self) -> bool {
@@ -65,7 +62,7 @@ async fn paused_host_reopens_saved_port_after_exit_and_stop_cancels_next_restore
     TcpListener::bind(addr).await.unwrap();
 }
 
-fn isolated_engine(dir: &TempDir) -> Arc<KvmEngine> {
+pub(super) fn isolated_engine(dir: &TempDir) -> Arc<KvmEngine> {
     KvmEngine::with_storage(
         dir.path().join("config.json"),
         ClipboardVault::load_from_path(dir.path().join("vault.json")),
@@ -312,10 +309,10 @@ async fn revocation_releases_focus_and_an_old_connection_cannot_remove_its_repla
                 identity: mock_host(),
                 ip: "127.0.0.1".into(),
                 mac_address: None,
-                audio_supported: false,
-                audio_streaming: false,
                 virtual_display_supported: false,
                 screen_streaming: false,
+                desktop_status: DesktopStatus::Unsupported,
+                desktop_capable: false,
                 inject_ready: Some(true),
                 screen,
                 rtt_ms: None,

@@ -207,6 +207,47 @@ unsafe extern "system" fn monitor_enum_proc(
     TRUE
 }
 
+pub(super) fn desktop_output() -> Option<super::DesktopOutput> {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+    unsafe {
+        let mut monitors: Vec<MonitorRect> = Vec::new();
+        let ok = EnumDisplayMonitors(
+            null_mut(), null(), Some(monitor_enum_proc),
+            (&mut monitors as *mut Vec<MonitorRect>) as LPARAM,
+        );
+        if ok == 0 || monitors.len() != 1 {
+            return None;
+        }
+        let monitor = monitors.pop()?;
+        if !monitor.is_primary || monitor.width < 2 || monitor.height < 2 {
+            return None;
+        }
+        for index in 0..128 {
+            let mut adapter: DISPLAY_DEVICEW = std::mem::zeroed();
+            adapter.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(null(), index, &mut adapter, 0) == 0 {
+                break;
+            }
+            // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
+            if adapter.StateFlags & 5 != 5 {
+                continue;
+            }
+            let mut panel: DISPLAY_DEVICEW = std::mem::zeroed();
+            panel.cb = adapter.cb;
+            if EnumDisplayDevicesW(adapter.DeviceName.as_ptr(), 0, &mut panel, 1) == 0 {
+                return None;
+            }
+            let id = String::from_utf16_lossy(&panel.DeviceID).trim_end_matches('\0').to_owned();
+            let hardware = String::from_utf16_lossy(&adapter.DeviceID).to_ascii_lowercase();
+            let name = String::from_utf16_lossy(&adapter.DeviceString);
+            let virtual_display = hardware.contains("mttvdd")
+                || name.trim_end_matches('\0') == "Virtual Display Driver";
+            return (!id.is_empty()).then_some(super::DesktopOutput { id, virtual_display, monitor });
+        }
+    }
+    None
+}
+
 pub fn get_screen_info() -> ScreenInfo {
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);

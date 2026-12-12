@@ -343,7 +343,7 @@ async fn e2e_v020_handoff_sidecar_screen_frame_and_vault() {
         ctrl.writer
             .send(&ControlMessage::PeerInfo {
                 mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
-                audio_supported: true,
+                reserved: false,
                 virtual_display_supported: true,
             })
             .await
@@ -418,7 +418,7 @@ async fn e2e_v020_handoff_sidecar_screen_frame_and_vault() {
     assert!(matches!(
         m1,
         ControlMessage::PeerInfo {
-            audio_supported: true,
+            reserved: false,
             virtual_display_supported: true,
             ..
         }

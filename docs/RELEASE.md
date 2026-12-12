@@ -10,7 +10,7 @@
 
 | # | 文件路径 | 更新内容 |
 | :--- | :--- | :--- |
-| 1 | `Cargo.toml` | `[workspace.package] version = "x.y.z"`（全部 8 个内部 Crate 继承该版本，随后运行 `cargo check` 自动更新 `Cargo.lock`） |
+| 1 | `Cargo.toml` | `[workspace.package] version = "x.y.z"`（全部 7 个内部 Crate 继承该版本，随后运行 `cargo check` 自动更新 `Cargo.lock`） |
 | 2 | `package.json` | `"version": "x.y.z"` |
 | 3 | `src-tauri/tauri.conf.json` | `"version": "x.y.z"`（`tauri-action` 读取此字段作为 `v__VERSION__` 与 `latest.json` 版本号） |
 | 4 | `src/hooks/useAutoUpdater.ts` | `useState("x.y.z")` 兜底初始版本号 |
