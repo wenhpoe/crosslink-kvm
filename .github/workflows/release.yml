@@ -69,14 +69,13 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — Windows 无屏桌面切换与工具箱调整
+            ## CrossLink KVM v__VERSION__ — 无屏模式低延迟优化
 
-            - 两端更新后，可在拓扑仪中为 Windows 工作机选择「无屏」。鼠标移过相邻边缘，主控全屏显示工作机桌面，沿原路移回即可返回。
-            - 工作机须已登录 Windows，只启用一块显示输出（可用虚拟屏），并在本次连接中允许桌面共享。断线重连需重新授权，暂不支持开机或锁屏界面登录。
-            - 画面就绪后才切换键鼠，连接中断时自动返回主控。按 Ctrl + Alt + Esc 可紧急返回。
-            - 移除局域网音频聚合和拓扑卡片实时缩略预览，保留画中画和随航副屏。
+            - **采集与编码加速（Windows 工作机）**：改用常驻 DXGI Desktop Duplication + WIC SIMD 原生 JPEG 编码（保留 GDI DIBSection 自动回退），跳过静态画面重复编码，并将动态帧率上限提升至 60 FPS，同时按网络耗时自适应调节画质。
+            - **网络与主控渲染零轮询**：桌面画面通道启用 WMM `AC_VI` 低延迟 QoS 与原地零拷贝加解密；主控端改用事件驱动二进制 IPC、`createImageBitmap` 后台解码与独立 GPU 光标图层，大幅降低画面与指针操作延迟。
+            - **窗口预热瞬时切入**：Windows / Linux 主控端预热隐藏无屏窗口，边缘切换无需等待 WebView 冷启动，同时保持与 v0.3.7 协议完全兼容。
 
-            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.7/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
+            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.8/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

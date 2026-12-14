@@ -57,7 +57,7 @@ use crosslink_protocol::{
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -325,6 +325,13 @@ pub struct KvmEngine {
     last_transfer_emit_ms: AtomicU64,
     cached_local_ip: RwLock<(Instant, String)>,
     cached_diagnostics: RwLock<(Instant, PlatformDiagnostics)>,
+    viewer_session_notify: Arc<tokio::sync::Notify>,
+    desktop_viewer_active: Arc<AtomicBool>,
+    desktop_viewer_pending: Arc<AtomicBool>,
+    desktop_cursor_packed: AtomicU64,
+    desktop_cursor_seq: AtomicU32,
+    desktop_cursor_ms: AtomicU64,
+    desktop_cursor_notify: Arc<tokio::sync::Notify>,
 }
 
 impl KvmEngine {
@@ -431,6 +438,13 @@ impl KvmEngine {
             last_transfer_emit_ms: AtomicU64::new(0),
             cached_local_ip: RwLock::new((Instant::now(), local_lan_ipv4())),
             cached_diagnostics: RwLock::new((Instant::now(), check_platform_diagnostics())),
+            viewer_session_notify: Arc::new(tokio::sync::Notify::new()),
+            desktop_viewer_active: Arc::new(AtomicBool::new(false)),
+            desktop_viewer_pending: Arc::new(AtomicBool::new(false)),
+            desktop_cursor_packed: AtomicU64::new(u64::MAX),
+            desktop_cursor_seq: AtomicU32::new(0),
+            desktop_cursor_ms: AtomicU64::new(0),
+            desktop_cursor_notify: Arc::new(tokio::sync::Notify::new()),
         });
 
         let diag = engine.cached_platform_diagnostics();
@@ -1209,6 +1223,8 @@ impl KvmEngine {
                     // - Any click/key/wheel/edge event flushes accumulated deltas immediately first.
                     let wait = if pending_mouse.is_some() {
                         MOUSE_COALESCE_WINDOW.saturating_sub(last_mouse_send.elapsed())
+                    } else if engine_cap.desktop_viewer_pending.load(Ordering::Relaxed) {
+                        Duration::from_millis(4)
                     } else if edge_dwell.is_some() {
                         Duration::from_millis(12)
                     } else {
@@ -2986,6 +3002,14 @@ impl KvmEngine {
                     }
                     capture.enter_remote_mode(anchor_x, anchor_y);
                 }
+                if let Some(hr) = hot_remote.as_ref() {
+                    let vw = hr.screen.virtual_width.max(1) as f32;
+                    let vh = hr.screen.virtual_height.max(1) as f32;
+                    self.update_desktop_cursor(
+                        (hr.cursor_x - hr.screen.virtual_x) as f32 / vw,
+                        (hr.cursor_y - hr.screen.virtual_y) as f32 / vh,
+                    );
+                }
                 self.emit_overlay(OverlayEffectEvent::EdgePortal {
                     edge,
                     normalized_pos: norm_pos,
@@ -3037,6 +3061,14 @@ impl KvmEngine {
                                 if inside {
                                     hr.cursor_x = nx;
                                     hr.cursor_y = ny;
+                                    if self.desktop_viewer_active.load(Ordering::Relaxed) {
+                                        let vw = hr.screen.virtual_width.max(1) as f32;
+                                        let vh = hr.screen.virtual_height.max(1) as f32;
+                                        self.update_desktop_cursor(
+                                            (nx - min_x) as f32 / vw,
+                                            (ny - min_y) as f32 / vh,
+                                        );
+                                    }
                                     let sent_udp = hr
                                         .udp_peer
                                         .as_ref()

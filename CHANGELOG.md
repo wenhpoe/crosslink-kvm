@@ -1,8 +1,16 @@
 # CrossLink KVM 版本变更日志（Changelog）
 
-本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.7` 的功能演进、底层重构与稳定性修复。
+本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.8` 的功能演进、底层重构与稳定性修复。
 
 ---
+
+## [v0.3.8] — 2026-12-14
+### 无屏模式低延迟优化
+- **采集与编码加速（Windows 工作机）**：改用常驻 DXGI Desktop Duplication + WIC SIMD 原生 JPEG 编码（保留 GDI DIBSection 自动回退），跳过静态画面重复编码，并将动态帧率上限提升至 60 FPS，同时按网络耗时自适应调节画质。
+- **网络与主控渲染零轮询**：桌面画面通道启用 WMM `AC_VI` 低延迟 QoS 与原地零拷贝加解密；主控端改用事件驱动二进制 IPC、`createImageBitmap` 后台解码与独立 GPU 光标图层，大幅降低画面与指针操作延迟。
+- **窗口预热瞬时切入**：Windows / Linux 主控端预热隐藏无屏窗口，边缘切换无需等待 WebView 冷启动，同时保持与 `v0.3.7` 协议完全兼容。
+
+[查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.8/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
 
 ## [v0.3.7] — 2026-12-12
 ### Windows 无屏桌面切换与工具箱调整

@@ -38,6 +38,7 @@ counters!(
     frame_received,
     frame_sent,
     frame_dropped,
+    desktop_cursor,
     encode_us,
     frames_encoded,
     udp_rejected,

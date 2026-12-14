@@ -516,6 +516,18 @@ pub fn encode_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
     Ok(bytes)
 }
 
+/// Serialize `msg` directly into `out` (appending to existing prefix bytes) with zero intermediate Vec.
+pub fn encode_message_into<T: Serialize>(msg: &T, out: &mut Vec<u8>) -> Result<usize, ProtocolError> {
+    let start = out.len();
+    bincode::serialize_into(&mut *out, msg)?;
+    let written = out.len() - start;
+    if written > MAX_FRAME_SIZE {
+        out.truncate(start);
+        return Err(ProtocolError::FrameTooLarge(written));
+    }
+    Ok(written)
+}
+
 pub fn decode_message<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ProtocolError> {
     if bytes.len() > MAX_FRAME_SIZE {
         return Err(ProtocolError::FrameTooLarge(bytes.len()));

@@ -6,6 +6,8 @@ pub fn window_kind(label: &str) -> &'static str {
         "vault" => "vault",
         "sidecar" => "sidecar",
         "pip" => "pip",
+        "desktop" => "desktop",
+        s if s.starts_with("desktop-") => "desktop",
         s if s.starts_with("pin-") => "pin",
         _ => "other",
     }

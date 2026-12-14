@@ -196,8 +196,11 @@ async fn get_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, Stri
 
 #[tauri::command]
 #[tracing::instrument(target = "command", skip_all, err)]
-async fn start_host(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+async fn start_host(app: AppHandle, state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     state.engine.start_host().await?;
+    if state.engine.has_headless_peer() {
+        desktop::warm_window(app);
+    }
     Ok(state.engine.snapshot().await)
 }
 
@@ -342,11 +345,15 @@ fn set_window_theme(app: AppHandle, theme: String) {
 #[tauri::command]
 #[tracing::instrument(target = "command", skip_all, err)]
 async fn update_peer_profile(
+    app: AppHandle,
     state: State<'_, AppState>,
     device_id: String,
     profile: PeerProfile,
 ) -> Result<EngineSnapshot, String> {
     state.engine.update_peer_profile(device_id, profile).await?;
+    if state.engine.has_headless_peer() {
+        desktop::warm_window(app);
+    }
     Ok(state.engine.snapshot().await)
 }
 
@@ -2369,6 +2376,13 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut rx = eng_bg.subscribe();
                 eng_bg.start_services();
+                if eng_bg.has_headless_peer() {
+                    let warm_app = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        desktop::warm_window(warm_app);
+                    });
+                }
                 let mut last_permissions = None;
                 loop {
                     match rx.recv().await {
@@ -2650,6 +2664,11 @@ pub fn run() {
                         snip_pins_close.snip_opening.store(false, Ordering::Release);
                         let _ = window.hide();
                     }
+                    "desktop" => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        engine_close.dismiss_active_view();
+                    }
                     label if label.starts_with("pin-") => {
                         // Only remove the Pin record whose active `window_label` matches this
                         // exact closing window (prevents a deferred old window from deleting a
@@ -2700,7 +2719,9 @@ pub fn run() {
             update_peer_profile,
             desktop::open_display_manager,
             desktop::allow_desktop,
+            desktop::desktop_wait_session,
             desktop::desktop_frame,
+            desktop::desktop_cursor,
             desktop::desktop_rendered,
             sync_lock_all,
             wake_device,

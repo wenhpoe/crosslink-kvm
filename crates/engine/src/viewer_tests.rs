@@ -308,3 +308,69 @@ async fn encrypted_video_rejects_wrong_request_before_accepting_valid_frame() {
         assert!(engine.inner.read().viewer.is_none());
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn event_driven_viewer_frame_state_and_cursor_wake_without_polling() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let dir = TempDir::new().unwrap();
+        let engine = isolated_engine(&dir);
+        let _rx = configure(&engine);
+
+        // Warm window waiter wakes immediately when a new session begins.
+        let eng_sess = engine.clone();
+        let wait_sess = tokio::spawn(async move { eng_sess.wait_desktop_session("").await });
+        tokio::task::yield_now().await;
+        let (id, _) = request(&engine);
+        assert_eq!(wait_sess.await.unwrap().as_deref(), Some(id.as_str()));
+
+        // Frame waiter & state waiter wake immediately on frame arrival and inline confirm.
+        let eng_frame = engine.clone();
+        let id_f = id.clone();
+        let wait_f1 = tokio::spawn(async move { eng_frame.wait_desktop_frame_raw(&id_f, 0, 0).await });
+
+        let eng_state = engine.clone();
+        let id_s = id.clone();
+        let wait_painted = tokio::spawn(async move { eng_state.wait_viewer_state(&id_s, false).await });
+        tokio::task::yield_now().await;
+
+        let notify = {
+            let mut g = engine.inner.write();
+            let v = g.viewer.as_mut().unwrap();
+            v.seq = 1;
+            v.frame = Some(Arc::new(frame()));
+            v.received = Instant::now();
+            Arc::clone(&v.frame_notify)
+        };
+        notify.notify_waiters();
+
+        let (seq1, f1, cur1) = wait_f1.await.unwrap().unwrap();
+        assert_eq!(seq1, 1);
+        assert_eq!(f1.width, 2);
+        assert_eq!(cur1, Some((0.5, 0.2)));
+
+        // Calling wait_desktop_frame_raw with rendered=1 confirms frame 1 inline and wakes wait_viewer_state!
+        let eng_frame2 = engine.clone();
+        let id_f2 = id.clone();
+        let wait_f2 = tokio::spawn(async move { eng_frame2.wait_desktop_frame_raw(&id_f2, 1, 1).await });
+        assert_eq!(wait_painted.await.unwrap(), Some(true));
+        assert!(engine.window_ready(&id));
+        assert!(engine.prepare_view(&mut engine.inner.write(), "win", Edge::Left));
+
+        // Live cursor wakes immediately during Active phase.
+        let eng_cur = engine.clone();
+        let id_c = id.clone();
+        let wait_cur = tokio::spawn(async move { eng_cur.wait_desktop_cursor(&id_c, 0).await });
+        tokio::task::yield_now().await;
+        engine.update_desktop_cursor(0.75, 0.25);
+        let (cseq, cx, cy) = wait_cur.await.unwrap().unwrap();
+        assert!(cseq >= 1);
+        assert!((cx - 0.75).abs() < 1e-5 && (cy - 0.25).abs() < 1e-5);
+
+        // Closing the view immediately wakes & terminates pending waiters.
+        engine.inner.write().close_view();
+        assert!(wait_f2.await.unwrap().is_err());
+        assert!(!engine.desktop_viewer_active.load(Ordering::Acquire));
+    })
+    .await
+    .unwrap();
+}

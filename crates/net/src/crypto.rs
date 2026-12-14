@@ -144,6 +144,43 @@ impl CipherHalf {
             .decrypt(nonce, ciphertext)
             .map_err(|_| CryptoError::DecryptFailed)
     }
+
+    /// Zero-allocation in-place encryption of `buf[start..]`, appending the 16-byte Poly1305 tag.
+    /// Returns the total ciphertext length (`plaintext.len() + 16`).
+    pub fn encrypt_in_place_into(
+        &mut self,
+        buf: &mut Vec<u8>,
+        start: usize,
+    ) -> Result<usize, CryptoError> {
+        if start > buf.len() {
+            return Err(CryptoError::EncryptFailed);
+        }
+        let nonce_bytes = self.next_nonce()?;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(nonce, b"", &mut buf[start..])
+            .map_err(|_| CryptoError::EncryptFailed)?;
+        buf.extend_from_slice(tag.as_slice());
+        Ok(buf.len() - start)
+    }
+
+    /// Zero-allocation in-place decryption of `buf` (ciphertext + 16-byte Poly1305 tag).
+    /// Returns the plaintext length (`buf.len() - 16`) residing in `buf[..pt_len]`.
+    pub fn decrypt_in_place(&mut self, buf: &mut [u8]) -> Result<usize, CryptoError> {
+        if buf.len() < 16 {
+            return Err(CryptoError::DecryptFailed);
+        }
+        let pt_len = buf.len() - 16;
+        let nonce_bytes = self.next_nonce()?;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let (pt, tag_bytes) = buf.split_at_mut(pt_len);
+        let tag = Tag::from_slice(tag_bytes);
+        self.cipher
+            .decrypt_in_place_detached(nonce, b"", pt, tag)
+            .map_err(|_| CryptoError::DecryptFailed)?;
+        Ok(pt_len)
+    }
 }
 
 pub struct SessionCipherPair {
@@ -339,5 +376,17 @@ mod tests {
         let ct2 = client.tx.encrypt(b"reply from client").unwrap();
         let pt2 = server.rx.decrypt(&ct2).unwrap();
         assert_eq!(pt2, b"reply from client");
+
+        // Verify zero-alloc in-place methods are wire-identical to allocating encrypt/decrypt.
+        let mut frame = vec![0u8, 0, 0, 0];
+        frame.extend_from_slice(b"desktop video frame payload");
+        let ct_len = server.tx.encrypt_in_place_into(&mut frame, 4).unwrap();
+        assert_eq!(ct_len, b"desktop video frame payload".len() + 16);
+        let pt3 = client.rx.decrypt(&frame[4..]).unwrap();
+        assert_eq!(pt3, b"desktop video frame payload");
+
+        let mut ct4 = client.tx.encrypt(b"in-place decrypt check").unwrap();
+        let pt4_len = server.rx.decrypt_in_place(&mut ct4).unwrap();
+        assert_eq!(&ct4[..pt4_len], b"in-place decrypt check");
     }
 }

@@ -11,7 +11,7 @@ use crate::crypto::{
     random_nonce32, verify_auth_proof, CipherHalf, CryptoError,
 };
 use crosslink_protocol::{
-    decode_message, encode_message, ChannelKind, DeviceIdentity, HandshakeAck,
+    decode_message, encode_message, encode_message_into, ChannelKind, DeviceIdentity, HandshakeAck,
     HandshakeClientFinish, HandshakeClientHello, HandshakeServerHello, ProtocolError, ScreenInfo,
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
 };
@@ -88,26 +88,30 @@ async fn read_plain_frame<T: for<'de> Deserialize<'de>>(
     Ok(decode_message(&payload)?)
 }
 
-/// Tag interactive low-latency sockets (ControlInput TCP & UDP Fast-Lane) with:
-/// - IPv4 `IP_TOS = 0xB8` (DSCP 46 EF / Wi-Fi WMM `AC_VO` highest-priority voice/real-time queue)
-/// - macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VO` (keeps Apple Silicon Wi-Fi out of 200ms DTIM sleep!)
-/// - Low-jitter 256 KiB kernel buffers (while keeping BulkTransfer unmarked so file copies never starve input).
-pub(crate) fn tune_low_latency_tcp(stream: &TcpStream, is_control: bool) {
+/// Tag interactive low-latency sockets (`ControlInput` and `Desktop`) with:
+/// - `ControlInput`: `IP_TOS = 0xB8` (DSCP 46 EF / Wi-Fi WMM `AC_VO` highest-priority voice/HID),
+///   macOS `NET_SERVICE_TYPE_VO`, 256 KiB buffers.
+/// - `Desktop`: `IP_TOS = 0x88` (DSCP 34 AF41 / Wi-Fi WMM `AC_VI` interactive video — keeps Wi-Fi
+///   out of DTIM power-save sleep while staying strictly below `AC_VO` HID input), macOS
+///   `NET_SERVICE_TYPE_VI`, 512 KiB buffers.
+/// - `BulkTransfer`: unmarked (`TCP_NODELAY` only) so file copies never starve input or video.
+pub(crate) fn tune_low_latency_tcp(stream: &TcpStream, channel: ChannelKind) {
     let _ = stream.set_nodelay(true);
-    if !is_control {
-        return;
-    }
+    let (tos, buf_size, mac_service) = match channel {
+        ChannelKind::ControlInput => (0xB8u32, 256 * 1024, 4), // AC_VO / NET_SERVICE_TYPE_VO
+        ChannelKind::Desktop => (0x88u32, 512 * 1024, 3),      // AC_VI / NET_SERVICE_TYPE_VI
+        ChannelKind::BulkTransfer => return,
+    };
     let sock = SockRef::from(stream);
-    let _ = sock.set_tos(0xB8);
-    let _ = sock.set_send_buffer_size(256 * 1024);
-    let _ = sock.set_recv_buffer_size(256 * 1024);
+    let _ = sock.set_tos(tos);
+    let _ = sock.set_send_buffer_size(buf_size);
+    let _ = sock.set_recv_buffer_size(buf_size);
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::io::AsRawFd;
-        // SO_NET_SERVICE_TYPE = 0x1116, NET_SERVICE_TYPE_VO = 4 (interactive low-latency voice/HID)
+        // SO_NET_SERVICE_TYPE = 0x1116, NET_SERVICE_TYPE_VI = 3, NET_SERVICE_TYPE_VO = 4
         const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
-        const NET_SERVICE_TYPE_VO: libc::c_int = 4;
-        let val = NET_SERVICE_TYPE_VO;
+        let val: libc::c_int = mac_service;
         unsafe {
             libc::setsockopt(
                 stream.as_raw_fd(),
@@ -118,6 +122,8 @@ pub(crate) fn tune_low_latency_tcp(stream: &TcpStream, is_control: bool) {
             );
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = mac_service;
 }
 
 pub(crate) fn tune_low_latency_udp(socket: &std::net::UdpSocket) {
@@ -143,10 +149,18 @@ pub(crate) fn tune_low_latency_udp(socket: &std::net::UdpSocket) {
     }
 }
 
+fn retained_buf_limit(channel: ChannelKind) -> usize {
+    match channel {
+        ChannelKind::ControlInput => 64 * 1024,
+        ChannelKind::Desktop | ChannelKind::BulkTransfer => 2 * 1024 * 1024,
+    }
+}
+
 pub struct EncryptedReader {
     reader: OwnedReadHalf,
     cipher: CipherHalf,
     buf: Vec<u8>,
+    max_retained_buf: usize,
 }
 
 impl EncryptedReader {
@@ -159,12 +173,13 @@ impl EncryptedReader {
         }
         self.buf.resize(len, 0);
         self.reader.read_exact(&mut self.buf).await?;
-        let plaintext = self.cipher.decrypt(&self.buf)?;
-        // Shrink scratch buffer back down if a large clipboard/file frame temporarily grew it.
-        if self.buf.capacity() > 64 * 1024 {
+        let pt_len = self.cipher.decrypt_in_place(&mut self.buf)?;
+        let decoded = decode_message(&self.buf[..pt_len])?;
+        // Shrink scratch buffer back down if a rare huge frame temporarily grew it past the channel budget.
+        if self.buf.capacity() > self.max_retained_buf {
             self.buf = Vec::with_capacity(4096);
         }
-        Ok(decode_message(&plaintext)?)
+        Ok(decoded)
     }
 }
 
@@ -172,19 +187,18 @@ pub struct EncryptedWriter {
     writer: OwnedWriteHalf,
     cipher: CipherHalf,
     frame_buf: Vec<u8>,
+    max_retained_buf: usize,
 }
 
 impl EncryptedWriter {
     pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<(), NetError> {
-        let plaintext = encode_message(msg)?;
-        let ciphertext = self.cipher.encrypt(&plaintext)?;
-        let len = ciphertext.len() as u32;
         self.frame_buf.clear();
-        self.frame_buf.reserve(4 + ciphertext.len());
-        self.frame_buf.extend_from_slice(&len.to_be_bytes());
-        self.frame_buf.extend_from_slice(&ciphertext);
+        self.frame_buf.extend_from_slice(&[0u8; 4]);
+        encode_message_into(msg, &mut self.frame_buf)?;
+        let ct_len = self.cipher.encrypt_in_place_into(&mut self.frame_buf, 4)? as u32;
+        self.frame_buf[..4].copy_from_slice(&ct_len.to_be_bytes());
         self.writer.write_all(&self.frame_buf).await?;
-        if self.frame_buf.capacity() > 64 * 1024 {
+        if self.frame_buf.capacity() > self.max_retained_buf {
             self.frame_buf = Vec::with_capacity(4096);
         }
         Ok(())
@@ -290,7 +304,13 @@ pub async fn accept_handshake(
             tx_prefix: ciphers.udp_tx_prefix,
             rx_prefix: ciphers.udp_rx_prefix,
         };
-        tune_low_latency_tcp(&stream, client_hello.channel == ChannelKind::ControlInput);
+        tune_low_latency_tcp(&stream, client_hello.channel);
+        let max_retained_buf = retained_buf_limit(client_hello.channel);
+        let init_cap = if client_hello.channel == ChannelKind::Desktop {
+            256 * 1024
+        } else {
+            4096
+        };
         let (read_half, write_half) = stream.into_split();
         Ok(HandshakedConnection {
             binding: transcript,
@@ -302,12 +322,14 @@ pub async fn accept_handshake(
             reader: EncryptedReader {
                 reader: read_half,
                 cipher: ciphers.rx,
-                buf: Vec::with_capacity(4096),
+                buf: Vec::with_capacity(init_cap),
+                max_retained_buf,
             },
             writer: EncryptedWriter {
                 writer: write_half,
                 cipher: ciphers.tx,
-                frame_buf: Vec::with_capacity(4096),
+                frame_buf: Vec::with_capacity(init_cap),
+                max_retained_buf,
             },
             udp_keys,
         })
@@ -389,7 +411,13 @@ pub async fn connect_handshake(
             tx_prefix: ciphers.udp_tx_prefix,
             rx_prefix: ciphers.udp_rx_prefix,
         };
-        tune_low_latency_tcp(&stream, channel == ChannelKind::ControlInput);
+        tune_low_latency_tcp(&stream, channel);
+        let max_retained_buf = retained_buf_limit(channel);
+        let init_cap = if channel == ChannelKind::Desktop {
+            256 * 1024
+        } else {
+            4096
+        };
         let (read_half, write_half) = stream.into_split();
         Ok(HandshakedConnection {
             binding: transcript,
@@ -401,12 +429,14 @@ pub async fn connect_handshake(
             reader: EncryptedReader {
                 reader: read_half,
                 cipher: ciphers.rx,
-                buf: Vec::with_capacity(4096),
+                buf: Vec::with_capacity(init_cap),
+                max_retained_buf,
             },
             writer: EncryptedWriter {
                 writer: write_half,
                 cipher: ciphers.tx,
-                frame_buf: Vec::with_capacity(4096),
+                frame_buf: Vec::with_capacity(init_cap),
+                max_retained_buf,
             },
             udp_keys,
         })

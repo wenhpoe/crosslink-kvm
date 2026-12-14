@@ -1,10 +1,32 @@
 use super::*;
 use crosslink_protocol::DesktopFrame;
 use serde::Serialize;
+use tokio::sync::Notify;
 
 #[cfg(test)]
 #[path = "viewer_tests.rs"]
 mod tests;
+
+const CURSOR_UNSET: u64 = u64::MAX;
+
+#[inline]
+fn pack_cursor(x: f32, y: f32) -> u64 {
+    (x.to_bits() as u64) | ((y.to_bits() as u64) << 32)
+}
+
+#[inline]
+fn unpack_cursor(packed: u64) -> Option<(f32, f32)> {
+    if packed == CURSOR_UNSET {
+        return None;
+    }
+    let x = f32::from_bits(packed as u32);
+    let y = f32::from_bits((packed >> 32) as u32);
+    if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+        Some((x, y))
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -28,6 +50,10 @@ pub(super) struct Viewer {
     pub(super) frame: Option<Arc<DesktopFrame>>,
     pub(super) received: Instant,
     pub(super) seq: u64,
+    pub(super) frame_notify: Arc<Notify>,
+    pub(super) state_notify: Arc<Notify>,
+    active_flag: Arc<AtomicBool>,
+    pending_flag: Arc<AtomicBool>,
     id: String,
     edge: Edge,
     rendered: u64,
@@ -35,21 +61,42 @@ pub(super) struct Viewer {
     started: Instant,
     phase: Phase,
     control: mpsc::Sender<ControlMessage>,
-    stop: mpsc::OwnedPermit<ControlMessage>,
+    stop: Option<mpsc::OwnedPermit<ControlMessage>>,
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.active_flag.store(false, Ordering::Release);
+        self.pending_flag.store(false, Ordering::Release);
+        self.frame_notify.notify_waiters();
+        self.state_notify.notify_waiters();
+    }
 }
 
 impl Viewer {
-    fn new(peer: &str, edge: Edge, control: mpsc::Sender<ControlMessage>) -> Option<Self> {
+    fn new(
+        peer: &str,
+        edge: Edge,
+        control: mpsc::Sender<ControlMessage>,
+        active_flag: Arc<AtomicBool>,
+        pending_flag: Arc<AtomicBool>,
+    ) -> Option<Self> {
         // Reserve stop capacity before starting, even if input saturates the queue.
         let stop = control.clone().try_reserve_owned().ok()?;
+        active_flag.store(false, Ordering::Release);
+        pending_flag.store(true, Ordering::Release);
         Some(Self {
-            stop,
+            stop: Some(stop),
             peer: peer.to_owned(),
             key: crosslink_net::crypto::random_nonce32(),
             connected: false,
             frame: None,
             received: Instant::now(),
             seq: 0,
+            frame_notify: Arc::new(Notify::new()),
+            state_notify: Arc::new(Notify::new()),
+            active_flag,
+            pending_flag,
             id: Uuid::new_v4().to_string(),
             edge,
             rendered: 0,
@@ -78,8 +125,10 @@ impl RuntimeInner {
     }
 
     pub(super) fn close_view(&mut self) {
-        if let Some(v) = self.viewer.take() {
-            v.stop.send(ControlMessage::DesktopStream(None));
+        if let Some(mut v) = self.viewer.take() {
+            if let Some(stop) = v.stop.take() {
+                stop.send(ControlMessage::DesktopStream(None));
+            }
         }
     }
 
@@ -108,16 +157,224 @@ impl KvmEngine {
                 return false;
             }
             v.phase = Phase::Active;
+            v.pending_flag.store(false, Ordering::Release);
+            v.active_flag.store(true, Ordering::Release);
             return true;
         }
-        let Some(view) = Viewer::new(peer, edge, p.control_tx.clone()) else { return false };
+        let Some(view) = Viewer::new(
+            peer,
+            edge,
+            p.control_tx.clone(),
+            Arc::clone(&self.desktop_viewer_active),
+            Arc::clone(&self.desktop_viewer_pending),
+        ) else {
+            return false;
+        };
         if view.control.try_send(ControlMessage::DesktopStream(Some(view.key))).is_err() {
             return false;
         }
+        self.desktop_cursor_packed.store(CURSOR_UNSET, Ordering::Release);
+        self.desktop_cursor_ms.store(0, Ordering::Release);
         let id = view.id.clone();
         g.viewer = Some(view);
+        self.viewer_session_notify.notify_waiters();
         self.emit_ui_action(UiActionEvent::OpenDesktop { id });
         false
+    }
+
+    pub fn has_headless_peer(&self) -> bool {
+        self.inner
+            .read()
+            .config
+            .peer_profiles
+            .values()
+            .any(|p| p.display_mode == DisplayMode::Headless)
+    }
+
+    pub fn current_viewer_id(&self) -> Option<String> {
+        let g = self.inner.read();
+        g.viewer
+            .as_ref()
+            .filter(|v| !v.expired())
+            .map(|v| v.id.clone())
+    }
+
+    pub fn dismiss_active_view(&self) {
+        let key = self.inner.read().viewer.as_ref().map(|v| v.key);
+        if let Some(key) = key {
+            self.end_view(key);
+        }
+    }
+
+    pub(super) fn update_desktop_cursor(&self, norm_x: f32, norm_y: f32) {
+        if !self.desktop_viewer_active.load(Ordering::Relaxed) {
+            return;
+        }
+        let nx = norm_x.clamp(0.0, 1.0);
+        let ny = norm_y.clamp(0.0, 1.0);
+        self.desktop_cursor_packed
+            .store(pack_cursor(nx, ny), Ordering::Release);
+        self.desktop_cursor_ms
+            .store(now_epoch_ms(), Ordering::Release);
+        self.desktop_cursor_seq.fetch_add(1, Ordering::Release);
+        self.desktop_cursor_notify.notify_waiters();
+    }
+
+    pub async fn wait_desktop_session(&self, after_id: &str) -> Option<String> {
+        loop {
+            if self.closing.load(Ordering::Acquire) {
+                return None;
+            }
+            {
+                let g = self.inner.read();
+                if let Some(v) = g.viewer.as_ref().filter(|v| !v.expired() && v.id != after_id) {
+                    return Some(v.id.clone());
+                }
+            }
+            let notified = self.viewer_session_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let g = self.inner.read();
+                if let Some(v) = g.viewer.as_ref().filter(|v| !v.expired() && v.id != after_id) {
+                    return Some(v.id.clone());
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(500), notified).await;
+        }
+    }
+
+    /// Event-driven zero-polling wait for the next desktop frame (raw bytes, no Base64).
+    /// When `rendered > 0`, confirms the previous frame first in the same IPC roundtrip.
+    pub async fn wait_desktop_frame_raw(
+        &self,
+        id: &str,
+        after: u64,
+        rendered: u64,
+    ) -> Result<(u64, Arc<DesktopFrame>, Option<(f32, f32)>), ()> {
+        if rendered > 0 && !self.confirm_frame(id, rendered) {
+            return Err(());
+        }
+        loop {
+            let notify = {
+                let g = self.inner.read();
+                let Some(view) = g.viewer.as_ref().filter(|v| v.id == id && !v.expired()) else {
+                    return Err(());
+                };
+                if view.seq > after {
+                    if let Some(frame) = view.frame.clone() {
+                        let cursor = self.effective_cursor(&frame);
+                        return Ok((view.seq, frame, cursor));
+                    }
+                }
+                Arc::clone(&view.frame_notify)
+            };
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let g = self.inner.read();
+                let Some(view) = g.viewer.as_ref().filter(|v| v.id == id && !v.expired()) else {
+                    return Err(());
+                };
+                if view.seq > after {
+                    if let Some(frame) = view.frame.clone() {
+                        let cursor = self.effective_cursor(&frame);
+                        return Ok((view.seq, frame, cursor));
+                    }
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+        }
+    }
+
+    fn effective_cursor(&self, frame: &DesktopFrame) -> Option<(f32, f32)> {
+        if self.desktop_viewer_active.load(Ordering::Acquire) {
+            let last_ms = self.desktop_cursor_ms.load(Ordering::Acquire);
+            if last_ms != 0 && now_epoch_ms().saturating_sub(last_ms) < 80 {
+                if let Some(live) = unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire)) {
+                    return Some(live);
+                }
+            }
+        }
+        frame.cursor
+    }
+
+    /// Event-driven live cursor stream for active headless desktop rendering (<4ms cursor feedback).
+    pub async fn wait_desktop_cursor(&self, id: &str, after_seq: u32) -> Result<(u32, f32, f32), ()> {
+        loop {
+            let state_notify = {
+                let g = self.inner.read();
+                let Some(v) = g.viewer.as_ref().filter(|v| v.id == id && !v.expired()) else {
+                    return Err(());
+                };
+                Arc::clone(&v.state_notify)
+            };
+            if self.desktop_viewer_active.load(Ordering::Acquire) {
+                let seq = self.desktop_cursor_seq.load(Ordering::Acquire);
+                if seq != after_seq {
+                    if let Some((x, y)) = unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire)) {
+                        return Ok((seq, x, y));
+                    }
+                }
+            }
+            let cur_notified = self.desktop_cursor_notify.notified();
+            let st_notified = state_notify.notified();
+            tokio::pin!(cur_notified);
+            tokio::pin!(st_notified);
+            cur_notified.as_mut().enable();
+            st_notified.as_mut().enable();
+            // Re-check after arming notifications to prevent lost wakeups.
+            {
+                let g = self.inner.read();
+                if g.viewer.as_ref().filter(|v| v.id == id && !v.expired()).is_none() {
+                    return Err(());
+                }
+            }
+            if self.desktop_viewer_active.load(Ordering::Acquire) {
+                let seq = self.desktop_cursor_seq.load(Ordering::Acquire);
+                if seq != after_seq {
+                    if let Some((x, y)) = unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire)) {
+                        return Ok((seq, x, y));
+                    }
+                }
+            }
+            tokio::select! {
+                _ = cur_notified => {}
+                _ = st_notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+    }
+
+    /// Event-driven wait for viewer presentation state changes (replaces 16ms polling loop).
+    pub async fn wait_viewer_state(&self, id: &str, already_shown: bool) -> Option<bool> {
+        let (active, state_notify) = {
+            let g = self.inner.read();
+            let v = g.viewer.as_ref().filter(|v| v.id == id && !v.expired())?;
+            (v.phase != Phase::Waiting, Arc::clone(&v.state_notify))
+        };
+        if active && !already_shown {
+            return Some(true);
+        }
+        let notified = state_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let g = self.inner.read();
+            let v = g.viewer.as_ref().filter(|v| v.id == id && !v.expired())?;
+            let now_active = v.phase != Phase::Waiting;
+            if now_active && !already_shown {
+                return Some(true);
+            }
+        }
+        let wait = if already_shown {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(250)
+        };
+        let _ = tokio::time::timeout(wait, notified).await;
+        self.viewer_active(id)
     }
 
     pub fn next_desktop_frame(&self, id: &str, after: u64) -> Option<ViewFrame> {
@@ -134,16 +391,23 @@ impl KvmEngine {
     }
 
     pub fn confirm_frame(&self, id: &str, seq: u64) -> bool {
-        let mut g = self.inner.write();
-        let Some(v) = g.viewer.as_mut().filter(|v| v.id == id) else { return false };
-        if seq <= v.rendered || seq > v.seq || v.frame.is_none() || v.expired() {
-            return false;
+        let notify = {
+            let mut g = self.inner.write();
+            let Some(v) = g.viewer.as_mut().filter(|v| v.id == id) else { return false };
+            if seq <= v.rendered || seq > v.seq || v.frame.is_none() || v.expired() {
+                return false;
+            }
+            let transitioned = v.phase == Phase::Waiting;
+            if transitioned {
+                v.phase = Phase::Painted;
+            }
+            v.rendered = seq;
+            v.refreshed = Instant::now();
+            transitioned.then(|| Arc::clone(&v.state_notify))
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
         }
-        if v.phase == Phase::Waiting {
-            v.phase = Phase::Painted;
-        }
-        v.rendered = seq;
-        v.refreshed = Instant::now();
         true
     }
 

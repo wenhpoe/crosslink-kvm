@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod win_desktop;
+
 use crosslink_input::{get_cursor_position, get_screen_info};
 use crosslink_protocol::{MonitorRect, StreamQuality};
 use image::codecs::jpeg::JpegEncoder;
@@ -26,6 +29,39 @@ pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
     pub jpeg_bytes: Vec<u8>,
+}
+
+/// Outcome of a persistent headless desktop capture step.
+#[derive(Debug, Clone)]
+pub enum DesktopCaptureOutcome {
+    Frame(CapturedFrame),
+    /// Desktop pixels have not changed since the last encoded frame.
+    Unchanged,
+}
+
+#[cfg(windows)]
+pub use win_desktop::DesktopCapturer;
+
+#[cfg(not(windows))]
+pub struct DesktopCapturer;
+
+#[cfg(not(windows))]
+impl DesktopCapturer {
+    pub fn new(_output: crosslink_input::DesktopOutput) -> Result<Self, CaptureError> {
+        Err(CaptureError::Failed("仅支持 Windows 被控机".into()))
+    }
+
+    pub fn is_dxgi_active(&self) -> bool {
+        false
+    }
+
+    pub fn capture_next(
+        &mut self,
+        _wait_ms: u32,
+        _jpeg_quality: u8,
+    ) -> Result<DesktopCaptureOutcome, CaptureError> {
+        Err(CaptureError::Failed("仅支持 Windows 被控机".into()))
+    }
 }
 
 /// Full-resolution lossless frozen monitor screenshot used by CrossLink's free-region Snip tool.
@@ -72,11 +108,17 @@ fn select_monitor(monitor_index: u32) -> MonitorRect {
 }
 
 /// Reusable per-streamer pixel buffers so continuous capture does ZERO multi-MB heap
-/// allocations per frame (prevents GC/allocator churn at 10-24 FPS across 4K/Retina displays).
+/// allocations per frame (prevents GC/allocator churn at 10-60 FPS across 4K/Retina displays).
 #[derive(Default)]
 struct CaptureScratch {
     #[cfg(windows)]
     bgra: Vec<u8>,
+    #[cfg(windows)]
+    scaled_bgra: Vec<u8>,
+    #[cfg(windows)]
+    wic: Option<win_desktop::WicJpegEncoder>,
+    #[cfg(windows)]
+    wic_attempted: bool,
     rgb: Vec<u8>,
 }
 
@@ -195,19 +237,43 @@ fn downscale_bgra_strided_to_rgb(
     let needed = dst_w * dst_h * 3;
     dst_rgb.resize(needed, 0);
     let stride = bytes_per_row.max(src_w * 4);
-    for dy in 0..dst_h {
-        let sy = (dy * src_h) / dst_h;
-        let src_row = sy * stride;
-        let dst_row = dy * dst_w * 3;
-        for dx in 0..dst_w {
-            let sx = (dx * src_w) / dst_w;
-            let sp = src_row + sx * 4;
-            let dp = dst_row + dx * 3;
-            if sp + 2 < bgra.len() {
-                dst_rgb[dp] = bgra[sp + 2];     // R
-                dst_rgb[dp + 1] = bgra[sp + 1]; // G
-                dst_rgb[dp + 2] = bgra[sp];     // B
+    if dst_w == src_w && dst_h == src_h {
+        let src_row_bytes = src_w * 4;
+        let dst_row_bytes = dst_w * 3;
+        for dy in 0..dst_h {
+            let src_start = dy * stride;
+            let Some(src_row) = bgra.get(src_start..src_start + src_row_bytes) else {
+                break;
+            };
+            let dst_row = &mut dst_rgb[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+            for (px, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+                dst[0] = px[2];
+                dst[1] = px[1];
+                dst[2] = px[0];
             }
+        }
+        return (dst_w as u32, dst_h as u32);
+    }
+
+    let x_step = (((src_w as u64) << 16) / (dst_w as u64)).max(1);
+    let y_step = (((src_h as u64) << 16) / (dst_h as u64)).max(1);
+    let mut sy_fp: u64 = 0;
+    for dy in 0..dst_h {
+        let sy = ((sy_fp >> 16) as usize).min(src_h.saturating_sub(1));
+        sy_fp += y_step;
+        let src_start = sy * stride;
+        let Some(src_row) = bgra.get(src_start..src_start + src_w * 4) else {
+            break;
+        };
+        let dst_row = &mut dst_rgb[dy * dst_w * 3..(dy + 1) * dst_w * 3];
+        let mut sx_fp: u64 = 0;
+        for dst in dst_row.chunks_exact_mut(3) {
+            let sx = ((sx_fp >> 16) as usize).min(src_w.saturating_sub(1));
+            sx_fp += x_step;
+            let sp = sx * 4;
+            dst[0] = src_row[sp + 2];
+            dst[1] = src_row[sp + 1];
+            dst[2] = src_row[sp];
         }
     }
     (dst_w as u32, dst_h as u32)
@@ -535,6 +601,37 @@ mod win_capture {
 
             if lines == 0 {
                 return Err(CaptureError::Failed("GetDIBits returned 0".into()));
+            }
+
+            if !scratch.wic_attempted {
+                scratch.wic_attempted = true;
+                scratch.wic = super::win_desktop::WicJpegEncoder::new().ok();
+            }
+            if let Some(wic) = scratch.wic.as_mut() {
+                let encoded = if (w as u32) > max_w {
+                    let (dw, dh) = super::win_desktop::downscale_bgra_strided_to_bgra(
+                        &scratch.bgra,
+                        w as usize,
+                        h as usize,
+                        (w as usize) * 4,
+                        max_w,
+                        &mut scratch.scaled_bgra,
+                    );
+                    wic.encode_bgra(&scratch.scaled_bgra, dw, dh, dw * 4, jpeg_quality)
+                        .map(|jpeg_bytes| (dw, dh, jpeg_bytes))
+                } else {
+                    wic.encode_bgra(&scratch.bgra, w as u32, h as u32, (w as u32) * 4, jpeg_quality)
+                        .map(|jpeg_bytes| (w as u32, h as u32, jpeg_bytes))
+                };
+                if let Ok((dst_w, dst_h, jpeg_bytes)) = encoded {
+                    return Ok(CapturedFrame {
+                        monitor_index,
+                        width: dst_w,
+                        height: dst_h,
+                        jpeg_bytes,
+                    });
+                }
+                scratch.wic = None;
             }
 
             let (dst_w, dst_h) = downscale_bgra_strided_to_rgb(

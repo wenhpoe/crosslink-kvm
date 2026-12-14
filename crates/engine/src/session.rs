@@ -192,6 +192,7 @@ impl KvmEngine {
 
     pub async fn shutdown(self: &Arc<Self>) {
         self.closing.store(true, Ordering::Release);
+        self.viewer_session_notify.notify_waiters();
         let _guard = self.session_gate.lock().await;
         self.stop_runtime().await;
     }

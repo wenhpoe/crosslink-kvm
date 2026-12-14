@@ -1,11 +1,42 @@
 use super::*;
+use crosslink_capture::{DesktopCaptureOutcome, DesktopCapturer};
 use crosslink_input::DesktopOutput;
 use crosslink_net::HandshakedConnection;
 use crosslink_protocol::DesktopFrame;
+use serde::Serialize;
 use tokio::time::timeout;
 use crosslink_net::crypto::{compute_auth_proof, verify_auth_proof};
 
 const IO_LIMIT: Duration = Duration::from_secs(3);
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const CURSOR_ONLY_INTERVAL: Duration = Duration::from_millis(33);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(500);
+const INITIAL_JPEG_QUALITY: u8 = 76;
+const MIN_JPEG_QUALITY: u8 = 56;
+const MAX_JPEG_QUALITY: u8 = 78;
+
+/// Wire-identical borrowed view of `DesktopFrame` so resending cached static frames
+/// avoids cloning 100-400 KiB JPEG buffers.
+#[derive(Serialize)]
+struct BorrowedDesktopFrame<'a> {
+    width: u32,
+    height: u32,
+    cursor: Option<(f32, f32)>,
+    jpeg: &'a [u8],
+}
+
+struct CaptureReq {
+    wait_ms: u32,
+    quality: u8,
+}
+
+enum CaptureWorkerMsg {
+    Outcome {
+        outcome: DesktopCaptureOutcome,
+        dxgi_active: bool,
+    },
+    Err(String),
+}
 
 #[derive(Default)]
 pub(super) struct Sender {
@@ -158,17 +189,121 @@ impl KvmEngine {
             .map_err(|_| "确认超时")?.map_err(|_| "确认失败")?;
         let expected = compute_auth_proof(&key, &conn.binding, "", b"desktop-receiver");
         verify_auth_proof(&expected, &response).map_err(|_| "画面请求已失效")?;
-        let mut clock = tokio::time::interval(Duration::from_millis(33));
-        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        // Spawn one persistent capture worker thread so DXGI Desktop Duplication, WIC SIMD
+        // encoder, and GDI DIBSection stay warm across frames with zero per-frame allocs.
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<CaptureReq>(1);
+        let (res_tx, mut res_rx) = tokio::sync::mpsc::channel::<CaptureWorkerMsg>(1);
+        let worker_output = output.clone();
+        std::thread::Builder::new()
+            .name("crosslink-desktop-cap".into())
+            .spawn(move || {
+                let mut capturer = match DesktopCapturer::new(worker_output) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = res_tx.blocking_send(CaptureWorkerMsg::Err(e.to_string()));
+                        return;
+                    }
+                };
+                while let Ok(req) = req_rx.recv() {
+                    let msg = match capturer.capture_next(req.wait_ms, req.quality) {
+                        Ok(outcome) => CaptureWorkerMsg::Outcome {
+                            outcome,
+                            dxgi_active: capturer.is_dxgi_active(),
+                        },
+                        Err(e) => CaptureWorkerMsg::Err(e.to_string()),
+                    };
+                    if res_tx.blocking_send(msg).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| "无法启动桌面采集线程")?;
+
+        let mut cached: Option<(u32, u32, Vec<u8>)> = None;
+        let mut last_cursor: Option<(f32, f32)> = None;
+        let mut last_send = Instant::now() - KEEPALIVE_INTERVAL;
+        let mut quality: u8 = INITIAL_JPEG_QUALITY;
+        let mut ewma_net_ms: f64 = 5.0;
+
         loop {
-            clock.tick().await;
-            let selected = output.clone();
-            let frame = tokio::task::spawn_blocking(move || capture_frame(&selected))
-                .await.map_err(|_| "采集任务异常")??;
-            timeout(IO_LIMIT, conn.writer.send(&frame)).await
-                .map_err(|_| "画面发送超时")?.map_err(|_| "画面中断")?;
-            timeout(IO_LIMIT, conn.reader.recv::<()>()).await
-                .map_err(|_| "帧确认超时")?.map_err(|_| "已停止显示")?;
+            let cycle_start = Instant::now();
+            let wait_ms = if cached.is_none() { 16 } else { 12 };
+            if req_tx.send(CaptureReq { wait_ms, quality }).is_err() {
+                return Err("采集线程已退出".into());
+            }
+            let Some(worker_msg) = res_rx.recv().await else {
+                return Err("采集任务中断".into());
+            };
+            let (outcome, dxgi_active) = match worker_msg {
+                CaptureWorkerMsg::Outcome {
+                    outcome,
+                    dxgi_active,
+                } => (outcome, dxgi_active),
+                CaptureWorkerMsg::Err(e) => return Err(e),
+            };
+
+            let cursor = sample_cursor(&output);
+            let mut should_send = false;
+            match outcome {
+                DesktopCaptureOutcome::Frame(frame) => {
+                    tracing::trace!(
+                        target: "crosslink_count",
+                        frames_encoded = 1u64,
+                        encode_us = cycle_start.elapsed().as_micros() as u64
+                    );
+                    cached = Some((frame.width, frame.height, frame.jpeg_bytes));
+                    should_send = true;
+                }
+                DesktopCaptureOutcome::Unchanged => {
+                    if cached.is_some() {
+                        let cursor_moved = cursor != last_cursor;
+                        if (cursor_moved && last_send.elapsed() >= CURSOR_ONLY_INTERVAL)
+                            || last_send.elapsed() >= KEEPALIVE_INTERVAL
+                        {
+                            should_send = true;
+                        }
+                    }
+                }
+            }
+
+            if should_send {
+                if let Some((width, height, ref jpeg)) = cached {
+                    let wire = BorrowedDesktopFrame {
+                        width,
+                        height,
+                        cursor,
+                        jpeg,
+                    };
+                    let net_start = Instant::now();
+                    timeout(IO_LIMIT, conn.writer.send(&wire))
+                        .await
+                        .map_err(|_| "画面发送超时")?
+                        .map_err(|_| "画面中断")?;
+                    timeout(IO_LIMIT, conn.reader.recv::<()>())
+                        .await
+                        .map_err(|_| "帧确认超时")?
+                        .map_err(|_| "已停止显示")?;
+                    tracing::trace!(target: "crosslink_count", frame_sent = 1u64);
+                    let net_ms = net_start.elapsed().as_secs_f64() * 1000.0;
+                    ewma_net_ms = ewma_net_ms * 0.75 + net_ms * 0.25;
+                    quality = adapt_quality(quality, ewma_net_ms);
+                    last_cursor = cursor;
+                    last_send = Instant::now();
+                }
+                // Cap active stream to ~60 FPS without quantizing slow frames to fixed tick multiples.
+                let elapsed = cycle_start.elapsed();
+                if elapsed < MIN_FRAME_INTERVAL {
+                    tokio::time::sleep(MIN_FRAME_INTERVAL - elapsed).await;
+                }
+            } else if !dxgi_active {
+                // On GDI fallback (no DXGI wait), yield briefly when desktop is completely static.
+                let elapsed = cycle_start.elapsed();
+                let idle_step = Duration::from_millis(12);
+                if elapsed < idle_step {
+                    tokio::time::sleep(idle_step - elapsed).await;
+                }
+            }
         }
     }
 
@@ -194,33 +329,41 @@ impl KvmEngine {
         loop {
             let Ok(Ok(frame)) = timeout(IO_LIMIT, conn.reader.recv::<DesktopFrame>()).await else { break };
             if !valid_frame(&frame) { break; }
-            {
+            let notify = {
                 let mut g = self.inner.write();
                 let Some(view) = g.viewer.as_mut().filter(|v| v.key == key) else { return };
                 view.seq += 1;
                 view.frame = Some(Arc::new(frame));
                 view.received = Instant::now();
-            }
+                Arc::clone(&view.frame_notify)
+            };
+            notify.notify_waiters();
             if !matches!(timeout(IO_LIMIT, conn.writer.send(&())).await, Ok(Ok(()))) { break; }
         }
         self.end_view(key);
     }
 }
 
-fn capture_frame(output: &DesktopOutput) -> Result<DesktopFrame, String> {
-    let frame = crosslink_capture::capture_desktop(output).map_err(|e| e.to_string())?;
+fn sample_cursor(output: &DesktopOutput) -> Option<(f32, f32)> {
     let (x, y) = get_cursor_position();
     let m = &output.monitor;
     let cursor = (
         x.saturating_sub(m.x) as f32 / m.width as f32,
         y.saturating_sub(m.y) as f32 / m.height as f32,
     );
-    Ok(DesktopFrame {
-        width: frame.width,
-        height: frame.height,
-        cursor: Some(cursor).filter(in_bounds),
-        jpeg: frame.jpeg_bytes,
-    })
+    Some(cursor).filter(in_bounds)
+}
+
+fn adapt_quality(current: u8, ewma_net_ms: f64) -> u8 {
+    if ewma_net_ms > 28.0 {
+        current.saturating_sub(4).max(MIN_JPEG_QUALITY)
+    } else if ewma_net_ms > 16.0 {
+        current.saturating_sub(2).max(64)
+    } else if ewma_net_ms < 9.0 {
+        (current + 1).min(MAX_JPEG_QUALITY)
+    } else {
+        current
+    }
 }
 
 fn in_bounds(&(x, y): &(f32, f32)) -> bool {
@@ -235,4 +378,47 @@ pub(super) fn valid_frame(frame: &DesktopFrame) -> bool {
     }
     image::ImageReader::with_format(std::io::Cursor::new(&frame.jpeg), image::ImageFormat::Jpeg)
         .into_dimensions().ok() == Some((frame.width, frame.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crosslink_protocol::{decode_message, encode_message};
+
+    #[test]
+    fn borrowed_desktop_frame_matches_owned_wire_format() {
+        let owned = DesktopFrame {
+            width: 1920,
+            height: 1080,
+            cursor: Some((0.42, 0.73)),
+            jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 0xFF, 0xD9],
+        };
+        let borrowed = BorrowedDesktopFrame {
+            width: owned.width,
+            height: owned.height,
+            cursor: owned.cursor,
+            jpeg: &owned.jpeg,
+        };
+        let owned_bytes = encode_message(&owned).unwrap();
+        let borrowed_bytes = encode_message(&borrowed).unwrap();
+        assert_eq!(owned_bytes, borrowed_bytes);
+        let decoded: DesktopFrame = decode_message(&borrowed_bytes).unwrap();
+        assert_eq!(decoded.width, owned.width);
+        assert_eq!(decoded.height, owned.height);
+        assert_eq!(decoded.cursor, owned.cursor);
+        assert_eq!(decoded.jpeg, owned.jpeg);
+    }
+
+    #[test]
+    fn adaptive_quality_scales_down_under_congestion_and_recovers() {
+        let mut q = INITIAL_JPEG_QUALITY;
+        for _ in 0..10 {
+            q = adapt_quality(q, 35.0);
+        }
+        assert_eq!(q, MIN_JPEG_QUALITY);
+        for _ in 0..30 {
+            q = adapt_quality(q, 4.0);
+        }
+        assert_eq!(q, MAX_JPEG_QUALITY);
+    }
 }
