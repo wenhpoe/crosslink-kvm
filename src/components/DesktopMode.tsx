@@ -14,9 +14,9 @@ export const desktopLabel: Record<DesktopStatus, string> = {
 
 const guidance: Record<DesktopStatus, string> = {
   unsupported: "请在两台电脑上使用支持无屏模式的版本。",
-  no_display: "仅启用工作机的一块显示器。更改显示设置后请重新连接。",
+  no_display: "请确认工作机已启用 1–4 块有效显示器（如双虚拟屏扩展）。更改显示设置后请重新连接。",
   needs_consent: "请在工作机的被控端允许本次桌面共享。",
-  ready: "鼠标移向这台电脑时全屏显示桌面，沿原路移回即可返回。",
+  ready: "鼠标移向这台电脑时全屏显示桌面（主控与工作机均为多屏时自动切换为双/多扩展屏），沿原路外侧边缘移回即可返回。",
   paused: "工作机已暂停共享，恢复后再试。",
 };
 
@@ -75,6 +75,7 @@ export function DesktopConsent({ snapshot, run }: {
   const status = snapshot.desktop_status;
   if (snapshot.role !== "client" || snapshot.local_os !== "windows" || !snapshot.client_connected_host) return null;
   const allowed = snapshot.desktop_allowed;
+  const autoAllowed = snapshot.desktop_auto_allowed;
   async function change() {
     setPending(true);
     try {
@@ -83,6 +84,31 @@ export function DesktopConsent({ snapshot, run }: {
       setPending(false);
     }
   }
+  async function toggleAutoAllow() {
+    setPending(true);
+    try {
+      await run(() =>
+        invoke("set_desktop_auto_allow", {
+          enabled: !autoAllowed,
+          generation: snapshot.grant_id,
+        }),
+      );
+    } finally {
+      setPending(false);
+    }
+  }
+  const monitorCount = snapshot.local_screen.monitors.length;
+  const displayDesc =
+    monitorCount > 1
+      ? `${monitorCount} 块${snapshot.desktop_virtual ? "虚拟" : ""}扩展显示器`
+      : snapshot.desktop_virtual
+        ? "虚拟显示器"
+        : "当前显示器";
+  const consentHint = autoAllowed
+    ? allowed
+      ? `${displayDesc} · 已开启重启/重连自动授权，重启或重连 ${snapshot.client_connected_host} 时将自动允许桌面共享。`
+      : `${displayDesc} · 已记住对 ${snapshot.client_connected_host} 的重启/重连自动授权，当前已手动暂停本次共享。`
+    : `${displayDesc} · ${snapshot.client_connected_host} 可在授权后查看已登录桌面（主控为多屏时支持双/多扩展屏同步显示）。断开后需重新授权，或开启「自动授权」实现重启免手动。`;
   const driver = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3";
   return (
     <section className="desktop-mode desktop-consent">
@@ -90,7 +116,7 @@ export function DesktopConsent({ snapshot, run }: {
       <p className="panel-desc">
         {status === "no_display" || status === "unsupported" || status === "paused"
           ? guidance[status]
-          : `${snapshot.desktop_virtual ? "虚拟显示器" : "当前显示器"} · ${snapshot.client_connected_host} 可在授权后查看已登录桌面。断开后需重新授权。`}
+          : consentHint}
       </p>
       <div className="desktop-actions">
         <button
@@ -99,6 +125,15 @@ export function DesktopConsent({ snapshot, run }: {
           onClick={change}
         >
           {allowed ? "撤销画面授权" : "允许本次桌面共享"}
+        </button>
+        <button
+          className="key-btn key-btn-sm"
+          aria-pressed={autoAllowed}
+          disabled={pending || status === "unsupported"}
+          onClick={toggleAutoAllow}
+          title="仅对当前已通过 PIN 验证的主控端生效；重启或重连后自动授予无屏桌面共享权限"
+        >
+          {autoAllowed ? "重启自动授权：已开" : "开启重启自动授权"}
         </button>
         <button className="key-btn key-btn-sm" onClick={() => run(() => openUrl(driver))}>
           下载管理器

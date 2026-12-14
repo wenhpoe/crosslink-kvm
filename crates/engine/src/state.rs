@@ -151,7 +151,10 @@ pub struct ScreenFrameEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum UiActionEvent {
-    OpenDesktop { id: String },
+    OpenDesktop {
+        id: String,
+        monitors: Vec<crosslink_protocol::MonitorRect>,
+    },
     ToggleClipboardVault,
     OpenSidecar {
         host_name: String,
@@ -205,6 +208,7 @@ pub struct EngineSnapshot {
     pub desktop_status: crosslink_protocol::DesktopStatus,
     pub desktop_virtual: bool,
     pub desktop_allowed: bool,
+    pub desktop_auto_allowed: bool,
     pub grant_id: String,
     pub udp_fast_lane_active: bool,
     pub sidecar_active_peer_id: Option<String>,

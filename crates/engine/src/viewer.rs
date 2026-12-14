@@ -90,9 +90,25 @@ pub struct ViewFrame {
     cursor: Option<(f32, f32)>,
 }
 
-pub(super) struct Viewer {
-    pub(super) peer: String,
-    pub(super) key: [u8; 32],
+pub(super) fn sorted_monitors(screen: &ScreenInfo) -> Vec<MonitorRect> {
+    if screen.monitors.is_empty() {
+        return vec![MonitorRect {
+            x: screen.virtual_x,
+            y: screen.virtual_y,
+            width: screen.virtual_width.max(2),
+            height: screen.virtual_height.max(2),
+            scale_factor: 1.0,
+            is_primary: true,
+        }];
+    }
+    let mut mons = screen.monitors.clone();
+    mons.sort_by_key(|m| (m.x, m.y, !m.is_primary));
+    mons
+}
+
+pub(super) struct ViewerDisplay {
+    pub(super) host_monitor: MonitorRect,
+    pub(super) remote_monitor: MonitorRect,
     pub(super) connected: bool,
     pub(super) frame: Option<Arc<DesktopFrame>>,
     pub(super) queue: VecDeque<ViewerPacket>,
@@ -100,82 +116,32 @@ pub(super) struct Viewer {
     pub(super) awaiting_keyframe: bool,
     pub(super) feedback_tx: Option<mpsc::Sender<DesktopFeedback>>,
     pub(super) received: Instant,
+    pub(super) refreshed: Instant,
     pub(super) seq: u64,
+    pub(super) rendered: u64,
+    pub(super) painted: bool,
     pub(super) frame_notify: Arc<Notify>,
-    pub(super) state_notify: Arc<Notify>,
-    active_flag: Arc<AtomicBool>,
-    pending_flag: Arc<AtomicBool>,
-    native_cursor_flag: Arc<AtomicBool>,
-    id: String,
-    edge: Edge,
-    rendered: u64,
-    refreshed: Instant,
-    started: Instant,
-    phase: Phase,
-    control: mpsc::Sender<ControlMessage>,
-    stop: Option<mpsc::OwnedPermit<ControlMessage>>,
 }
 
-impl Drop for Viewer {
-    fn drop(&mut self) {
-        self.active_flag.store(false, Ordering::Release);
-        self.pending_flag.store(false, Ordering::Release);
-        self.native_cursor_flag.store(false, Ordering::Release);
-        self.frame_notify.notify_waiters();
-        self.state_notify.notify_waiters();
-    }
-}
-
-impl Viewer {
-    fn new(
-        peer: &str,
-        edge: Edge,
-        control: mpsc::Sender<ControlMessage>,
-        active_flag: Arc<AtomicBool>,
-        pending_flag: Arc<AtomicBool>,
-        native_cursor_flag: Arc<AtomicBool>,
-    ) -> Option<Self> {
-        // Reserve stop capacity before starting, even if input saturates the queue.
-        let stop = control.clone().try_reserve_owned().ok()?;
-        active_flag.store(false, Ordering::Release);
-        pending_flag.store(true, Ordering::Release);
-        native_cursor_flag.store(false, Ordering::Release);
-        Some(Self {
-            stop: Some(stop),
-            peer: peer.to_owned(),
-            key: crosslink_net::crypto::random_nonce32(),
+impl ViewerDisplay {
+    fn new(host_monitor: MonitorRect, remote_monitor: MonitorRect) -> Self {
+        let now = Instant::now();
+        Self {
+            host_monitor,
+            remote_monitor,
             connected: false,
             frame: None,
             queue: VecDeque::with_capacity(MAX_VIEWER_QUEUE),
             has_visual_frame: false,
             awaiting_keyframe: false,
             feedback_tx: None,
-            received: Instant::now(),
+            received: now,
+            refreshed: now,
             seq: 0,
-            frame_notify: Arc::new(Notify::new()),
-            state_notify: Arc::new(Notify::new()),
-            active_flag,
-            pending_flag,
-            native_cursor_flag,
-            id: Uuid::new_v4().to_string(),
-            edge,
             rendered: 0,
-            refreshed: Instant::now(),
-            started: Instant::now(),
-            phase: Phase::Waiting,
-            control,
-        })
-    }
-
-    fn expired(&self) -> bool {
-        if self.phase == Phase::Waiting {
-            return self.started.elapsed() >= Duration::from_secs(5);
+            painted: false,
+            frame_notify: Arc::new(Notify::new()),
         }
-        if self.phase != Phase::Active && self.started.elapsed() >= Duration::from_secs(5) {
-            return true;
-        }
-        let limit = Duration::from_secs(2);
-        self.received.elapsed() >= limit || self.refreshed.elapsed() >= limit
     }
 
     pub(super) fn push_v1_frame(&mut self, frame: Arc<DesktopFrame>) {
@@ -346,6 +312,94 @@ impl Viewer {
     }
 }
 
+pub(super) struct Viewer {
+    pub(super) peer: String,
+    pub(super) key: [u8; 32],
+    pub(super) displays: Vec<ViewerDisplay>,
+    pub(super) state_notify: Arc<Notify>,
+    active_flag: Arc<AtomicBool>,
+    pending_flag: Arc<AtomicBool>,
+    native_cursor_flag: Arc<AtomicBool>,
+    id: String,
+    edge: Edge,
+    started: Instant,
+    phase: Phase,
+    control: mpsc::Sender<ControlMessage>,
+    stop: Option<mpsc::OwnedPermit<ControlMessage>>,
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.active_flag.store(false, Ordering::Release);
+        self.pending_flag.store(false, Ordering::Release);
+        self.native_cursor_flag.store(false, Ordering::Release);
+        for d in &self.displays {
+            d.frame_notify.notify_waiters();
+        }
+        self.state_notify.notify_waiters();
+    }
+}
+
+impl Viewer {
+    fn new(
+        peer: &str,
+        edge: Edge,
+        control: mpsc::Sender<ControlMessage>,
+        pairs: Vec<(MonitorRect, MonitorRect)>,
+        active_flag: Arc<AtomicBool>,
+        pending_flag: Arc<AtomicBool>,
+        native_cursor_flag: Arc<AtomicBool>,
+    ) -> Option<Self> {
+        if pairs.is_empty() {
+            return None;
+        }
+        // Reserve stop capacity before starting, even if input saturates the queue.
+        let stop = control.clone().try_reserve_owned().ok()?;
+        active_flag.store(false, Ordering::Release);
+        pending_flag.store(true, Ordering::Release);
+        native_cursor_flag.store(false, Ordering::Release);
+        let displays = pairs
+            .into_iter()
+            .map(|(hm, rm)| ViewerDisplay::new(hm, rm))
+            .collect();
+        Some(Self {
+            stop: Some(stop),
+            peer: peer.to_owned(),
+            key: crosslink_net::crypto::random_nonce32(),
+            displays,
+            state_notify: Arc::new(Notify::new()),
+            active_flag,
+            pending_flag,
+            native_cursor_flag,
+            id: Uuid::new_v4().to_string(),
+            edge,
+            started: Instant::now(),
+            phase: Phase::Waiting,
+            control,
+        })
+    }
+
+    fn expired(&self) -> bool {
+        if self.phase == Phase::Waiting {
+            return self.started.elapsed() >= Duration::from_secs(5);
+        }
+        if self.phase != Phase::Active && self.started.elapsed() >= Duration::from_secs(5) {
+            return true;
+        }
+        let limit = Duration::from_secs(2);
+        self.displays
+            .iter()
+            .any(|d| d.received.elapsed() >= limit || d.refreshed.elapsed() >= limit)
+    }
+
+    pub(super) fn paired_monitors(&self) -> Vec<(MonitorRect, MonitorRect)> {
+        self.displays
+            .iter()
+            .map(|d| (d.host_monitor.clone(), d.remote_monitor.clone()))
+            .collect()
+    }
+}
+
 impl RuntimeInner {
     pub(super) fn headless(&self, id: &str) -> bool {
         self.config.peer_profiles.get(id).is_some_and(|p| p.display_mode == DisplayMode::Headless)
@@ -388,17 +442,56 @@ impl KvmEngine {
             v.active_flag.store(true, Ordering::Release);
             return true;
         }
+        let host_mons = sorted_monitors(&g.local_screen);
+        let peer_mons = sorted_monitors(&p.screen);
+        let multi_count = if p.desktop_v5_capable && host_mons.len() > 1 && peer_mons.len() > 1 {
+            host_mons
+                .len()
+                .min(peer_mons.len())
+                .min(desktop::MAX_HEADLESS_DISPLAYS)
+        } else {
+            1
+        };
+        let pairs: Vec<(MonitorRect, MonitorRect)> = if multi_count > 1 {
+            host_mons
+                .into_iter()
+                .zip(peer_mons)
+                .take(multi_count)
+                .collect()
+        } else {
+            let hm = host_mons
+                .iter()
+                .find(|m| m.is_primary)
+                .cloned()
+                .unwrap_or_else(|| host_mons[0].clone());
+            let rm = peer_mons
+                .iter()
+                .find(|m| m.is_primary)
+                .cloned()
+                .unwrap_or_else(|| peer_mons[0].clone());
+            vec![(hm, rm)]
+        };
+        let host_monitors: Vec<MonitorRect> = pairs.iter().map(|(h, _)| h.clone()).collect();
         let Some(view) = Viewer::new(
             peer,
             edge,
             p.control_tx.clone(),
+            pairs,
             Arc::clone(&self.desktop_viewer_active),
             Arc::clone(&self.desktop_viewer_pending),
             Arc::clone(&self.desktop_native_cursor),
         ) else {
             return false;
         };
-        if view.control.try_send(ControlMessage::DesktopStream(Some(view.key))).is_err() {
+        let start_msg = if multi_count > 1 {
+            ControlMessage::DesktopStreamMulti {
+                key: view.key,
+                count: multi_count as u8,
+            }
+        } else {
+            ControlMessage::DesktopStream(Some(view.key))
+        };
+        if view.control.try_send(start_msg).is_err() {
             return false;
         }
         self.desktop_cursor_packed.store(CURSOR_UNSET, Ordering::Release);
@@ -408,8 +501,20 @@ impl KvmEngine {
         let id = view.id.clone();
         g.viewer = Some(view);
         self.viewer_session_notify.notify_waiters();
-        self.emit_ui_action(UiActionEvent::OpenDesktop { id });
+        self.emit_ui_action(UiActionEvent::OpenDesktop {
+            id,
+            monitors: host_monitors,
+        });
         false
+    }
+
+    pub fn local_monitor_count(&self) -> usize {
+        self.inner
+            .read()
+            .local_screen
+            .monitors
+            .len()
+            .clamp(1, desktop::MAX_HEADLESS_DISPLAYS)
     }
 
     pub fn has_headless_peer(&self) -> bool {
@@ -475,37 +580,73 @@ impl KvmEngine {
         max_height: u32,
         target_fps: u8,
     ) {
+        self.set_desktop_viewer_caps_for(0, supports_h264, max_width, max_height, target_fps);
+    }
+
+    pub fn set_desktop_viewer_caps_for(
+        &self,
+        display_index: usize,
+        supports_h264: bool,
+        max_width: u32,
+        max_height: u32,
+        target_fps: u8,
+    ) {
         let cfg = DesktopStreamConfig {
             supports_h264,
             max_width: max_width.clamp(640, 3840),
             max_height: max_height.clamp(480, 2160),
             target_fps: target_fps.clamp(15, 120),
         };
-        *self.desktop_viewer_caps.write() = cfg;
+        self.desktop_viewer_caps.write().insert(display_index, cfg);
         self.desktop_caps_reported.store(true, Ordering::Release);
         self.desktop_caps_notify.notify_waiters();
     }
 
-    pub(super) async fn desktop_stream_config(&self) -> DesktopStreamConfig {
-        if !self.desktop_caps_reported.load(Ordering::Acquire) {
+    pub(super) async fn desktop_stream_config_for(&self, display_index: usize) -> DesktopStreamConfig {
+        let has_exact = || self.desktop_viewer_caps.read().contains_key(&display_index);
+        if !has_exact() {
             let notified = self.desktop_caps_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.desktop_caps_reported.load(Ordering::Acquire) {
+            if !has_exact() {
                 let _ = tokio::time::timeout(Duration::from_millis(120), notified).await;
             }
         }
-        self.desktop_viewer_caps.read().clone()
+        let guard = self.desktop_viewer_caps.read();
+        if let Some(cfg) = guard.get(&display_index) {
+            return cfg.clone();
+        }
+        if let Some(cfg) = guard.get(&0) {
+            return cfg.clone();
+        }
+        DesktopStreamConfig {
+            supports_h264: true,
+            max_width: 3840,
+            max_height: 2160,
+            target_fps: 60,
+        }
     }
 
     pub async fn wait_desktop_session(&self, after_id: &str) -> Option<String> {
+        self.wait_desktop_session_for(after_id, 0).await
+    }
+
+    pub async fn wait_desktop_session_for(
+        &self,
+        after_id: &str,
+        display_index: usize,
+    ) -> Option<String> {
         loop {
             if self.closing.load(Ordering::Acquire) {
                 return None;
             }
             {
                 let g = self.inner.read();
-                if let Some(v) = g.viewer.as_ref().filter(|v| !v.expired() && v.id != after_id) {
+                if let Some(v) = g
+                    .viewer
+                    .as_ref()
+                    .filter(|v| !v.expired() && v.id != after_id && v.displays.len() > display_index)
+                {
                     return Some(v.id.clone());
                 }
             }
@@ -514,7 +655,11 @@ impl KvmEngine {
             notified.as_mut().enable();
             {
                 let g = self.inner.read();
-                if let Some(v) = g.viewer.as_ref().filter(|v| !v.expired() && v.id != after_id) {
+                if let Some(v) = g
+                    .viewer
+                    .as_ref()
+                    .filter(|v| !v.expired() && v.id != after_id && v.displays.len() > display_index)
+                {
                     return Some(v.id.clone());
                 }
             }
@@ -531,39 +676,66 @@ impl KvmEngine {
         rendered: u64,
         request_keyframe: bool,
     ) -> Result<ViewerPacket, ()> {
+        self.wait_desktop_packet_for(id, 0, after, rendered, request_keyframe)
+            .await
+    }
+
+    pub async fn wait_desktop_packet_for(
+        &self,
+        id: &str,
+        display_index: usize,
+        after: u64,
+        rendered: u64,
+        request_keyframe: bool,
+    ) -> Result<ViewerPacket, ()> {
         if request_keyframe {
             let mut g = self.inner.write();
-            if let Some(view) = g.viewer.as_mut().filter(|v| v.id == id && !v.expired()) {
-                view.request_keyframe_locked();
+            if let Some(disp) = g
+                .viewer
+                .as_mut()
+                .filter(|v| v.id == id && !v.expired())
+                .and_then(|v| v.displays.get_mut(display_index))
+            {
+                disp.request_keyframe_locked();
             } else {
                 return Err(());
             }
         }
-        if rendered > 0 && !self.confirm_frame(id, rendered) {
+        if rendered > 0 && !self.confirm_frame_for(id, display_index, rendered) {
             return Err(());
         }
         loop {
             let notify = {
                 let mut g = self.inner.write();
-                let Some(view) = g.viewer.as_mut().filter(|v| v.id == id && !v.expired()) else {
+                let Some(disp) = g
+                    .viewer
+                    .as_mut()
+                    .filter(|v| v.id == id && !v.expired())
+                    .and_then(|v| v.displays.get_mut(display_index))
+                else {
                     return Err(());
                 };
-                if let Some(mut pkt) = Self::pop_next_packet_locked(view, after) {
-                    pkt.cursor = self.effective_cursor_opt(pkt.cursor);
+                if let Some(mut pkt) = Self::pop_next_packet_locked(disp, after) {
+                    pkt.cursor = self.effective_cursor_opt_for(&g, display_index, pkt.cursor);
                     return Ok(pkt);
                 }
-                Arc::clone(&view.frame_notify)
+                Arc::clone(&disp.frame_notify)
             };
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let mut g = self.inner.write();
-                let Some(view) = g.viewer.as_mut().filter(|v| v.id == id && !v.expired()) else {
+                let Some(disp) = g
+                    .viewer
+                    .as_mut()
+                    .filter(|v| v.id == id && !v.expired())
+                    .and_then(|v| v.displays.get_mut(display_index))
+                else {
                     return Err(());
                 };
-                if let Some(mut pkt) = Self::pop_next_packet_locked(view, after) {
-                    pkt.cursor = self.effective_cursor_opt(pkt.cursor);
+                if let Some(mut pkt) = Self::pop_next_packet_locked(disp, after) {
+                    pkt.cursor = self.effective_cursor_opt_for(&g, display_index, pkt.cursor);
                     return Ok(pkt);
                 }
             }
@@ -571,19 +743,19 @@ impl KvmEngine {
         }
     }
 
-    fn pop_next_packet_locked(view: &mut Viewer, after: u64) -> Option<ViewerPacket> {
-        while let Some(front) = view.queue.front() {
+    fn pop_next_packet_locked(disp: &mut ViewerDisplay, after: u64) -> Option<ViewerPacket> {
+        while let Some(front) = disp.queue.front() {
             if front.seq <= after {
-                view.queue.pop_front();
+                disp.queue.pop_front();
             } else {
-                return view.queue.pop_front();
+                return disp.queue.pop_front();
             }
         }
-        // Compatibility fallback if legacy tests populated `view.frame` directly without `push_*`.
-        if view.seq > after {
-            if let Some(frame) = view.frame.clone() {
+        // Compatibility fallback if legacy tests populated `disp.frame` directly without `push_*`.
+        if disp.seq > after {
+            if let Some(frame) = disp.frame.clone() {
                 return Some(ViewerPacket {
-                    seq: view.seq,
+                    seq: disp.seq,
                     cursor: frame.cursor,
                     kind: ViewerPacketKind::Jpeg {
                         width: frame.width,
@@ -622,13 +794,52 @@ impl KvmEngine {
         Ok((pkt.seq, frame, pkt.cursor))
     }
 
-    fn effective_cursor_opt(&self, fallback: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    fn map_global_cursor_to_display(
+        g: &RuntimeInner,
+        display_index: usize,
+        global_norm: (f32, f32),
+    ) -> Option<(f32, f32)> {
+        let v = g.viewer.as_ref()?;
+        let disp = v.displays.get(display_index)?;
+        if v.displays.len() <= 1 {
+            return Some(global_norm);
+        }
+        let remote_screen = match &g.active_target {
+            ActiveTarget::Remote {
+                device_id, screen, ..
+            } if *device_id == v.peer => screen,
+            _ => g.peers.get(&v.peer).map(|p| &p.screen)?,
+        };
+        let rx = remote_screen.virtual_x as f32
+            + ((remote_screen.virtual_width - 1).max(1) as f32) * global_norm.0;
+        let ry = remote_screen.virtual_y as f32
+            + ((remote_screen.virtual_height - 1).max(1) as f32) * global_norm.1;
+        let rm = &disp.remote_monitor;
+        let rl = rm.x as f32;
+        let rt = rm.y as f32;
+        let rr = (rm.x + rm.width.max(2)) as f32;
+        let rb = (rm.y + rm.height.max(2)) as f32;
+        if rx >= rl && rx < rr && ry >= rt && ry < rb {
+            let lx = ((rx - rl) / (rm.width - 1).max(1) as f32).clamp(0.0, 1.0);
+            let ly = ((ry - rt) / (rm.height - 1).max(1) as f32).clamp(0.0, 1.0);
+            Some((lx, ly))
+        } else {
+            None
+        }
+    }
+
+    fn effective_cursor_opt_for(
+        &self,
+        g: &RuntimeInner,
+        display_index: usize,
+        fallback: Option<(f32, f32)>,
+    ) -> Option<(f32, f32)> {
         // Once active remote control starts, the Host's absolute cursor position is the single
         // source of truth (matching the exact `MouseMoveAbs` sent to Windows). Never bounce back
         // to delayed video-frame cursor samples.
         if self.desktop_viewer_active.load(Ordering::Acquire) {
             if let Some(live) = unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire)) {
-                return Some(live);
+                return Self::map_global_cursor_to_display(g, display_index, live);
             }
         }
         fallback
@@ -638,23 +849,37 @@ impl KvmEngine {
     /// - In native hardware-cursor mode (Windows Host): wakes immediately on session activation
     ///   and whenever the remote Windows OS cursor shape changes (I-beam, pointer, resize, custom),
     ///   emitting ZERO IPC traffic while moving the hardware cursor.
-    /// - In software SVG-cursor mode (macOS/Linux Host): wakes on every cursor position or shape change.
+    /// - In software SVG-cursor mode (macOS/Linux Host): wakes on every cursor position or shape change
+    ///   and maps global remote coords into this specific display (hiding the SVG when on another monitor).
     pub async fn wait_desktop_cursor_state(
         &self,
         id: &str,
         after_seq: u32,
     ) -> Result<DesktopCursorUpdate, ()> {
+        self.wait_desktop_cursor_state_for(id, 0, after_seq).await
+    }
+
+    pub async fn wait_desktop_cursor_state_for(
+        &self,
+        id: &str,
+        display_index: usize,
+        after_seq: u32,
+    ) -> Result<DesktopCursorUpdate, ()> {
         loop {
             let state_notify = {
                 let g = self.inner.read();
-                let Some(v) = g.viewer.as_ref().filter(|v| v.id == id && !v.expired()) else {
+                let Some(v) = g
+                    .viewer
+                    .as_ref()
+                    .filter(|v| v.id == id && !v.expired() && v.displays.len() > display_index)
+                else {
                     return Err(());
                 };
+                if let Some(update) = self.try_read_cursor_update_locked(&g, display_index, after_seq) {
+                    return Ok(update);
+                }
                 Arc::clone(&v.state_notify)
             };
-            if let Some(update) = self.try_read_cursor_update(after_seq) {
-                return Ok(update);
-            }
             let cur_notified = self.desktop_cursor_notify.notified();
             let st_notified = state_notify.notified();
             tokio::pin!(cur_notified);
@@ -664,12 +889,16 @@ impl KvmEngine {
             // Re-check after arming notifications to prevent lost wakeups.
             {
                 let g = self.inner.read();
-                if g.viewer.as_ref().filter(|v| v.id == id && !v.expired()).is_none() {
+                if g.viewer
+                    .as_ref()
+                    .filter(|v| v.id == id && !v.expired() && v.displays.len() > display_index)
+                    .is_none()
+                {
                     return Err(());
                 }
-            }
-            if let Some(update) = self.try_read_cursor_update(after_seq) {
-                return Ok(update);
+                if let Some(update) = self.try_read_cursor_update_locked(&g, display_index, after_seq) {
+                    return Ok(update);
+                }
             }
             tokio::select! {
                 _ = cur_notified => {}
@@ -679,7 +908,12 @@ impl KvmEngine {
         }
     }
 
-    fn try_read_cursor_update(&self, after_seq: u32) -> Option<DesktopCursorUpdate> {
+    fn try_read_cursor_update_locked(
+        &self,
+        g: &RuntimeInner,
+        display_index: usize,
+        after_seq: u32,
+    ) -> Option<DesktopCursorUpdate> {
         if !self.desktop_viewer_active.load(Ordering::Acquire) {
             return None;
         }
@@ -703,10 +937,14 @@ impl KvmEngine {
         } else {
             let seq = self.desktop_cursor_seq.load(Ordering::Acquire) & 0x7FFF_FFFF;
             if seq != after_seq {
-                if let Some((x, y)) =
+                if let Some(global) =
                     unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire))
                 {
-                    let shape = self.desktop_cursor_shape.read().clone();
+                    let (x, y, shape) =
+                        match Self::map_global_cursor_to_display(g, display_index, global) {
+                            Some((lx, ly)) => (lx, ly, self.desktop_cursor_shape.read().clone()),
+                            None => (-1.0, -1.0, DesktopCursorShape::Hidden),
+                        };
                     return Some(DesktopCursorUpdate {
                         seq,
                         x,
@@ -759,8 +997,13 @@ impl KvmEngine {
     pub fn next_desktop_frame(&self, id: &str, after: u64) -> Option<ViewFrame> {
         let (seq, frame) = {
             let g = self.inner.read();
-            let view = g.viewer.as_ref().filter(|v| v.id == id && v.seq > after && !v.expired())?;
-            (view.seq, view.frame.clone()?)
+            let disp = g
+                .viewer
+                .as_ref()
+                .filter(|v| v.id == id && !v.expired())
+                .and_then(|v| v.displays.first())
+                .filter(|d| d.seq > after)?;
+            (disp.seq, disp.frame.clone()?)
         };
         Some(ViewFrame {
             seq,
@@ -770,18 +1013,32 @@ impl KvmEngine {
     }
 
     pub fn confirm_frame(&self, id: &str, seq: u64) -> bool {
+        self.confirm_frame_for(id, 0, seq)
+    }
+
+    pub fn confirm_frame_for(&self, id: &str, display_index: usize, seq: u64) -> bool {
         let notify = {
             let mut g = self.inner.write();
-            let Some(v) = g.viewer.as_mut().filter(|v| v.id == id) else { return false };
-            if seq <= v.rendered || seq > v.seq || (!v.has_visual_frame && v.frame.is_none()) || v.expired() {
+            let Some(v) = g.viewer.as_mut().filter(|v| v.id == id) else {
+                return false;
+            };
+            if v.expired() {
                 return false;
             }
-            let transitioned = v.phase == Phase::Waiting;
+            let Some(disp) = v.displays.get_mut(display_index) else {
+                return false;
+            };
+            if seq <= disp.rendered || seq > disp.seq || (!disp.has_visual_frame && disp.frame.is_none()) {
+                return false;
+            }
+            disp.rendered = seq;
+            disp.refreshed = Instant::now();
+            disp.painted = true;
+            let all_painted = v.displays.iter().all(|d| d.painted);
+            let transitioned = v.phase == Phase::Waiting && all_painted;
             if transitioned {
                 v.phase = Phase::Painted;
             }
-            v.rendered = seq;
-            v.refreshed = Instant::now();
             transitioned.then(|| Arc::clone(&v.state_notify))
         };
         if let Some(n) = notify {

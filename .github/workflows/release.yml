@@ -69,19 +69,19 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 0ms 原生硬件光标、实时手势同步与最小化防失活
+            ## CrossLink KVM v__VERSION__ — 双/多扩展屏无屏模式与重启自动授权
 
-            - **Windows 主控 0ms 原生硬件光标（无屏模式）**：
-              - Windows 主控切入无屏 Windows 工作机时，直接复用主控系统原生硬件指针（`ClipCursor` + `WM_MOUSEMOVE` 透传），完整保留本机鼠标加速度、高刷刷新率与 **0ms 跟手体验**，彻底告别假 SVG 指针延迟。
-              - 新增 **Desktop v4 实时系统光标手势同步**：工作机侧通过 `GetCursorInfo` / `GetIconInfo` 实时采集标准指针（默认箭头、输入框 I-beam、链接小手、缩放双向箭头、等待等）与自定义位图光标并直达主控端渲染，点选输入框、拖窗口边缘与本机无异。
-              - 新增 **加密 UDP 绝对坐标快车道（`TAG_MOUSE_ABS`）** 与 500Hz 最新坐标合并，点击/滚轮前自动 TCP 保序对齐，高速甩鼠零排队、零错点；完全向后兼容 `v0.3.10` 及更早版本。
-            - **彻底修复主控窗口最小化后无法跨屏**：
-              - 主动退出 Windows 11 EcoQoS 能效节流与后台计时器降频（`ProcessPowerThrottling`）及 macOS App Nap，提升 Win32 钩子线程优先级并禁用隐藏无屏 WebView2 原生遮挡冻结。
-              - 升级 Windows 全屏防误触识别（结合 `SHQueryUserNotificationState` 与 `WS_MAXIMIZE`/`WS_THICKFRAME`/`WS_EX_TOOLWINDOW`），不再把最小化后露出的无边框最大化应用或桌面工具误判为全屏游戏。
-              - 新增 40ms Win32 钩子自愈看门狗、左键状态自愈、`WM_DISPLAYCHANGE` 分辨率热刷新，以及前台管理员窗口（Windows UIPI）拦截浮层提示。
-            - 建议主控与工作机两端同步升级至 `v__VERSION__` 体验 0ms 原生硬件光标与完整手势同步。
+            - **双屏 / 多屏无屏扩展模式（Desktop v5）**：
+              - 当主控与无屏 Windows 工作机均配置多块扩展显示器（1–4 块，含 Virtual Display Driver 双虚拟屏）时，切入无屏工作机后主控全部显示器 1:1 同步变身无屏机的双/多扩展屏。
+              - 每块显示器采用独立 DXGI 采集、独立加密 `ChannelKind::Desktop` 流与独立硬件 H.264 / 无损 PNG 编码（突破单路 4096px 硬件编码上限，静止副屏保持无损原画 + 0 带宽）。
+              - Windows 主控原生 0ms 硬件光标升级为**分段线性多屏映射**：即使主控与无屏机分辨率/高宽比不同（如 `1080p + 2K` ↔ `1080p + 1080p`），跨中缝 0 偏移；L 型/异形多屏自动跳过矩形 `ClipCursor` 束缚并保留每块边缘屏的角落防误触死区。
+              - 多窗口采用无边框 `HWND_TOPMOST` 混 DPI 精准定位并按本机屏幕数预热，全部屏幕首帧就绪后同步切换，完全向后兼容单屏与 `v0.3.11` 及更早版本。
+            - **无屏工作机重启 / 重连自动授权**：
+              - 被控端无屏卡片新增 **「开启重启自动授权」** 开关，按已通过 6 位 PIN 加密认证的主控 `device_id` 持久化可信主控列表（不依赖固定 IP，换接陌生主控不越权）。
+              - 重启电脑、软件重开或断网重连后自动授予桌面共享并立即就绪；若开机时虚拟显示器驱动延迟挂载，后台自动检测并在显示器就绪后即时同步分辨率与自动授权。
+            - 建议主控与工作机两端同步升级至 `v__VERSION__` 体验双/多扩展屏无屏模式与免手动重启自动授权。
 
-            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.11/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
+            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.12/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

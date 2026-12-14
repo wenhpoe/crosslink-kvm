@@ -1,9 +1,11 @@
 use super::*;
+use crosslink_protocol::MonitorRect;
 #[cfg(not(target_os = "macos"))]
 use std::sync::OnceLock;
 use tauri::ipc::Response as IpcResponse;
 
 const DESKTOP_WINDOW_LABEL: &str = "desktop";
+const MAX_DESKTOP_WINDOWS: usize = 4;
 
 #[cfg(not(target_os = "macos"))]
 fn desktop_window_gate() -> &'static tokio::sync::Mutex<()> {
@@ -11,61 +13,198 @@ fn desktop_window_gate() -> &'static tokio::sync::Mutex<()> {
     GATE.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn validate_desktop_session_window(label: &str, id: &str) -> Result<(), String> {
-    if let Some(bound) = label.strip_prefix("desktop-") {
-        if bound == id {
-            return Ok(());
+#[cfg(not(target_os = "macos"))]
+fn reusable_label(display_index: usize) -> String {
+    if display_index == 0 {
+        DESKTOP_WINDOW_LABEL.to_string()
+    } else {
+        format!("desktop-ext-{display_index}")
+    }
+}
+
+fn desktop_url(display_index: usize) -> String {
+    if display_index == 0 {
+        "index.html#desktop".to_string()
+    } else {
+        format!("index.html#desktop?display={display_index}")
+    }
+}
+
+/// Parse a desktop viewer window label into `(bound_session_id, display_index)`.
+/// - `"desktop"` -> `(None, 0)` (reusable primary display)
+/// - `"desktop-ext-{i}"` -> `(None, i)` (reusable extended display `1..4`)
+/// - `"desktop-{session_id}-{i}"` -> `(Some(session_id), i)` (macOS per-session display `0..4`)
+/// - `"desktop-{session_id}"` -> `(Some(session_id), 0)` (legacy macOS single-display fallback)
+fn parse_desktop_window(label: &str) -> Result<(Option<&str>, usize), String> {
+    if label == DESKTOP_WINDOW_LABEL {
+        return Ok((None, 0));
+    }
+    if let Some(ext) = label.strip_prefix("desktop-ext-") {
+        if let Ok(idx) = ext.parse::<usize>() {
+            if (1..MAX_DESKTOP_WINDOWS).contains(&idx) {
+                return Ok((None, idx));
+            }
         }
         return Err("窗口不匹配".into());
     }
-    if label == DESKTOP_WINDOW_LABEL {
-        return Ok(());
+    if let Some(rest) = label.strip_prefix("desktop-") {
+        if let Some((bound, tail)) = rest.rsplit_once('-') {
+            if !bound.is_empty() && tail.len() == 1 {
+                if let Ok(idx) = tail.parse::<usize>() {
+                    if idx < MAX_DESKTOP_WINDOWS {
+                        return Ok((Some(bound), idx));
+                    }
+                }
+            }
+        }
+        if !rest.is_empty() {
+            return Ok((Some(rest), 0));
+        }
     }
     Err("窗口不匹配".into())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn build_reusable_desktop_window(app: &AppHandle) -> Result<tauri::WebviewWindow, tauri::Error> {
-    if let Some(existing) = app.get_webview_window(DESKTOP_WINDOW_LABEL) {
-        return Ok(existing);
+fn validate_desktop_session_window(
+    label: &str,
+    id: &str,
+    requested_display: Option<u32>,
+) -> Result<usize, String> {
+    let (bound, idx) = parse_desktop_window(label)?;
+    if let Some(bound_id) = bound {
+        if bound_id != id {
+            return Err("窗口不匹配".into());
+        }
     }
-    WebviewWindowBuilder::new(
-        app,
-        DESKTOP_WINDOW_LABEL,
-        WebviewUrl::App("index.html#desktop".into()),
-    )
-    .title("CrossLink · 无屏模式")
-    .decorations(false)
-    .always_on_top(true)
-    .fullscreen(true)
-    .focused(false)
-    .visible(false)
-    .skip_taskbar(true)
-    .build()
+    if let Some(req) = requested_display {
+        if req as usize != idx {
+            return Err("窗口不匹配".into());
+        }
+    }
+    Ok(idx)
 }
 
-/// Pre-warm a hidden `#desktop` WebView2 window off the UI thread so edge-crossing into
-/// headless mode skips the 400-800ms WebView2 cold-boot delay.
-pub(super) fn warm_window(app: AppHandle) {
+#[cfg(not(target_os = "macos"))]
+fn build_reusable_desktop_window(
+    app: &AppHandle,
+    display_index: usize,
+) -> Result<tauri::WebviewWindow, tauri::Error> {
+    let label = reusable_label(display_index);
+    if let Some(existing) = app.get_webview_window(&label) {
+        return Ok(existing);
+    }
+    let url = desktop_url(display_index);
+    WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
+        .title("CrossLink · 无屏模式")
+        .decorations(false)
+        .always_on_top(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .skip_taskbar(true)
+        .build()
+}
+
+fn position_and_show_desktop_window(
+    window: &tauri::WebviewWindow,
+    monitor: &MonitorRect,
+    focus: bool,
+    single_display: bool,
+) -> bool {
+    let _ = window.unminimize();
+    let w = monitor.width.max(2) as u32;
+    let h = monitor.height.max(2) as u32;
+
+    #[cfg(windows)]
+    {
+        let _ = single_display;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        };
+        // Move to the target monitor first while hidden so any mixed-DPI `WM_DPICHANGED` settles,
+        // then re-apply exact physical dimensions and commit borderless HWND_TOPMOST over taskbars.
+        let _ = window.set_position(PhysicalPosition::new(monitor.x, monitor.y));
+        let _ = window.set_size(PhysicalSize::new(w, h));
+        if let Ok(hwnd) = window.hwnd() {
+            let flags = SWP_SHOWWINDOW
+                | SWP_FRAMECHANGED
+                | if focus { 0 } else { SWP_NOACTIVATE };
+            unsafe {
+                SetWindowPos(
+                    hwnd.0 as HWND,
+                    HWND_TOPMOST,
+                    monitor.x,
+                    monitor.y,
+                    w as i32,
+                    h as i32,
+                    flags,
+                );
+            }
+        } else if window.show().is_err() {
+            return false;
+        }
+        if !window.is_visible().unwrap_or(false) && window.show().is_err() {
+            return false;
+        }
+        if focus {
+            // Foreground display 0 so WebView2 applies hardware cursor shape changes
+            // immediately even while stationary and keeps full 60/120fps compositor pacing.
+            let _ = window.set_focus();
+        }
+        window.is_visible().unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = focus;
+        if single_display {
+            let _ = window.set_fullscreen(true);
+            return window.show().is_ok() && window.is_visible().unwrap_or(false);
+        }
+        let _ = window.set_visible_on_all_workspaces(true);
+        let _ = window.set_position(LogicalPosition::new(monitor.x as f64, monitor.y as f64));
+        let _ = window.set_size(LogicalSize::new(w as f64, h as f64));
+        window.show().is_ok() && window.is_visible().unwrap_or(false)
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = (focus, single_display);
+        let _ = window.set_position(PhysicalPosition::new(monitor.x, monitor.y));
+        let _ = window.set_size(PhysicalSize::new(w, h));
+        window.show().is_ok() && window.is_visible().unwrap_or(false)
+    }
+}
+
+/// Pre-warm hidden `#desktop` WebView2 windows off the UI thread (1 per attached Host display,
+/// up to 4) so edge-crossing into single- or multi-monitor headless mode skips the WebView2
+/// cold-boot delay.
+pub(super) fn warm_window(app: AppHandle, count: usize) {
     #[cfg(not(target_os = "macos"))]
     {
-        if app.get_webview_window(DESKTOP_WINDOW_LABEL).is_some() {
+        let target_count = count.clamp(1, MAX_DESKTOP_WINDOWS);
+        if (0..target_count).all(|idx| app.get_webview_window(&reusable_label(idx)).is_some()) {
             return;
         }
         tauri::async_runtime::spawn(async move {
             let _guard = desktop_window_gate().lock().await;
-            if app.get_webview_window(DESKTOP_WINDOW_LABEL).is_some() {
-                return;
-            }
-            let app_c = app.clone();
-            let res = tokio::task::spawn_blocking(move || build_reusable_desktop_window(&app_c)).await;
-            if let Ok(Err(e)) = res {
-                tracing::debug!("无屏预热窗口创建失败: {e}");
+            for idx in 0..target_count {
+                if app.get_webview_window(&reusable_label(idx)).is_some() {
+                    continue;
+                }
+                let app_c = app.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || build_reusable_desktop_window(&app_c, idx))
+                        .await;
+                if let Ok(Err(e)) = res {
+                    tracing::debug!("无屏预热窗口 #{idx} 创建失败: {e}");
+                }
             }
         });
     }
     #[cfg(target_os = "macos")]
-    let _ = app;
+    let _ = (app, count);
 }
 
 #[tauri::command]
@@ -97,6 +236,24 @@ pub(super) async fn allow_desktop(
 
 #[tauri::command]
 #[tracing::instrument(target = "command", skip_all, err)]
+pub(super) async fn set_desktop_auto_allow(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    enabled: bool,
+    generation: String,
+) -> Result<EngineSnapshot, String> {
+    if window.label() != "main" {
+        return Err("只能在本机控制台更改授权".into());
+    }
+    state
+        .engine
+        .set_desktop_auto_allow(enabled, generation)
+        .await?;
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
 pub(super) async fn desktop_wait_session(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
@@ -104,25 +261,26 @@ pub(super) async fn desktop_wait_session(
     supports_h264: Option<bool>,
     max_width: Option<u32>,
     max_height: Option<u32>,
+    display_index: Option<u32>,
 ) -> Result<String, String> {
-    let label = window.label();
-    if let (Some(h264), Some(mw), Some(mh)) = (supports_h264, max_width, max_height) {
-        if label == DESKTOP_WINDOW_LABEL || label.starts_with("desktop-") {
-            state.engine.set_desktop_viewer_caps(h264, mw, mh, 60);
+    let (bound, idx) = parse_desktop_window(window.label())?;
+    if let Some(req) = display_index {
+        if req as usize != idx {
+            return Err("窗口不匹配".into());
         }
     }
-    if let Some(bound) = label.strip_prefix("desktop-") {
-        if after_id == bound || state.engine.viewer_active(bound).is_none() {
+    if let (Some(h264), Some(mw), Some(mh)) = (supports_h264, max_width, max_height) {
+        state.engine.set_desktop_viewer_caps_for(idx, h264, mw, mh, 60);
+    }
+    if let Some(bound_id) = bound {
+        if after_id == bound_id || state.engine.viewer_active(bound_id).is_none() {
             return Err("会话已结束".into());
         }
-        return Ok(bound.to_owned());
-    }
-    if label != DESKTOP_WINDOW_LABEL {
-        return Err("窗口不匹配".into());
+        return Ok(bound_id.to_owned());
     }
     state
         .engine
-        .wait_desktop_session(&after_id)
+        .wait_desktop_session_for(&after_id, idx)
         .await
         .ok_or_else(|| "应用正在退出".into())
 }
@@ -146,11 +304,12 @@ pub(super) async fn desktop_frame(
     after: u64,
     rendered: u64,
     request_keyframe: Option<bool>,
+    display_index: Option<u32>,
 ) -> Result<IpcResponse, String> {
-    validate_desktop_session_window(window.label(), &id)?;
+    let idx = validate_desktop_session_window(window.label(), &id, display_index)?;
     let pkt = state
         .engine
-        .wait_desktop_packet(&id, after, rendered, request_keyframe.unwrap_or(false))
+        .wait_desktop_packet_for(&id, idx, after, rendered, request_keyframe.unwrap_or(false))
         .await
         .map_err(|_| "会话已结束".to_string())?;
     tracing::trace!(target: "crosslink_count", frame_received = 1u64);
@@ -260,11 +419,12 @@ pub(super) async fn desktop_cursor(
     state: State<'_, AppState>,
     id: String,
     after_seq: u32,
+    display_index: Option<u32>,
 ) -> Result<IpcResponse, String> {
-    validate_desktop_session_window(window.label(), &id)?;
+    let idx = validate_desktop_session_window(window.label(), &id, display_index)?;
     let upd = state
         .engine
-        .wait_desktop_cursor_state(&id, after_seq)
+        .wait_desktop_cursor_state_for(&id, idx, after_seq)
         .await
         .map_err(|_| "会话已结束".to_string())?;
     tracing::trace!(target: "crosslink_count", desktop_cursor = 1u64);
@@ -316,19 +476,24 @@ pub(super) async fn desktop_rendered(
     state: State<'_, AppState>,
     id: Option<String>,
     seq: u64,
+    display_index: Option<u32>,
 ) -> Result<(), String> {
-    let resolved_id = match id {
+    let (resolved_id, idx) = match id {
         Some(explicit) => {
-            validate_desktop_session_window(window.label(), &explicit)?;
-            explicit
+            let idx = validate_desktop_session_window(window.label(), &explicit, display_index)?;
+            (explicit, idx)
         }
-        None => window
-            .label()
-            .strip_prefix("desktop-")
-            .ok_or("窗口不匹配")?
-            .to_owned(),
+        None => {
+            let (bound, idx) = parse_desktop_window(window.label())?;
+            if let Some(req) = display_index {
+                if req as usize != idx {
+                    return Err("窗口不匹配".into());
+                }
+            }
+            (bound.ok_or("窗口不匹配")?.to_owned(), idx)
+        }
     };
-    if seq == 0 || !state.engine.confirm_frame(&resolved_id, seq) {
+    if seq == 0 || !state.engine.confirm_frame_for(&resolved_id, idx, seq) {
         tracing::trace!(target: "crosslink_count", frame_dropped = 1u64);
         state.engine.dismiss_view(&resolved_id);
         return Err("画面已失效".into());
@@ -336,73 +501,107 @@ pub(super) async fn desktop_rendered(
     Ok(())
 }
 
-pub(super) async fn present(app: AppHandle, engine: Arc<KvmEngine>, id: String) {
-    if engine.viewer_active(&id).is_none() {
+pub(super) async fn present(
+    app: AppHandle,
+    engine: Arc<KvmEngine>,
+    id: String,
+    monitors: Vec<MonitorRect>,
+) {
+    if monitors.is_empty() || engine.viewer_active(&id).is_none() {
+        engine.dismiss_view(&id);
         return;
     }
+    let count = monitors.len().min(MAX_DESKTOP_WINDOWS);
+    let target_monitors: Vec<MonitorRect> = monitors.into_iter().take(count).collect();
 
     #[cfg(not(target_os = "macos"))]
-    let (label, window) = {
+    let windows: Vec<(String, tauri::WebviewWindow, MonitorRect)> = {
         let _guard = desktop_window_gate().lock().await;
-        let app_c = app.clone();
-        let built = tokio::task::spawn_blocking(move || build_reusable_desktop_window(&app_c)).await;
-        match built {
-            Ok(Ok(w)) => (DESKTOP_WINDOW_LABEL.to_string(), w),
-            _ => {
-                engine.dismiss_view(&id);
-                return;
+        let mut out = Vec::with_capacity(count);
+        for (idx, mon) in target_monitors.into_iter().enumerate() {
+            let app_c = app.clone();
+            let built =
+                tokio::task::spawn_blocking(move || build_reusable_desktop_window(&app_c, idx))
+                    .await;
+            match built {
+                Ok(Ok(w)) => out.push((reusable_label(idx), w, mon)),
+                _ => {
+                    engine.dismiss_view(&id);
+                    return;
+                }
             }
         }
+        out
     };
 
     #[cfg(target_os = "macos")]
-    let (label, window) = {
-        let lbl = format!("desktop-{id}");
-        let lbl_c = lbl.clone();
-        let app_c = app.clone();
-        let built = tokio::task::spawn_blocking(move || {
-            WebviewWindowBuilder::new(&app_c, &lbl_c, WebviewUrl::App("index.html#desktop".into()))
-                .title("CrossLink · 无屏模式")
-                .decorations(false)
-                .always_on_top(true)
-                .fullscreen(true)
-                .focused(false)
-                .visible(false)
-                .skip_taskbar(true)
-                .build()
-        })
-        .await;
-        match built {
-            Ok(Ok(w)) => (lbl, w),
-            _ => {
-                engine.dismiss_view(&id);
-                return;
+    let windows: Vec<(String, tauri::WebviewWindow, MonitorRect)> = {
+        let mut out = Vec::with_capacity(count);
+        let single_display = count == 1;
+        for (idx, mon) in target_monitors.into_iter().enumerate() {
+            let lbl = format!("desktop-{id}-{idx}");
+            let lbl_c = lbl.clone();
+            let url = desktop_url(idx);
+            let app_c = app.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                let mut builder =
+                    WebviewWindowBuilder::new(&app_c, &lbl_c, WebviewUrl::App(url.into()))
+                        .title("CrossLink · 无屏模式")
+                        .decorations(false)
+                        .always_on_top(true)
+                        .resizable(false)
+                        .focused(false)
+                        .visible(false)
+                        .skip_taskbar(true);
+                if single_display {
+                    builder = builder.fullscreen(true);
+                }
+                builder.build()
+            })
+            .await;
+            match built {
+                Ok(Ok(w)) => out.push((lbl, w, mon)),
+                _ => {
+                    for (_, existing, _) in out {
+                        let _ = existing.destroy();
+                    }
+                    engine.dismiss_view(&id);
+                    return;
+                }
             }
         }
+        out
     };
 
+    let single_display = windows.len() == 1;
     let mut shown = false;
     while let Some(active) = engine.wait_viewer_state(&id, shown).await {
-        if app.get_webview_window(&label).is_none() {
+        if windows
+            .iter()
+            .any(|(lbl, _, _)| app.get_webview_window(lbl).is_none())
+        {
             break;
         }
         if active && !shown {
-            let _ = window.unminimize();
-            if window.show().is_err()
-                || !window.is_visible().unwrap_or(false)
-                || !engine.window_ready(&id)
-            {
-                break;
+            // Show extended displays first (no-activate) and display 0 last (focused),
+            // so all monitors appear together and focus lands cleanly on display 0.
+            let mut all_ok = true;
+            for (idx, (_, win, mon)) in windows.iter().enumerate().rev() {
+                if !position_and_show_desktop_window(win, mon, idx == 0, single_display) {
+                    all_ok = false;
+                    break;
+                }
             }
-            #[cfg(windows)]
-            {
-                // Foreground the fullscreen headless window so WebView2 applies hardware cursor
-                // shape changes immediately even while stationary and keeps full 60/120fps pacing.
-                let _ = window.set_focus();
+            if !all_ok || !engine.window_ready(&id) {
+                break;
             }
             shown = true;
         }
-        if shown && !window.is_visible().unwrap_or(false) {
+        if shown
+            && windows
+                .iter()
+                .any(|(_, win, _)| !win.is_visible().unwrap_or(false))
+        {
             break;
         }
     }
@@ -412,12 +611,14 @@ pub(super) async fn present(app: AppHandle, engine: Arc<KvmEngine>, id: String) 
 
     #[cfg(not(target_os = "macos"))]
     {
-        // Keep the WebView2 instance warm & hidden for instant next entry, unless a newer
-        // session has already claimed the reusable desktop window.
+        // Keep all WebView2 instances warm & hidden for instant next entry, unless a newer
+        // session has already claimed the reusable desktop windows.
         if engine.current_viewer_id().is_none() {
-            if let Some(w) = app.get_webview_window(&label) {
-                if w.hide().is_err() {
-                    tracing::warn!("无屏窗口隐藏失败");
+            for (lbl, _, _) in &windows {
+                if let Some(w) = app.get_webview_window(lbl) {
+                    if w.hide().is_err() {
+                        tracing::warn!("无屏窗口隐藏失败 ({lbl})");
+                    }
                 }
             }
         }
@@ -425,11 +626,56 @@ pub(super) async fn present(app: AppHandle, engine: Arc<KvmEngine>, id: String) 
 
     #[cfg(target_os = "macos")]
     {
-        if app.get_webview_window(&label).is_some() && window.destroy().is_err() {
-            tracing::warn!("无屏窗口关闭失败");
-            if window.hide().is_err() {
-                tracing::warn!("无屏窗口隐藏失败");
+        for (lbl, win, _) in windows {
+            if app.get_webview_window(&lbl).is_some() && win.destroy().is_err() {
+                tracing::warn!("无屏窗口关闭失败 ({lbl})");
+                if win.hide().is_err() {
+                    tracing::warn!("无屏窗口隐藏失败 ({lbl})");
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_validate_desktop_window_labels() {
+        assert_eq!(parse_desktop_window("desktop").unwrap(), (None, 0));
+        assert_eq!(parse_desktop_window("desktop-ext-1").unwrap(), (None, 1));
+        assert_eq!(parse_desktop_window("desktop-ext-3").unwrap(), (None, 3));
+        assert!(parse_desktop_window("desktop-ext-0").is_err());
+        assert!(parse_desktop_window("desktop-ext-4").is_err());
+        assert!(parse_desktop_window("main").is_err());
+
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(
+            parse_desktop_window(&format!("desktop-{uuid}-0")).unwrap(),
+            (Some(uuid), 0)
+        );
+        assert_eq!(
+            parse_desktop_window(&format!("desktop-{uuid}-2")).unwrap(),
+            (Some(uuid), 2)
+        );
+        assert_eq!(
+            parse_desktop_window(&format!("desktop-{uuid}")).unwrap(),
+            (Some(uuid), 0)
+        );
+
+        assert_eq!(
+            validate_desktop_session_window("desktop-ext-1", uuid, Some(1)).unwrap(),
+            1
+        );
+        assert!(validate_desktop_session_window("desktop-ext-1", uuid, Some(0)).is_err());
+        assert_eq!(
+            validate_desktop_session_window(&format!("desktop-{uuid}-1"), uuid, Some(1)).unwrap(),
+            1
+        );
+        assert!(
+            validate_desktop_session_window(&format!("desktop-{uuid}-1"), "other-id", Some(1))
+                .is_err()
+        );
     }
 }

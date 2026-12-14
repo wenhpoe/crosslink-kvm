@@ -19,7 +19,7 @@ const hash = window.location.hash;
 const RootView: React.FC = () => {
   if (hash.startsWith("#overlay")) return <OverlayWindow />;
   if (hash.startsWith("#vault")) return <VaultPopupWindow />;
-  if (hash === "#desktop") return <DesktopWindow />;
+  if (hash === "#desktop" || hash.startsWith("#desktop?")) return <DesktopWindow />;
   if (hash.startsWith("#pip")) return <PipWindow />;
   if (hash.startsWith("#sidecar")) return <SidecarWindow />;
   if (hash.startsWith("#snip")) return <SnipWindow />;

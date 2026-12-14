@@ -323,45 +323,113 @@ unsafe extern "system" fn monitor_enum_proc(
     TRUE
 }
 
-pub(super) fn desktop_output() -> Option<super::DesktopOutput> {
+struct EnumMonitorEx {
+    device_name: [u16; 32],
+    monitor: MonitorRect,
+}
+
+unsafe extern "system" fn monitor_ex_enum_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    use windows_sys::Win32::Graphics::Gdi::MONITORINFOEXW;
+    let list = &mut *(lparam as *mut Vec<EnumMonitorEx>);
+    let mut info: MONITORINFOEXW = std::mem::zeroed();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmonitor, (&mut info as *mut MONITORINFOEXW) as *mut MONITORINFO) != 0 {
+        let r = info.monitorInfo.rcMonitor;
+        list.push(EnumMonitorEx {
+            device_name: info.szDevice,
+            monitor: MonitorRect {
+                x: r.left,
+                y: r.top,
+                width: (r.right - r.left).max(1),
+                height: (r.bottom - r.top).max(1),
+                scale_factor: 1.0,
+                is_primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0,
+            },
+        });
+    }
+    TRUE
+}
+
+pub(super) fn desktop_outputs() -> Vec<super::DesktopOutput> {
     use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
     unsafe {
-        let mut monitors: Vec<MonitorRect> = Vec::new();
+        let mut monitors: Vec<EnumMonitorEx> = Vec::new();
         let ok = EnumDisplayMonitors(
-            null_mut(), null(), Some(monitor_enum_proc),
-            (&mut monitors as *mut Vec<MonitorRect>) as LPARAM,
+            null_mut(),
+            null(),
+            Some(monitor_ex_enum_proc),
+            (&mut monitors as *mut Vec<EnumMonitorEx>) as LPARAM,
         );
-        if ok == 0 || monitors.len() != 1 {
-            return None;
+        if ok == 0 || monitors.is_empty() || monitors.len() > 4 {
+            return Vec::new();
         }
-        let monitor = monitors.pop()?;
-        if !monitor.is_primary || monitor.width < 2 || monitor.height < 2 {
-            return None;
+        if !monitors.iter().any(|m| m.monitor.is_primary) {
+            return Vec::new();
         }
+        let mut adapters: Vec<DISPLAY_DEVICEW> = Vec::new();
         for index in 0..128 {
             let mut adapter: DISPLAY_DEVICEW = std::mem::zeroed();
-            adapter.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            adapter.cb = size_of::<DISPLAY_DEVICEW>() as u32;
             if EnumDisplayDevicesW(null(), index, &mut adapter, 0) == 0 {
                 break;
             }
-            // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
-            if adapter.StateFlags & 5 != 5 {
+            // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x1
+            if (adapter.StateFlags & 1) == 0 {
                 continue;
             }
-            let mut panel: DISPLAY_DEVICEW = std::mem::zeroed();
-            panel.cb = adapter.cb;
-            if EnumDisplayDevicesW(adapter.DeviceName.as_ptr(), 0, &mut panel, 1) == 0 {
-                return None;
+            adapters.push(adapter);
+        }
+
+        let mut outputs = Vec::with_capacity(monitors.len());
+        for entry in monitors {
+            let monitor = entry.monitor;
+            if monitor.width < 2 || monitor.height < 2 {
+                return Vec::new();
             }
-            let id = String::from_utf16_lossy(&panel.DeviceID).trim_end_matches('\0').to_owned();
+            let Some(adapter) = adapters
+                .iter()
+                .find(|a| a.DeviceName == entry.device_name)
+            else {
+                return Vec::new();
+            };
+            let mut panel: DISPLAY_DEVICEW = std::mem::zeroed();
+            panel.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(adapter.DeviceName.as_ptr(), 0, &mut panel, 1) == 0 {
+                return Vec::new();
+            }
+            let id = String::from_utf16_lossy(&panel.DeviceID)
+                .trim_end_matches('\0')
+                .to_owned();
+            if id.is_empty() {
+                return Vec::new();
+            }
             let hardware = String::from_utf16_lossy(&adapter.DeviceID).to_ascii_lowercase();
             let name = String::from_utf16_lossy(&adapter.DeviceString);
             let virtual_display = hardware.contains("mttvdd")
                 || name.trim_end_matches('\0') == "Virtual Display Driver";
-            return (!id.is_empty()).then_some(super::DesktopOutput { id, virtual_display, monitor });
+            outputs.push(super::DesktopOutput {
+                id,
+                virtual_display,
+                monitor,
+            });
         }
+        outputs.sort_by_key(|o| (o.monitor.x, o.monitor.y, !o.monitor.is_primary));
+        outputs
     }
-    None
+}
+
+pub(super) fn desktop_output() -> Option<super::DesktopOutput> {
+    let outputs = desktop_outputs();
+    if outputs.len() == 1 {
+        outputs.into_iter().next()
+    } else {
+        outputs.into_iter().find(|o| o.monitor.is_primary)
+    }
 }
 
 pub fn get_screen_info() -> ScreenInfo {
@@ -1070,6 +1138,7 @@ fn send_synthetic_escape() {
 struct HookSharedState {
     captured: AtomicBool,
     native_cursor_mode: AtomicBool,
+    clip_enabled: AtomicBool,
     clip_left: AtomicI32,
     clip_top: AtomicI32,
     clip_right: AtomicI32,
@@ -1126,6 +1195,7 @@ fn shared_hook_state() -> &'static Arc<HookSharedState> {
         Arc::new(HookSharedState {
             captured: AtomicBool::new(false),
             native_cursor_mode: AtomicBool::new(false),
+            clip_enabled: AtomicBool::new(true),
             clip_left: AtomicI32::new(s.virtual_x),
             clip_top: AtomicI32::new(s.virtual_y),
             clip_right: AtomicI32::new(s.virtual_x + s.virtual_width.max(1)),
@@ -1553,13 +1623,17 @@ unsafe extern "system" fn catcher_wnd_proc(
             if state.captured.load(Ordering::Acquire)
                 && state.native_cursor_mode.load(Ordering::Acquire)
             {
-                let rect = RECT {
-                    left: state.clip_left.load(Ordering::Relaxed),
-                    top: state.clip_top.load(Ordering::Relaxed),
-                    right: state.clip_right.load(Ordering::Relaxed),
-                    bottom: state.clip_bottom.load(Ordering::Relaxed),
-                };
-                ClipCursor(&rect);
+                if state.clip_enabled.load(Ordering::Acquire) {
+                    let rect = RECT {
+                        left: state.clip_left.load(Ordering::Relaxed),
+                        top: state.clip_top.load(Ordering::Relaxed),
+                        right: state.clip_right.load(Ordering::Relaxed),
+                        bottom: state.clip_bottom.load(Ordering::Relaxed),
+                    };
+                    ClipCursor(&rect);
+                } else {
+                    ClipCursor(null());
+                }
                 if w_param != 0 {
                     let ax = state.anchor_x.load(Ordering::Relaxed);
                     let ay = state.anchor_y.load(Ordering::Relaxed);
@@ -2227,7 +2301,17 @@ impl InputCaptureHandle for WindowsCaptureHandle {
         entry_y: i32,
         clip_rect: (i32, i32, i32, i32),
     ) -> bool {
-        let (l, t, r, b) = clip_rect;
+        self.enter_headless_native_cursor_ex(entry_x, entry_y, clip_rect, true)
+    }
+
+    fn enter_headless_native_cursor_ex(
+        &self,
+        entry_x: i32,
+        entry_y: i32,
+        outer_bounds: (i32, i32, i32, i32),
+        apply_clip: bool,
+    ) -> bool {
+        let (l, t, r, b) = outer_bounds;
         if r <= l + 1 || b <= t + 1 {
             return false;
         }
@@ -2235,6 +2319,7 @@ impl InputCaptureHandle for WindowsCaptureHandle {
         let ey = entry_y.clamp(t, b - 1);
         let state = shared_hook_state();
         post_hide_catcher(state);
+        state.clip_enabled.store(apply_clip, Ordering::Release);
         state.clip_left.store(l, Ordering::Relaxed);
         state.clip_top.store(t, Ordering::Relaxed);
         state.clip_right.store(r, Ordering::Relaxed);
@@ -2249,13 +2334,17 @@ impl InputCaptureHandle for WindowsCaptureHandle {
         state.native_cursor_mode.store(true, Ordering::SeqCst);
         state.captured.store(true, Ordering::SeqCst);
         unsafe {
-            let rect = RECT {
-                left: l,
-                top: t,
-                right: r,
-                bottom: b,
-            };
-            ClipCursor(&rect);
+            if apply_clip {
+                let rect = RECT {
+                    left: l,
+                    top: t,
+                    right: r,
+                    bottom: b,
+                };
+                ClipCursor(&rect);
+            } else {
+                ClipCursor(null());
+            }
             SetCursorPos(ex, ey);
             let raw = state.catcher_hwnd.load(Ordering::Acquire);
             if raw != 0 {
@@ -2266,11 +2355,16 @@ impl InputCaptureHandle for WindowsCaptureHandle {
     }
 
     fn update_headless_clip_rect(&self, clip_rect: (i32, i32, i32, i32)) {
-        let (l, t, r, b) = clip_rect;
+        self.update_headless_clip_rect_ex(clip_rect, true);
+    }
+
+    fn update_headless_clip_rect_ex(&self, outer_bounds: (i32, i32, i32, i32), apply_clip: bool) {
+        let (l, t, r, b) = outer_bounds;
         if r <= l + 1 || b <= t + 1 {
             return;
         }
         let state = shared_hook_state();
+        state.clip_enabled.store(apply_clip, Ordering::Release);
         state.clip_left.store(l, Ordering::Relaxed);
         state.clip_top.store(t, Ordering::Relaxed);
         state.clip_right.store(r, Ordering::Relaxed);
@@ -2279,13 +2373,17 @@ impl InputCaptureHandle for WindowsCaptureHandle {
             && state.native_cursor_mode.load(Ordering::Acquire)
         {
             unsafe {
-                let rect = RECT {
-                    left: l,
-                    top: t,
-                    right: r,
-                    bottom: b,
-                };
-                ClipCursor(&rect);
+                if apply_clip {
+                    let rect = RECT {
+                        left: l,
+                        top: t,
+                        right: r,
+                        bottom: b,
+                    };
+                    ClipCursor(&rect);
+                } else {
+                    ClipCursor(null());
+                }
                 let raw = state.catcher_hwnd.load(Ordering::Acquire);
                 if raw != 0 {
                     PostMessageW(raw as HWND, WM_APP_CLIP_CURSOR, 0, 0);

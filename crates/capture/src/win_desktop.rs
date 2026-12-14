@@ -1271,7 +1271,7 @@ impl DesktopCapturer {
                 self.config.allow_lossless_patches && self.still_sent && self.h264.is_some();
             match dxgi.acquire_latest(wait_ms, self.has_first_frame, want_dirty) {
                 DxgiGrab::Updated { dirty_box } => {
-                    if crosslink_input::desktop_output().as_ref() != Some(&self.output) {
+                    if !crosslink_input::desktop_outputs().iter().any(|o| o == &self.output) {
                         return Err(CaptureError::Failed("显示输出已改变".into()));
                     }
                     self.last_source_was_dxgi = true;
@@ -1315,7 +1315,7 @@ impl DesktopCapturer {
                     if self.h264.as_ref().is_some_and(|e| e.uses_gpu_input()) {
                         self.rebuild_h264();
                     }
-                    if crosslink_input::desktop_output().as_ref() != Some(&self.output) {
+                    if !crosslink_input::desktop_outputs().iter().any(|o| o == &self.output) {
                         return Err(CaptureError::Failed("显示输出已改变".into()));
                     }
                 }
@@ -1454,7 +1454,7 @@ impl DesktopCapturer {
         let gdi = self.gdi.as_mut().unwrap();
         let prev_hash = gdi.last_hash;
         let bgra = gdi.capture_bgra(mon)?;
-        if crosslink_input::desktop_output().as_ref() != Some(&self.output) {
+        if !crosslink_input::desktop_outputs().iter().any(|o| o == &self.output) {
             return Err(CaptureError::Failed("显示输出已改变".into()));
         }
 
@@ -1706,7 +1706,7 @@ fn validate_output(output: &DesktopOutput) -> Result<(), CaptureError> {
     if !(2..=8192).contains(&mon.width)
         || !(2..=8192).contains(&mon.height)
         || mon.width * mon.height > 16_777_216
-        || crosslink_input::desktop_output().as_ref() != Some(output)
+        || !crosslink_input::desktop_outputs().iter().any(|o| o == output)
     {
         return Err(CaptureError::Failed("显示输出已改变或分辨率不支持".into()));
     }

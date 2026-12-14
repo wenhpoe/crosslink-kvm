@@ -402,7 +402,7 @@ pub fn capture_desktop(output: &crosslink_input::DesktopOutput) -> Result<Captur
     let mon = &output.monitor;
     if !(2..=8192).contains(&mon.width) || !(2..=8192).contains(&mon.height)
         || mon.width * mon.height > 16_777_216
-        || crosslink_input::desktop_output().as_ref() != Some(output)
+        || !crosslink_input::desktop_outputs().iter().any(|o| o == output)
     {
         return Err(CaptureError::Failed("显示输出已改变或分辨率不支持".into()));
     }
@@ -410,7 +410,7 @@ pub fn capture_desktop(output: &crosslink_input::DesktopOutput) -> Result<Captur
     {
         let mut scratch = CaptureScratch::default();
         let frame = win_capture::capture_rect_jpeg(mon, 0, 1920, 82, &mut scratch)?;
-        if crosslink_input::desktop_output().as_ref() != Some(output) {
+        if !crosslink_input::desktop_outputs().iter().any(|o| o == output) {
             return Err(CaptureError::Failed("显示输出已改变".into()));
         }
         Ok(frame)

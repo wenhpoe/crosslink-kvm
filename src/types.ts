@@ -246,6 +246,7 @@ export interface AppConfig {
   peer_positions: Record<string, GridPos>;
   peer_profiles: Record<string, PeerProfile>;
   remembered_peers: RememberedPeer[];
+  desktop_auto_allow_hosts?: string[];
 }
 
 export interface EngineSnapshot {
@@ -266,6 +267,7 @@ export interface EngineSnapshot {
   desktop_status: DesktopStatus;
   desktop_virtual: boolean;
   desktop_allowed: boolean;
+  desktop_auto_allowed: boolean;
   grant_id: string;
   udp_fast_lane_active: boolean;
   sidecar_active_peer_id: string | null;

@@ -33,10 +33,11 @@ const DESKTOP_V1: &[u8; 8] = b"CLK-DS01";
 const DESKTOP_V2: &[u8; 12] = b"CLK-DS01HV2\0";
 const DESKTOP_V3: &[u8; 12] = b"CLK-DS01HV3\0";
 const DESKTOP_V4: &[u8; 12] = b"CLK-DS01HV4\0";
+const DESKTOP_V5: &[u8; 12] = b"CLK-DS01HV5\0";
 
 fn hello_nonce() -> [u8; 32] {
     let mut nonce = random_nonce32();
-    nonce[..DESKTOP_V4.len()].copy_from_slice(DESKTOP_V4);
+    nonce[..DESKTOP_V5.len()].copy_from_slice(DESKTOP_V5);
     nonce
 }
 
@@ -214,6 +215,7 @@ pub struct HandshakedConnection {
     pub desktop_v2_capable: bool,
     pub desktop_v3_capable: bool,
     pub desktop_v4_capable: bool,
+    pub desktop_v5_capable: bool,
     pub binding: [u8; 32],
     pub channel: ChannelKind,
     pub peer_identity: DeviceIdentity,
@@ -324,10 +326,14 @@ pub async fn accept_handshake(
             desktop_capable: client_hello.client_nonce.starts_with(DESKTOP_V1),
             desktop_v2_capable: client_hello.client_nonce.starts_with(DESKTOP_V2)
                 || client_hello.client_nonce.starts_with(DESKTOP_V3)
-                || client_hello.client_nonce.starts_with(DESKTOP_V4),
+                || client_hello.client_nonce.starts_with(DESKTOP_V4)
+                || client_hello.client_nonce.starts_with(DESKTOP_V5),
             desktop_v3_capable: client_hello.client_nonce.starts_with(DESKTOP_V3)
-                || client_hello.client_nonce.starts_with(DESKTOP_V4),
-            desktop_v4_capable: client_hello.client_nonce.starts_with(DESKTOP_V4),
+                || client_hello.client_nonce.starts_with(DESKTOP_V4)
+                || client_hello.client_nonce.starts_with(DESKTOP_V5),
+            desktop_v4_capable: client_hello.client_nonce.starts_with(DESKTOP_V4)
+                || client_hello.client_nonce.starts_with(DESKTOP_V5),
+            desktop_v5_capable: client_hello.client_nonce.starts_with(DESKTOP_V5),
             channel: client_hello.channel,
             peer_identity: client_hello.identity,
             peer_screen: client_hello.screen,
@@ -437,10 +443,14 @@ pub async fn connect_handshake(
             desktop_capable: server_hello.server_nonce.starts_with(DESKTOP_V1),
             desktop_v2_capable: server_hello.server_nonce.starts_with(DESKTOP_V2)
                 || server_hello.server_nonce.starts_with(DESKTOP_V3)
-                || server_hello.server_nonce.starts_with(DESKTOP_V4),
+                || server_hello.server_nonce.starts_with(DESKTOP_V4)
+                || server_hello.server_nonce.starts_with(DESKTOP_V5),
             desktop_v3_capable: server_hello.server_nonce.starts_with(DESKTOP_V3)
-                || server_hello.server_nonce.starts_with(DESKTOP_V4),
-            desktop_v4_capable: server_hello.server_nonce.starts_with(DESKTOP_V4),
+                || server_hello.server_nonce.starts_with(DESKTOP_V4)
+                || server_hello.server_nonce.starts_with(DESKTOP_V5),
+            desktop_v4_capable: server_hello.server_nonce.starts_with(DESKTOP_V4)
+                || server_hello.server_nonce.starts_with(DESKTOP_V5),
+            desktop_v5_capable: server_hello.server_nonce.starts_with(DESKTOP_V5),
             channel,
             peer_identity: server_hello.identity,
             peer_screen: server_hello.screen,

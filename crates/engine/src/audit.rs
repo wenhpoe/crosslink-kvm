@@ -186,7 +186,7 @@ pub(crate) fn control(msg: &ControlMessage, direction: &'static str, remote: &st
             return tracing::debug!(target:"crosslink_audit",
             event="clipboard.sync",peer=id(remote),phase=direction,origin=id(origin_device_id),seq=*seq)
         }
-        DesktopStream(_) | DesktopStatus(_) => return,
+        DesktopStream(_) | DesktopStreamMulti { .. } | DesktopStatus(_) => return,
         PeerInfo { .. } => "peer_info",
         LockScreen => "lock",
         Reserved17(_) => return,

@@ -403,6 +403,13 @@ pub enum ControlMessage {
     },
     DesktopStatus(DesktopStatus),
     DesktopStream(Option<[u8; 32]>),
+    /// Host -> Client multi-display headless stream request (Desktop v5).
+    /// `count` is the number of spatially-ordered displays (`1..=4`) to stream concurrently.
+    /// Stopping always uses `ControlMessage::DesktopStream(None)`.
+    DesktopStreamMulti {
+        key: [u8; 32],
+        count: u8,
+    },
 }
 
 /// Desktop video is negotiated separately from PiP and Sidecar.

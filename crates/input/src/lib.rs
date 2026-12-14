@@ -25,6 +25,15 @@ pub fn desktop_output() -> Option<DesktopOutput> {
     #[cfg(not(windows))]
     None
 }
+
+/// Enumerate all active Windows display outputs (1..=4, sorted spatially left-to-right, top-to-bottom)
+/// for single-monitor or multi-monitor extended headless mode.
+pub fn desktop_outputs() -> Vec<DesktopOutput> {
+    #[cfg(windows)]
+    return windows::desktop_outputs();
+    #[cfg(not(windows))]
+    Vec::new()
+}
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -475,8 +484,25 @@ pub trait InputCaptureHandle: Send + Sync {
         false
     }
 
+    /// Extended native-hardware-cursor entry supporting multi-monitor headless desktops where
+    /// `apply_clip = false` lets Windows natively bound the cursor across non-rectangular/L-shaped
+    /// monitor layouts while still measuring outward boundary push against `outer_bounds`.
+    fn enter_headless_native_cursor_ex(
+        &self,
+        entry_x: i32,
+        entry_y: i32,
+        outer_bounds: (i32, i32, i32, i32),
+        _apply_clip: bool,
+    ) -> bool {
+        self.enter_headless_native_cursor(entry_x, entry_y, outer_bounds)
+    }
+
     /// Update the hardware cursor clip rectangle while native-cursor headless mode is active.
     fn update_headless_clip_rect(&self, _clip_rect: (i32, i32, i32, i32)) {}
+
+    fn update_headless_clip_rect_ex(&self, outer_bounds: (i32, i32, i32, i32), _apply_clip: bool) {
+        self.update_headless_clip_rect(outer_bounds);
+    }
 
     /// Return control to the local desktop and warp cursor to `(return_x, return_y)`.
     fn exit_remote_mode(&self, return_x: i32, return_y: i32);

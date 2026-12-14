@@ -8,7 +8,7 @@
 - **官方网站 / 下载页**：https://wenhpoe.github.io/crosslink-kvm/
 - **最新版本（Releases）**：https://github.com/wenhpoe/crosslink-kvm/releases/latest
 - **支持平台**：Windows 10/11 (`x64`) · macOS Universal (`Apple Silicon + Intel`) · Linux (`AppImage` / `.deb` / `.rpm`，X11 & Wayland)
-- **当前版本**：`v0.3.11`（内置签名 OTA 自动更新）
+- **当前版本**：`v0.3.12`（内置签名 OTA 自动更新）
 
 ---
 
@@ -21,7 +21,7 @@
 | [用户使用与权限排障手册](docs/USER_GUIDE.md) | Windows / macOS / Linux 安装与权限配置、键位映射、跨屏拖文件与贴图操作指南、常见问题排查 |
 | [跨平台工程踩坑与稳定性沉淀](docs/ENGINEERING_NOTES.md) | macOS 事件钩子/TCC/全屏检测、Windows Raw Input 与 WebView2 防死锁、Wi-Fi 防抖、双向拖拽边界处理 |
 | [发版与运维 SOP](docs/RELEASE.md) | 多文件版本同步清单、Tauri 签名密钥管理、三平台 CI/Release 流水线与 GitHub Pages 官网联动 |
-| [版本变更日志](CHANGELOG.md) | 从 `v0.1.0` 到 `v0.3.11` 的完整演进记录 |
+| [版本变更日志](CHANGELOG.md) | 从 `v0.1.0` 到 `v0.3.12` 的完整演进记录 |
 
 ---
 
@@ -29,7 +29,7 @@
 
 ### 1. 无缝多屏空间拓扑与超低延迟操控
 - **5×3 虚拟多屏空间拓扑仪**：支持鼠标拖拽排布本机与多台设备（左/右/上/下及多机串联），主控端与被控端双向实时同步布局与当前焦点。
-- **[Windows 无屏模式](docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)**：两端更新后，鼠标移向工作机即可在主控上全屏操作它的桌面，沿原路移回即可返回。工作机需要先登录 Windows，仅启用一块显示输出（可用虚拟屏）并允许本次共享。重连需重新授权，暂不支持开机或锁屏界面登录。
+- **[Windows 无屏模式](docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)**：两端更新后，鼠标移向工作机即可在主控上全屏操作它的桌面（支持 1–4 块双/多扩展屏 1:1 同步映射），沿外侧原路移回即可返回。工作机需先登录 Windows 并允许桌面共享（可开启「重启自动授权」实现开机/重连免手动），暂不支持锁屏登录界面。
 - **局域网传输通道**：
   - **无屏桌面画面通道**：单独建立加密连接，首帧绘制且窗口可见后才切换键鼠。
   - **加密 UDP 快车道**（与控制端口同端口复用）：承载高频相对鼠标位移和延迟探测，内置 RFC 6479 64-bit 滑动防重放窗口与抗 Wi-Fi 802.11 DTIM 休眠微心跳，消除 100–200ms 偶发无线延迟尖峰。

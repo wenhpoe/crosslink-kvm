@@ -40,7 +40,7 @@ function nowTimeStr(): string {
 }
 
 export function useAutoUpdater(autoCheckEnabled: boolean): AutoUpdaterState {
-  const [currentVersion, setCurrentVersion] = useState("0.3.11");
+  const [currentVersion, setCurrentVersion] = useState("0.3.12");
   const [status, setStatus] = useState<UpdateStatus>("idle");
   const [availableUpdate, setAvailableUpdate] = useState<UpdateSummary | null>(null);
   const [downloadProgress, setDownloadProgress] = useState(0);

@@ -147,12 +147,22 @@ function measurePhysicalBudget(): { maxWidth: number; maxHeight: number } {
   return { maxWidth: 3840, maxHeight: 2160 };
 }
 
+function parseDisplayIndex(): number {
+  const hash = window.location.hash;
+  const q = hash.indexOf("?");
+  if (q < 0) return 0;
+  const raw = new URLSearchParams(hash.slice(q + 1)).get("display");
+  const n = raw ? Number.parseInt(raw, 10) : 0;
+  return Number.isFinite(n) && n >= 0 && n < 4 ? n : 0;
+}
+
 export function DesktopWindow() {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cursorRef = useRef<SVGSVGElement>(null);
 
   useEffect(() => {
+    const displayIndex = parseDisplayIndex();
     let cancelled = false;
     let frameW = 0;
     let frameH = 0;
@@ -360,6 +370,7 @@ export function DesktopWindow() {
               const buf = await invoke<ArrayBuffer>("desktop_cursor", {
                 id: sessionId,
                 afterSeq,
+                displayIndex,
               });
               if (cancelled || sessionEnded) break;
               if (buf.byteLength >= CURSOR_HEADER_BYTES) {
@@ -380,7 +391,7 @@ export function DesktopWindow() {
                 } else {
                   nativeCursorActive = false;
                   applyStageCursor("none");
-                  if (shapeKind === CURSOR_SHAPE_HIDDEN) {
+                  if (shapeKind === CURSOR_SHAPE_HIDDEN || nx < 0 || ny < 0) {
                     hideCursor();
                   } else {
                     setCursor(nx, ny);
@@ -405,6 +416,7 @@ export function DesktopWindow() {
               after,
               rendered,
               requestKeyframe: askKf,
+              displayIndex,
             });
           } catch {
             sessionEnded = true;
@@ -515,7 +527,7 @@ export function DesktopWindow() {
             } catch {
               sessionEnded = true;
               if (!cancelled) {
-                await invoke("desktop_rendered", { id: sessionId, seq: 0 }).catch(() =>
+                await invoke("desktop_rendered", { id: sessionId, seq: 0, displayIndex }).catch(() =>
                   console.debug("无屏会话结束"),
                 );
               }
@@ -594,6 +606,7 @@ export function DesktopWindow() {
             supportsH264: detectedH264 && !h264Broken,
             maxWidth,
             maxHeight,
+            displayIndex,
           });
         } catch {
           return;

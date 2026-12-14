@@ -199,7 +199,7 @@ async fn get_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, Stri
 async fn start_host(app: AppHandle, state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     state.engine.start_host().await?;
     if state.engine.has_headless_peer() {
-        desktop::warm_window(app);
+        desktop::warm_window(app, state.engine.local_monitor_count());
     }
     Ok(state.engine.snapshot().await)
 }
@@ -352,7 +352,7 @@ async fn update_peer_profile(
 ) -> Result<EngineSnapshot, String> {
     state.engine.update_peer_profile(device_id, profile).await?;
     if state.engine.has_headless_peer() {
-        desktop::warm_window(app);
+        desktop::warm_window(app, state.engine.local_monitor_count());
     }
     Ok(state.engine.snapshot().await)
 }
@@ -2395,9 +2395,10 @@ pub fn run() {
                 eng_bg.start_services();
                 if eng_bg.has_headless_peer() {
                     let warm_app = app_handle.clone();
+                    let warm_count = eng_bg.local_monitor_count();
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(1200)).await;
-                        desktop::warm_window(warm_app);
+                        desktop::warm_window(warm_app, warm_count);
                     });
                 }
                 let mut last_permissions = None;
@@ -2523,8 +2524,13 @@ pub fn run() {
                             });
                         }
                         Ok(EngineEvent::UiAction(action)) => match action {
-                            UiActionEvent::OpenDesktop { id } => {
-                                tauri::async_runtime::spawn(desktop::present(app_handle.clone(), eng_bg.clone(), id));
+                            UiActionEvent::OpenDesktop { id, monitors } => {
+                                tauri::async_runtime::spawn(desktop::present(
+                                    app_handle.clone(),
+                                    eng_bg.clone(),
+                                    id,
+                                    monitors,
+                                ));
                             }
                             UiActionEvent::ToggleClipboardVault => {
                                 if let Err(error) = toggle_vault_window(&app_handle, false) {
@@ -2681,7 +2687,7 @@ pub fn run() {
                         snip_pins_close.snip_opening.store(false, Ordering::Release);
                         let _ = window.hide();
                     }
-                    "desktop" => {
+                    label if label == "desktop" || label.starts_with("desktop-ext-") => {
                         api.prevent_close();
                         let _ = window.hide();
                         engine_close.dismiss_active_view();
@@ -2736,6 +2742,7 @@ pub fn run() {
             update_peer_profile,
             desktop::open_display_manager,
             desktop::allow_desktop,
+            desktop::set_desktop_auto_allow,
             desktop::desktop_wait_session,
             desktop::desktop_frame,
             desktop::desktop_cursor,

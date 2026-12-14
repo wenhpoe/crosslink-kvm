@@ -142,6 +142,9 @@ pub struct AppConfig {
     pub peer_positions: HashMap<String, GridPos>,
     pub peer_profiles: HashMap<String, PeerProfile>,
     pub remembered_peers: Vec<RememberedPeer>,
+    /// Verified Host `device_id`s trusted to auto-grant headless desktop sharing on reconnect/restart.
+    #[serde(default)]
+    pub desktop_auto_allow_hosts: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -185,6 +188,7 @@ impl Default for AppConfig {
             peer_positions: HashMap::new(),
             peer_profiles: HashMap::new(),
             remembered_peers: Vec::new(),
+            desktop_auto_allow_hosts: Vec::new(),
         }
     }
 }
@@ -260,6 +264,26 @@ impl AppConfig {
             .get(device_id)
             .cloned()
             .unwrap_or_else(|| PeerProfile::default_for_os(OsKind::current(), remote_os))
+    }
+
+    pub fn is_desktop_auto_allowed(&self, host_device_id: &str) -> bool {
+        let id = host_device_id.trim();
+        !id.is_empty() && self.desktop_auto_allow_hosts.iter().any(|h| h == id)
+    }
+
+    pub fn set_desktop_auto_allowed(&mut self, host_device_id: &str, enabled: bool) {
+        let id = host_device_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        self.desktop_auto_allow_hosts.retain(|h| h != id);
+        if enabled {
+            self.desktop_auto_allow_hosts.push(id.to_string());
+            if self.desktop_auto_allow_hosts.len() > 16 {
+                let overflow = self.desktop_auto_allow_hosts.len() - 16;
+                self.desktop_auto_allow_hosts.drain(0..overflow);
+            }
+        }
     }
 
     pub fn upsert_remembered_peer(&mut self, peer: RememberedPeer) {

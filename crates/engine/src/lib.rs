@@ -4,7 +4,7 @@ mod desktop;
 mod viewer;
 pub use viewer::{DesktopCursorUpdate, ViewFrame, ViewerPacket, ViewerPacketKind};
 use config::DisplayMode;
-use crosslink_protocol::{DesktopCursorShape, DesktopStatus, DesktopStreamConfig};
+use crosslink_protocol::{DesktopCursorShape, DesktopStatus, DesktopStreamConfig, MonitorRect};
 mod permissions;
 mod session;
 #[cfg(test)]
@@ -80,26 +80,42 @@ fn screen_norm_coords(screen: &ScreenInfo, x: i32, y: i32) -> (f32, f32) {
     )
 }
 
-/// Compute the exact physical desktop rectangle `(left, top, right, bottom)` where the remote
-/// workstation frame is rendered inside the Host's primary fullscreen headless viewer window
-/// (`object-fit: contain`), matching `DesktopWindow.tsx::computeContentRect`.
-fn compute_headless_content_rect(
-    host_screen: &ScreenInfo,
-    remote_screen: &ScreenInfo,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeadlessDisplayMap {
+    /// Host physical monitor rect `(left, top, right, bottom)`.
+    host_monitor: (i32, i32, i32, i32),
+    /// Exact content rect `(left, top, right, bottom)` inside `host_monitor` where the paired
+    /// remote monitor's frame is rendered (`object-fit: contain`).
+    host_content: (i32, i32, i32, i32),
+    /// Paired remote monitor rect `(left, top, right, bottom)` in remote virtual desktop coords.
+    remote_monitor: (i32, i32, i32, i32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeadlessNativeLayout {
+    displays: Vec<HeadlessDisplayMap>,
+    /// Outer bounding box `(left, top, right, bottom)` of the headless display region.
+    /// Single display uses `host_content` (keeping the cursor inside letterboxed content);
+    /// multi-display uses the bounding box of all paired `host_monitor` rects.
+    outer_bounds: (i32, i32, i32, i32),
+    /// True when Win32 `ClipCursor(&outer_bounds)` is safe (single display, or multiple monitors
+    /// that tile `outer_bounds` with zero empty notches). False for L-shaped/staggered monitors.
+    apply_clip: bool,
+    /// Remote virtual desktop `(virtual_x, virtual_y, virtual_width, virtual_height)`.
+    remote_virtual: (i32, i32, i32, i32),
+}
+
+fn compute_content_rect_in_monitor(
+    host_mon: &MonitorRect,
+    remote_w: i32,
+    remote_h: i32,
 ) -> (i32, i32, i32, i32) {
-    let (mx, my, mw, mh) = host_screen
-        .monitors
-        .iter()
-        .find(|m| m.is_primary)
-        .map(|m| (m.x, m.y, m.width.max(2), m.height.max(2)))
-        .unwrap_or((
-            host_screen.virtual_x,
-            host_screen.virtual_y,
-            host_screen.virtual_width.max(2),
-            host_screen.virtual_height.max(2),
-        ));
-    let fw = remote_screen.virtual_width.max(2) as f64;
-    let fh = remote_screen.virtual_height.max(2) as f64;
+    let mx = host_mon.x;
+    let my = host_mon.y;
+    let mw = host_mon.width.max(2);
+    let mh = host_mon.height.max(2);
+    let fw = remote_w.max(2) as f64;
+    let fh = remote_h.max(2) as f64;
     let vw = mw as f64;
     let vh = mh as f64;
     let scale = (vw / fw).min(vh / fh);
@@ -110,36 +126,334 @@ fn compute_headless_content_rect(
     (ox, oy, ox + rw, oy + rh)
 }
 
-/// Compute initial physical cursor entry point inside `content_rect` inset slightly from the
-/// entry border so the hardware cursor is immediately visible and doesn't trip edge-push exit.
-fn headless_native_entry_coords(
-    rect: (i32, i32, i32, i32),
-    entry_edge: Edge,
-    normalized_pos: f32,
-) -> (i32, i32) {
-    let (l, t, r, b) = rect;
-    let w = (r - l).max(2);
-    let h = (b - t).max(2);
-    let inset_x = 6.min(w / 4);
-    let inset_y = 6.min(h / 4);
-    let pos = normalized_pos.clamp(0.02, 0.98);
-    match entry_edge {
-        Edge::Left => (l + inset_x, t + ((h - 1) as f32 * pos).round() as i32),
-        Edge::Right => (r - 1 - inset_x, t + ((h - 1) as f32 * pos).round() as i32),
-        Edge::Top => (l + ((w - 1) as f32 * pos).round() as i32, t + inset_y),
-        Edge::Bottom => (l + ((w - 1) as f32 * pos).round() as i32, b - 1 - inset_y),
+/// Build the piecewise-linear 1..=4 monitor coordinate layout between the Host's physical
+/// headless viewer windows and the remote workstation's extended displays.
+fn compute_headless_native_layout(
+    host_screen: &ScreenInfo,
+    remote_screen: &ScreenInfo,
+    paired_monitors: Option<&[(MonitorRect, MonitorRect)]>,
+) -> HeadlessNativeLayout {
+    let fallback_pairs: Vec<(MonitorRect, MonitorRect)>;
+    let pairs: &[(MonitorRect, MonitorRect)] = match paired_monitors {
+        Some(p) if !p.is_empty() => p,
+        _ => {
+            let hm = host_screen
+                .monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .cloned()
+                .unwrap_or(MonitorRect {
+                    x: host_screen.virtual_x,
+                    y: host_screen.virtual_y,
+                    width: host_screen.virtual_width.max(2),
+                    height: host_screen.virtual_height.max(2),
+                    scale_factor: 1.0,
+                    is_primary: true,
+                });
+            let rm = remote_screen
+                .monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .cloned()
+                .unwrap_or(MonitorRect {
+                    x: remote_screen.virtual_x,
+                    y: remote_screen.virtual_y,
+                    width: remote_screen.virtual_width.max(2),
+                    height: remote_screen.virtual_height.max(2),
+                    scale_factor: 1.0,
+                    is_primary: true,
+                });
+            fallback_pairs = vec![(hm, rm)];
+            &fallback_pairs
+        }
+    };
+
+    let mut displays = Vec::with_capacity(pairs.len());
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut area_sum: i64 = 0;
+
+    for (hm, rm) in pairs {
+        let hw = hm.width.max(2);
+        let hh = hm.height.max(2);
+        let rw = rm.width.max(2);
+        let rh = rm.height.max(2);
+        let host_monitor = (hm.x, hm.y, hm.x.saturating_add(hw), hm.y.saturating_add(hh));
+        let host_content = compute_content_rect_in_monitor(hm, rw, rh);
+        let remote_monitor = (rm.x, rm.y, rm.x.saturating_add(rw), rm.y.saturating_add(rh));
+        min_x = min_x.min(host_monitor.0);
+        min_y = min_y.min(host_monitor.1);
+        max_x = max_x.max(host_monitor.2);
+        max_y = max_y.max(host_monitor.3);
+        area_sum = area_sum.saturating_add((hw as i64) * (hh as i64));
+        displays.push(HeadlessDisplayMap {
+            host_monitor,
+            host_content,
+            remote_monitor,
+        });
+    }
+
+    let (outer_bounds, apply_clip) = if displays.len() == 1 {
+        (displays[0].host_content, true)
+    } else {
+        let bounds = (min_x, min_y, max_x, max_y);
+        let outer_area = (max_x as i64 - min_x as i64).max(0) * (max_y as i64 - min_y as i64).max(0);
+        (bounds, outer_area > 0 && area_sum == outer_area)
+    };
+
+    HeadlessNativeLayout {
+        displays,
+        outer_bounds,
+        apply_clip,
+        remote_virtual: (
+            remote_screen.virtual_x,
+            remote_screen.virtual_y,
+            remote_screen.virtual_width.max(2),
+            remote_screen.virtual_height.max(2),
+        ),
     }
 }
 
 #[inline]
-fn rect_norm_coords(rect: (i32, i32, i32, i32), x: i32, y: i32) -> (f32, f32) {
-    let (l, t, r, b) = rect;
-    let max_dx = (r - l - 1).max(1) as f32;
-    let max_dy = (b - t - 1).max(1) as f32;
-    (
-        ((x - l) as f32 / max_dx).clamp(0.0, 1.0),
-        ((y - t) as f32 / max_dy).clamp(0.0, 1.0),
-    )
+fn pick_headless_display(layout: &HeadlessNativeLayout, x: i32, y: i32) -> &HeadlessDisplayMap {
+    if layout.displays.len() == 1 {
+        return &layout.displays[0];
+    }
+    if let Some(found) = layout
+        .displays
+        .iter()
+        .find(|d| x >= d.host_monitor.0 && x < d.host_monitor.2 && y >= d.host_monitor.1 && y < d.host_monitor.3)
+    {
+        return found;
+    }
+    layout
+        .displays
+        .iter()
+        .min_by_key(|d| {
+            let cx = x.clamp(d.host_monitor.0, d.host_monitor.2 - 1);
+            let cy = y.clamp(d.host_monitor.1, d.host_monitor.3 - 1);
+            let dx = (x - cx) as i64;
+            let dy = (y - cy) as i64;
+            dx * dx + dy * dy
+        })
+        .unwrap_or(&layout.displays[0])
+}
+
+/// Piecewise-linearly map a Host physical cursor coordinate `(x, y)` through the containing
+/// display's content rect into remote virtual pixel coords AND normalized `VIRTUALDESK` `(0..1)`.
+#[inline]
+fn map_headless_native_cursor(
+    layout: &HeadlessNativeLayout,
+    x: i32,
+    y: i32,
+) -> ((f32, f32), (i32, i32)) {
+    let d = pick_headless_display(layout, x, y);
+    let (cl, ct, cr, cb) = d.host_content;
+    let u = ((x - cl) as f32 / (cr - cl - 1).max(1) as f32).clamp(0.0, 1.0);
+    let v = ((y - ct) as f32 / (cb - ct - 1).max(1) as f32).clamp(0.0, 1.0);
+
+    let (rl, rt, rr, rb) = d.remote_monitor;
+    let rx = rl + ((rr - rl - 1).max(1) as f32 * u).round() as i32;
+    let ry = rt + ((rb - rt - 1).max(1) as f32 * v).round() as i32;
+
+    let (vx, vy, vw, vh) = layout.remote_virtual;
+    let norm_x = ((rx - vx) as f32 / (vw - 1).max(1) as f32).clamp(0.0, 1.0);
+    let norm_y = ((ry - vy) as f32 / (vh - 1).max(1) as f32).clamp(0.0, 1.0);
+    ((norm_x, norm_y), (rx, ry))
+}
+
+/// Compute initial physical cursor entry point inside an actual paired display touching
+/// `entry_edge` (never landing in an L-shaped dead notch) inset slightly from the border.
+fn headless_native_entry_coords(
+    layout: &HeadlessNativeLayout,
+    entry_edge: Edge,
+    normalized_pos: f32,
+) -> (i32, i32) {
+    let pos = normalized_pos.clamp(0.02, 0.98);
+    let (ol, ot, or, ob) = layout.outer_bounds;
+    let candidates: Vec<&HeadlessDisplayMap> = match entry_edge {
+        Edge::Left => layout
+            .displays
+            .iter()
+            .filter(|d| d.host_monitor.0 == ol || d.host_content.0 == ol)
+            .collect(),
+        Edge::Right => layout
+            .displays
+            .iter()
+            .filter(|d| d.host_monitor.2 == or || d.host_content.2 == or)
+            .collect(),
+        Edge::Top => layout
+            .displays
+            .iter()
+            .filter(|d| d.host_monitor.1 == ot || d.host_content.1 == ot)
+            .collect(),
+        Edge::Bottom => layout
+            .displays
+            .iter()
+            .filter(|d| d.host_monitor.3 == ob || d.host_content.3 == ob)
+            .collect(),
+    };
+    let pool: Vec<&HeadlessDisplayMap> = if candidates.is_empty() {
+        layout.displays.iter().collect()
+    } else {
+        candidates
+    };
+
+    match entry_edge {
+        Edge::Left | Edge::Right => {
+            let min_y = pool.iter().map(|d| d.host_content.1).min().unwrap_or(ot);
+            let max_y = pool.iter().map(|d| d.host_content.3).max().unwrap_or(ob);
+            let target_y = min_y + ((max_y - min_y - 1).max(1) as f32 * pos).round() as i32;
+            let disp = pool
+                .iter()
+                .min_by_key(|d| {
+                    let cy = target_y.clamp(d.host_content.1, d.host_content.3 - 1);
+                    (target_y - cy).abs()
+                })
+                .copied()
+                .unwrap_or(&layout.displays[0]);
+            let (l, t, r, b) = disp.host_content;
+            let inset_x = 6.min((r - l).max(2) / 4);
+            let y = target_y.clamp(t, (b - 1).max(t));
+            if entry_edge == Edge::Left {
+                (l + inset_x, y)
+            } else {
+                (r - 1 - inset_x, y)
+            }
+        }
+        Edge::Top | Edge::Bottom => {
+            let min_x = pool.iter().map(|d| d.host_content.0).min().unwrap_or(ol);
+            let max_x = pool.iter().map(|d| d.host_content.2).max().unwrap_or(or);
+            let target_x = min_x + ((max_x - min_x - 1).max(1) as f32 * pos).round() as i32;
+            let disp = pool
+                .iter()
+                .min_by_key(|d| {
+                    let cx = target_x.clamp(d.host_content.0, d.host_content.2 - 1);
+                    (target_x - cx).abs()
+                })
+                .copied()
+                .unwrap_or(&layout.displays[0]);
+            let (l, t, r, b) = disp.host_content;
+            let inset_y = 6.min((b - t).max(2) / 4);
+            let x = target_x.clamp(l, (r - 1).max(l));
+            if entry_edge == Edge::Top {
+                (x, t + inset_y)
+            } else {
+                (x, b - 1 - inset_y)
+            }
+        }
+    }
+}
+
+/// Evaluate whether an outward boundary push in native hardware-cursor mode crosses an outer
+/// edge of the headless layout, respecting each edge monitor's corner dead-zone.
+fn eval_headless_exit_edge(
+    layout: &HeadlessNativeLayout,
+    x: i32,
+    y: i32,
+    push_x: i32,
+    push_y: i32,
+    dead_zone: i32,
+) -> Option<(Edge, f32)> {
+    let disp = pick_headless_display(layout, x, y);
+    let (ol, ot, or, ob) = layout.outer_bounds;
+    let (dl, dt, dr, db) = if layout.displays.len() == 1 {
+        disp.host_content
+    } else {
+        disp.host_monitor
+    };
+
+    if push_x <= -HEADLESS_NATIVE_EXIT_PUSH_PX
+        && dl == ol
+        && y >= dt + dead_zone
+        && y <= db - 1 - dead_zone
+    {
+        let min_y = layout
+            .displays
+            .iter()
+            .filter(|d| (if layout.displays.len() == 1 { d.host_content.0 } else { d.host_monitor.0 }) == ol)
+            .map(|d| if layout.displays.len() == 1 { d.host_content.1 } else { d.host_monitor.1 })
+            .min()
+            .unwrap_or(dt);
+        let max_y = layout
+            .displays
+            .iter()
+            .filter(|d| (if layout.displays.len() == 1 { d.host_content.0 } else { d.host_monitor.0 }) == ol)
+            .map(|d| if layout.displays.len() == 1 { d.host_content.3 } else { d.host_monitor.3 })
+            .max()
+            .unwrap_or(db);
+        let norm_y = ((y - min_y) as f32 / (max_y - min_y - 1).max(1) as f32).clamp(0.0, 1.0);
+        return Some((Edge::Left, norm_y));
+    }
+    if push_x >= HEADLESS_NATIVE_EXIT_PUSH_PX
+        && dr == or
+        && y >= dt + dead_zone
+        && y <= db - 1 - dead_zone
+    {
+        let min_y = layout
+            .displays
+            .iter()
+            .filter(|d| (if layout.displays.len() == 1 { d.host_content.2 } else { d.host_monitor.2 }) == or)
+            .map(|d| if layout.displays.len() == 1 { d.host_content.1 } else { d.host_monitor.1 })
+            .min()
+            .unwrap_or(dt);
+        let max_y = layout
+            .displays
+            .iter()
+            .filter(|d| (if layout.displays.len() == 1 { d.host_content.2 } else { d.host_monitor.2 }) == or)
+            .map(|d| if layout.displays.len() == 1 { d.host_content.3 } else { d.host_monitor.3 })
+            .max()
+            .unwrap_or(db);
+        let norm_y = ((y - min_y) as f32 / (max_y - min_y - 1).max(1) as f32).clamp(0.0, 1.0);
+        return Some((Edge::Right, norm_y));
+    }
+    if push_y <= -HEADLESS_NATIVE_EXIT_PUSH_PX
+        && dt == ot
+        && x >= dl + dead_zone
+        && x <= dr - 1 - dead_zone
+    {
+        let min_x = layout
+            .displays
+            .iter()
+            .filter(|d| (if layout.displays.len() == 1 { d.host_content.1 } else { d.host_monitor.1 }) == ot)
+            .map(|d| if layout.displays.len() == 1 { d.host_content.0 } else { d.host_monitor.0 })
+            .min()
+            .unwrap_or(dl);
+        let max_x = layout
+            .displays
+            .iter()
+            .filter(|d| (if layout.displays.len() == 1 { d.host_content.1 } else { d.host_monitor.1 }) == ot)
+            .map(|d| if layout.displays.len() == 1 { d.host_content.2 } else { d.host_monitor.2 })
+            .max()
+            .unwrap_or(dr);
+        let norm_x = ((x - min_x) as f32 / (max_x - min_x - 1).max(1) as f32).clamp(0.0, 1.0);
+        return Some((Edge::Top, norm_x));
+    }
+    if push_y >= HEADLESS_NATIVE_EXIT_PUSH_PX
+        && db == ob
+        && x >= dl + dead_zone
+        && x <= dr - 1 - dead_zone
+    {
+        let min_x = layout
+            .displays
+            .iter()
+            .filter(|d| (if layout.displays.len() == 1 { d.host_content.3 } else { d.host_monitor.3 }) == ob)
+            .map(|d| if layout.displays.len() == 1 { d.host_content.0 } else { d.host_monitor.0 })
+            .min()
+            .unwrap_or(dl);
+        let max_x = layout
+            .displays
+            .iter()
+            .filter(|d| (if layout.displays.len() == 1 { d.host_content.3 } else { d.host_monitor.3 }) == ob)
+            .map(|d| if layout.displays.len() == 1 { d.host_content.2 } else { d.host_monitor.2 })
+            .max()
+            .unwrap_or(dr);
+        let norm_x = ((x - min_x) as f32 / (max_x - min_x - 1).max(1) as f32).clamp(0.0, 1.0);
+        return Some((Edge::Bottom, norm_x));
+    }
+    None
 }
 
 #[inline]
@@ -263,6 +577,7 @@ enum BulkSendJob {
 struct PeerHandle {
     desktop_status: DesktopStatus,
     desktop_capable: bool,
+    desktop_v5_capable: bool,
     udp_mouse_abs_capable: bool,
     identity: DeviceIdentity,
     ip: String,
@@ -352,7 +667,7 @@ struct HotRemoteState {
     control_tx: mpsc::Sender<ControlMessage>,
     udp_peer: Option<Arc<UdpPeerHandle>>,
     udp_mouse_abs_capable: bool,
-    headless_native_rect: Option<(i32, i32, i32, i32)>,
+    headless_native_layout: Option<HeadlessNativeLayout>,
     last_abs_sent_udp: Option<(f32, f32)>,
     key_mode: CrossOsKeyMode,
 }
@@ -453,7 +768,7 @@ pub struct KvmEngine {
     desktop_cursor_shape: RwLock<DesktopCursorShape>,
     desktop_cursor_shape_seq: AtomicU32,
     desktop_cursor_notify: Arc<tokio::sync::Notify>,
-    desktop_viewer_caps: RwLock<DesktopStreamConfig>,
+    desktop_viewer_caps: RwLock<HashMap<usize, DesktopStreamConfig>>,
     desktop_caps_reported: AtomicBool,
     desktop_caps_notify: Arc<tokio::sync::Notify>,
 }
@@ -581,7 +896,7 @@ impl KvmEngine {
             desktop_cursor_shape: RwLock::new(DesktopCursorShape::Default),
             desktop_cursor_shape_seq: AtomicU32::new(1),
             desktop_cursor_notify: Arc::new(tokio::sync::Notify::new()),
-            desktop_viewer_caps: RwLock::new(default_viewer_caps),
+            desktop_viewer_caps: RwLock::new(HashMap::from([(0usize, default_viewer_caps)])),
             desktop_caps_reported: AtomicBool::new(false),
             desktop_caps_notify: Arc::new(tokio::sync::Notify::new()),
         });
@@ -895,8 +1210,12 @@ impl KvmEngine {
             client_connected_host: g.client_connected_host.clone(),
             client_status_message: g.client_status_message.clone(),
             desktop_status: g.desktop_status(),
-            desktop_virtual: g.sender.output.as_ref().is_some_and(|o| o.virtual_display),
+            desktop_virtual: g.sender.outputs.iter().any(|o| o.virtual_display),
             desktop_allowed: g.sender.allowed,
+            desktop_auto_allowed: g
+                .client_host_device_id
+                .as_deref()
+                .is_some_and(|id| g.config.is_desktop_auto_allowed(id)),
             grant_id: g.grant_id.clone(),
             udp_fast_lane_active,
             sidecar_active_peer_id: g.sidecar_active_peer_id.clone(),
@@ -1607,6 +1926,7 @@ impl KvmEngine {
                             virtual_display_supported: false,
                             screen_streaming: false,
                             desktop_capable: conn.desktop_capable,
+                            desktop_v5_capable: conn.desktop_v5_capable,
                             udp_mouse_abs_capable: conn.desktop_v4_capable,
                             desktop_status: DesktopStatus::Unsupported,
                             inject_ready: (conn.peer_identity.os != OsKind::MacOS).then_some(true),
@@ -2565,18 +2885,34 @@ impl KvmEngine {
         match evt {
             CapturedEvent::ScreenChanged => {
                 let fresh = get_screen_info();
-                let changed = {
+                let (changed, recovered_view) = {
                     let mut g = self.inner.write();
                     if g.local_screen != fresh {
                         g.local_screen = fresh.clone();
                         g.topology.update_host_screen(fresh);
-                        true
+                        let recovered = if g.viewer.is_some() {
+                            self.recover_view(&mut g);
+                            true
+                        } else {
+                            false
+                        };
+                        (true, recovered)
                     } else {
-                        false
+                        (false, false)
                     }
                 };
                 if changed {
                     self.sync_connected_edges();
+                    if recovered_view {
+                        *hot_remote = None;
+                        self.broadcast_topology_sync();
+                        rt.spawn({
+                            let eng = self.clone();
+                            async move {
+                                eng.emit_snapshot().await;
+                            }
+                        });
+                    }
                 }
             }
             CapturedEvent::ElevatedForegroundBlocked => {
@@ -2858,7 +3194,7 @@ impl KvmEngine {
                     control_tx: ctrl_tx.clone(),
                     udp_peer,
                     udp_mouse_abs_capable: udp_abs,
-                    headless_native_rect: None,
+                    headless_native_layout: None,
                     last_abs_sent_udp: None,
                     key_mode,
                 });
@@ -3178,6 +3514,7 @@ impl KvmEngine {
                         let key_mode = g.config.cross_os_key_mode;
                         let profile = g.config.profile_for(&target_id, peer_os);
                         let (cx, cy) = edge_entry_coords(&peer_screen, edge.opposite(), norm_pos);
+                        let paired_monitors = g.viewer.as_ref().map(|v| v.paired_monitors());
 
                         g.active_target = ActiveTarget::Remote {
                             device_id: target_id.clone(),
@@ -3200,6 +3537,7 @@ impl KvmEngine {
                             udp_abs,
                             key_mode,
                             profile,
+                            paired_monitors,
                         ))
                     }
                 };
@@ -3230,8 +3568,13 @@ impl KvmEngine {
 
                 tracing::info!(target: "crosslink_audit", event = "focus.switch", peer = audit::id(&target.0), edge = ?edge, mode = ?target.9);
                 let is_headless_active = self.desktop_viewer_active.load(Ordering::Acquire);
-                let native_rect_opt = is_headless_active
-                    .then(|| compute_headless_content_rect(&host_screen, &target.3));
+                let native_layout_opt = is_headless_active.then(|| {
+                    compute_headless_native_layout(
+                        &host_screen,
+                        &target.3,
+                        target.11.as_deref(),
+                    )
+                });
                 let ver = self.hot_state_version.fetch_add(1, Ordering::AcqRel) + 1;
                 *hot_remote = Some(HotRemoteState {
                     version: ver,
@@ -3247,7 +3590,7 @@ impl KvmEngine {
                     control_tx: target.6.clone(),
                     udp_peer: target.7,
                     udp_mouse_abs_capable: target.8,
-                    headless_native_rect: None,
+                    headless_native_layout: None,
                     last_abs_sent_udp: None,
                     key_mode: target.9,
                 });
@@ -3259,8 +3602,8 @@ impl KvmEngine {
 
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
                 let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
-                let mut activated_native_rect: Option<(i32, i32, i32, i32)> = None;
-                let mut native_entry_norm: Option<(f32, f32)> = None;
+                let mut activated_native_layout: Option<HeadlessNativeLayout> = None;
+                let mut native_entry_mapped: Option<((f32, f32), (i32, i32))> = None;
                 {
                     let mut g = self.inner.write();
                     if !matches!(&g.active_target, ActiveTarget::Remote { device_id, .. }
@@ -3278,11 +3621,17 @@ impl KvmEngine {
                         *hot_remote = None;
                         return;
                     }
-                    if let Some(rect) = native_rect_opt {
-                        let (ex, ey) = headless_native_entry_coords(rect, edge.opposite(), norm_pos);
-                        if capture.enter_headless_native_cursor(ex, ey, rect) {
-                            activated_native_rect = Some(rect);
-                            native_entry_norm = Some(rect_norm_coords(rect, ex, ey));
+                    if let Some(layout) = native_layout_opt {
+                        let (ex, ey) =
+                            headless_native_entry_coords(&layout, edge.opposite(), norm_pos);
+                        if capture.enter_headless_native_cursor_ex(
+                            ex,
+                            ey,
+                            layout.outer_bounds,
+                            layout.apply_clip,
+                        ) {
+                            native_entry_mapped = Some(map_headless_native_cursor(&layout, ex, ey));
+                            activated_native_layout = Some(layout);
                         } else {
                             capture.enter_remote_mode(anchor_x, anchor_y);
                         }
@@ -3290,16 +3639,16 @@ impl KvmEngine {
                         capture.enter_remote_mode(anchor_x, anchor_y);
                     }
                 }
-                if let (Some(rect), Some((nx, ny))) = (activated_native_rect, native_entry_norm) {
+                if let (Some(layout), Some(((nx, ny), (rx, ry)))) =
+                    (activated_native_layout, native_entry_mapped)
+                {
                     self.desktop_native_cursor.store(true, Ordering::Release);
                     self.update_desktop_cursor(nx, ny);
                     self.desktop_cursor_notify.notify_waiters();
                     if let Some(hr) = hot_remote.as_mut() {
-                        hr.headless_native_rect = Some(rect);
-                        hr.cursor_x = hr.screen.virtual_x
-                            + ((hr.screen.virtual_width - 1).max(1) as f32 * nx).round() as i32;
-                        hr.cursor_y = hr.screen.virtual_y
-                            + ((hr.screen.virtual_height - 1).max(1) as f32 * ny).round() as i32;
+                        hr.headless_native_layout = Some(layout);
+                        hr.cursor_x = rx;
+                        hr.cursor_y = ry;
                         let _ = hr.control_tx.try_send(ControlMessage::Input(
                             InputEvent::MouseMoveAbs {
                                 norm_x: nx,
@@ -3350,14 +3699,11 @@ impl KvmEngine {
                 if !want_exit {
                     if let Some(hr) = hot_remote.as_mut() {
                         if hr.version == cur_ver {
-                            if let Some(rect) = hr.headless_native_rect {
-                                let (norm_x, norm_y) = rect_norm_coords(rect, x, y);
-                                hr.cursor_x = hr.screen.virtual_x
-                                    + ((hr.screen.virtual_width - 1).max(1) as f32 * norm_x)
-                                        .round() as i32;
-                                hr.cursor_y = hr.screen.virtual_y
-                                    + ((hr.screen.virtual_height - 1).max(1) as f32 * norm_y)
-                                        .round() as i32;
+                            if let Some(layout) = hr.headless_native_layout.as_ref() {
+                                let ((norm_x, norm_y), (rx, ry)) =
+                                    map_headless_native_cursor(layout, x, y);
+                                hr.cursor_x = rx;
+                                hr.cursor_y = ry;
                                 send_headless_abs(hr, norm_x, norm_y);
                                 return;
                             }
@@ -3392,13 +3738,14 @@ impl KvmEngine {
                         *hot_remote = None;
                         return;
                     };
-                    let rect = compute_headless_content_rect(&host_screen, &screen);
-                    let (l, t, r, b) = rect;
-                    let (norm_x, norm_y) = rect_norm_coords(rect, x, y);
-                    let remote_x = screen.virtual_x
-                        + ((screen.virtual_width - 1).max(1) as f32 * norm_x).round() as i32;
-                    let remote_y = screen.virtual_y
-                        + ((screen.virtual_height - 1).max(1) as f32 * norm_y).round() as i32;
+                    let paired_monitors = g.viewer.as_ref().map(|v| v.paired_monitors());
+                    let layout = compute_headless_native_layout(
+                        &host_screen,
+                        &screen,
+                        paired_monitors.as_deref(),
+                    );
+                    let ((norm_x, norm_y), (remote_x, remote_y)) =
+                        map_headless_native_cursor(&layout, x, y);
                     let profile = g.config.profile_for(&device_id, os);
                     let Some((cur_tx, cur_udp, cur_udp_abs)) = g
                         .peers
@@ -3409,29 +3756,8 @@ impl KvmEngine {
                         return;
                     };
 
-                    let crossed = if push_x <= -HEADLESS_NATIVE_EXIT_PUSH_PX
-                        && y >= t + dead_zone
-                        && y <= b - 1 - dead_zone
-                    {
-                        Some((Edge::Left, norm_y))
-                    } else if push_x >= HEADLESS_NATIVE_EXIT_PUSH_PX
-                        && y >= t + dead_zone
-                        && y <= b - 1 - dead_zone
-                    {
-                        Some((Edge::Right, norm_y))
-                    } else if push_y <= -HEADLESS_NATIVE_EXIT_PUSH_PX
-                        && x >= l + dead_zone
-                        && x <= r - 1 - dead_zone
-                    {
-                        Some((Edge::Top, norm_x))
-                    } else if push_y >= HEADLESS_NATIVE_EXIT_PUSH_PX
-                        && x >= l + dead_zone
-                        && x <= r - 1 - dead_zone
-                    {
-                        Some((Edge::Bottom, norm_x))
-                    } else {
-                        None
-                    };
+                    let crossed =
+                        eval_headless_exit_edge(&layout, x, y, push_x, push_y, dead_zone);
 
                     if let Some((out_edge, norm_pos)) = crossed {
                         if let Some(neighbor) = g.topology.neighbor_of(&device_id, out_edge) {
@@ -3499,7 +3825,7 @@ impl KvmEngine {
                                         control_tx: next_tx.clone(),
                                         udp_peer: next_udp,
                                         udp_mouse_abs_capable: next_udp_abs,
-                                        headless_native_rect: None,
+                                        headless_native_layout: None,
                                         last_abs_sent_udp: None,
                                         key_mode,
                                     });
@@ -3537,7 +3863,7 @@ impl KvmEngine {
                             control_tx: cur_tx,
                             udp_peer: cur_udp,
                             udp_mouse_abs_capable: cur_udp_abs,
-                            headless_native_rect: Some(rect),
+                            headless_native_layout: Some(layout),
                             last_abs_sent_udp: None,
                             key_mode,
                         });
@@ -3824,10 +4150,13 @@ impl KvmEngine {
                         *hot_remote = None;
                         return;
                     };
-                    let native_rect = self
+                    let native_layout = self
                         .desktop_native_cursor
                         .load(Ordering::Acquire)
-                        .then(|| compute_headless_content_rect(&host_screen, &screen));
+                        .then(|| {
+                            let paired = g.viewer.as_ref().map(|v| v.paired_monitors());
+                            compute_headless_native_layout(&host_screen, &screen, paired.as_deref())
+                        });
 
                     match input_ev {
                         InputEvent::MouseMoveRel { dx, dy } => {
@@ -3957,7 +4286,7 @@ impl KvmEngine {
                                                 control_tx: next_tx.clone(),
                                                 udp_peer: next_udp,
                                                 udp_mouse_abs_capable: next_udp_abs,
-                                                headless_native_rect: None,
+                                                headless_native_layout: None,
                                                 last_abs_sent_udp: None,
                                                 key_mode,
                                             });
@@ -4005,7 +4334,7 @@ impl KvmEngine {
                                     control_tx: cur_tx.clone(),
                                     udp_peer: cur_udp.clone(),
                                     udp_mouse_abs_capable: cur_udp_abs,
-                                    headless_native_rect: native_rect,
+                                    headless_native_layout: native_layout,
                                     last_abs_sent_udp: None,
                                     key_mode,
                                 });
@@ -4043,7 +4372,7 @@ impl KvmEngine {
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
                                 udp_mouse_abs_capable: cur_udp_abs,
-                                headless_native_rect: native_rect,
+                                headless_native_layout: native_layout,
                                 last_abs_sent_udp: None,
                                 key_mode,
                             });
@@ -4074,7 +4403,7 @@ impl KvmEngine {
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
                                 udp_mouse_abs_capable: cur_udp_abs,
-                                headless_native_rect: native_rect,
+                                headless_native_layout: native_layout,
                                 last_abs_sent_udp: None,
                                 key_mode,
                             });
@@ -4126,7 +4455,7 @@ impl KvmEngine {
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
                                 udp_mouse_abs_capable: cur_udp_abs,
-                                headless_native_rect: native_rect,
+                                headless_native_layout: native_layout,
                                 last_abs_sent_udp: None,
                                 key_mode,
                             });
@@ -4279,6 +4608,11 @@ impl KvmEngine {
 
                 let started = Instant::now();
                 tracing::debug!(target: "crosslink_audit", event = "handshake.connect");
+                let fresh_screen = get_screen_info();
+                {
+                    let mut g = eng.inner.write();
+                    g.local_screen = fresh_screen;
+                }
                 let (client_id, client_screen, _) = eng.local_identity();
                 let connected = tokio::select! {
                     biased;
@@ -4354,7 +4688,7 @@ impl KvmEngine {
                         .map(Arc::new);
                         *eng.client_udp_handle.write() = udp_client.clone();
 
-                        let local_mac = {
+                        let (local_mac, auto_granted) = {
                             let mut g = eng.inner.write();
                             g.client_connected_host = Some(host_name.clone());
                             g.client_host_device_id = Some(host_id.clone());
@@ -4362,9 +4696,16 @@ impl KvmEngine {
                             g.client_control_tx = Some(ctrl_tx.clone());
                             g.grant_id = Uuid::new_v4().to_string();
                             g.sender.capable = conn.desktop_capable && cfg!(windows);
+                            let mut auto_granted = false;
                             if g.sender.capable {
                                 g.sender.status = Some(status_tx.clone());
-                                g.sender.output = crosslink_input::desktop_output();
+                                g.sender.outputs = crosslink_input::desktop_outputs();
+                                if g.config.is_desktop_auto_allowed(&host_id)
+                                    && g.desktop_outputs_ready()
+                                {
+                                    g.sender.allowed = true;
+                                    auto_granted = true;
+                                }
                                 if g.report_desktop().is_err() {
                                     tracing::warn!("未能报告无屏模式状态");
                                 }
@@ -4374,8 +4715,20 @@ impl KvmEngine {
                                 .as_ref()
                                 .map(|u| u.is_active())
                                 .unwrap_or(false);
-                            g.local_mac_address.clone()
+                            (g.local_mac_address.clone(), auto_granted)
                         };
+                        if auto_granted {
+                            tracing::info!(
+                                target: "crosslink_audit",
+                                event = "desktop.auto_granted",
+                                peer = audit::id(&host_id)
+                            );
+                            eng.push_log(
+                                "desktop.auto_granted",
+                                "info",
+                                format!("已自动授权 {host_name} 的无屏桌面共享"),
+                            );
+                        }
                         if ctrl_tx.try_send(ControlMessage::PeerInfo {
                             mac_address: local_mac,
                             reserved: false,
@@ -4729,10 +5082,71 @@ impl KvmEngine {
                         // Zero-HoL Control reader loop: latency-critical Input/Enter/Leave/Ping run inline,
                         // while heavy messages (Clipboard, FileDrag, Topology, Handoff) spawn.
                         let mut reader = conn.reader;
+                        let mut display_probe = tokio::time::interval(Duration::from_secs(3));
+                        display_probe
+                            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        display_probe.tick().await;
                         loop {
                             tokio::select! {
                                 _ = shutdown_rx.changed() => {
                                     if *shutdown_rx.borrow() { break; }
+                                }
+                                _ = display_probe.tick(), if conn.desktop_capable && cfg!(windows) => {
+                                    let need_probe = {
+                                        let g = eng.inner.read();
+                                        g.role == DeviceRole::Client
+                                            && g.sender.capable
+                                            && !g.sender.allowed
+                                            && g.config.is_desktop_auto_allowed(&host_id)
+                                            && !g.desktop_outputs_ready()
+                                    };
+                                    if need_probe {
+                                        let fresh_screen = get_screen_info();
+                                        let fresh_outputs = crosslink_input::desktop_outputs();
+                                        let recovered = {
+                                            let mut g = eng.inner.write();
+                                            if g.role == DeviceRole::Client
+                                                && g.sender.capable
+                                                && g.client_host_device_id.as_deref()
+                                                    == Some(host_id.as_str())
+                                                && g.config.is_desktop_auto_allowed(&host_id)
+                                                && !fresh_outputs.is_empty()
+                                                && desktop::valid_screen(&fresh_screen)
+                                                && fresh_screen.monitors.len() == fresh_outputs.len()
+                                                && fresh_outputs
+                                                    .iter()
+                                                    .all(|o| fresh_screen.monitors.contains(&o.monitor))
+                                            {
+                                                let screen_changed = g.local_screen != fresh_screen;
+                                                g.local_screen = fresh_screen.clone();
+                                                g.sender.outputs = fresh_outputs;
+                                                g.sender.allowed = true;
+                                                let _ = g.report_desktop();
+                                                Some(screen_changed.then_some(fresh_screen))
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(screen_opt) = recovered {
+                                            if let Some(screen) = screen_opt {
+                                                let _ = ctrl_tx
+                                                    .try_send(ControlMessage::ScreenUpdate(screen));
+                                            }
+                                            tracing::info!(
+                                                target: "crosslink_audit",
+                                                event = "desktop.auto_granted_delayed",
+                                                peer = audit::id(&host_id)
+                                            );
+                                            eng.push_log(
+                                                "desktop.auto_granted",
+                                                "info",
+                                                format!(
+                                                    "检测到显示器已就绪，已自动授权 {host_name} 的无屏桌面共享"
+                                                ),
+                                            );
+                                            eng.emit_snapshot().await;
+                                        }
+                                    }
                                 }
                                 res = reader.recv::<ControlMessage>() => {
                                     match res {
@@ -4847,6 +5261,9 @@ impl KvmEngine {
         audit::control(&msg, "receive", host_id);
         match msg {
             ControlMessage::DesktopStream(key) => self.desktop_request(reply_tx, key),
+            ControlMessage::DesktopStreamMulti { key, count } => {
+                self.desktop_request_multi(reply_tx, key, count)
+            }
             ControlMessage::Input(ev) => {
                 if self.paused_atomic.load(Ordering::Relaxed) {
                     return;
@@ -6926,6 +7343,7 @@ impl KvmEngine {
                 matches!(new_cfg.cross_os_key_mode, CrossOsKeyMode::SwapCtrlMeta);
             new_cfg.peer_positions = g.config.peer_positions.clone();
             new_cfg.peer_profiles = g.config.peer_profiles.clone();
+            new_cfg.desktop_auto_allow_hosts = g.config.desktop_auto_allow_hosts.clone();
             new_cfg
                 .save_to(&self.config_file)
                 .map_err(|e| format!("保存配置失败: {e}"))?;

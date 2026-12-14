@@ -70,7 +70,7 @@ fn configure_mac(engine: &KvmEngine) -> mpsc::Receiver<ControlMessage> {
         },
         ip: "127.0.0.1".into(), mac_address: None,
         virtual_display_supported: false, screen_streaming: false,
-        desktop_status: DesktopStatus::Unsupported, desktop_capable: false, udp_mouse_abs_capable: false, inject_ready: Some(true),
+        desktop_status: DesktopStatus::Unsupported, desktop_capable: false, desktop_v5_capable: false, udp_mouse_abs_capable: false, inject_ready: Some(true),
         screen: ScreenInfo::default(), rtt_ms: None, control_tx: tx, bulk_tx: None, udp_peer: None,
         shutdown_tx: watch::channel(false).0,
     });
@@ -109,7 +109,7 @@ fn configure(engine: &Arc<KvmEngine>) -> mpsc::Receiver<ControlMessage> {
         },
         ip: "127.0.0.1".into(), mac_address: None,
         virtual_display_supported: false, screen_streaming: false,
-        desktop_status: DesktopStatus::Ready, desktop_capable: true, udp_mouse_abs_capable: false, inject_ready: Some(true),
+        desktop_status: DesktopStatus::Ready, desktop_capable: true, desktop_v5_capable: false, udp_mouse_abs_capable: false, inject_ready: Some(true),
         screen, rtt_ms: None, control_tx: tx, bulk_tx: None, udp_peer: None,
         shutdown_tx: watch::channel(false).0,
     });
@@ -169,8 +169,8 @@ fn render(engine: &Arc<KvmEngine>, id: &str) {
     {
         let mut g = engine.inner.write();
         let v = g.viewer.as_mut().unwrap();
-        v.frame = Some(Arc::new(frame()));
-        v.seq = 1;
+        v.displays[0].frame = Some(Arc::new(frame()));
+        v.displays[0].seq = 1;
     }
     assert!(!engine.confirm_frame("expired", 1));
     assert!(!engine.confirm_frame(id, 2));
@@ -502,7 +502,7 @@ async fn headless_mouse_sends_absolute_coords_and_never_bounces_to_delayed_frame
         let v = g.viewer.as_mut().unwrap();
         let mut stale = frame();
         stale.cursor = Some((0.1, 0.1));
-        v.push_v1_frame(Arc::new(stale));
+        v.displays[0].push_v1_frame(Arc::new(stale));
     }
     let pkt = engine.wait_desktop_packet(&id, 1, 0, false).await.unwrap();
     let (cur_x, cur_y) = pkt.cursor.expect("cursor present");
@@ -539,10 +539,10 @@ async fn event_driven_viewer_frame_state_and_cursor_wake_without_polling() {
         let notify = {
             let mut g = engine.inner.write();
             let v = g.viewer.as_mut().unwrap();
-            v.seq = 1;
-            v.frame = Some(Arc::new(frame()));
-            v.received = Instant::now();
-            Arc::clone(&v.frame_notify)
+            v.displays[0].seq = 1;
+            v.displays[0].frame = Some(Arc::new(frame()));
+            v.displays[0].received = Instant::now();
+            Arc::clone(&v.displays[0].frame_notify)
         };
         notify.notify_waiters();
 
@@ -580,6 +580,7 @@ async fn event_driven_viewer_frame_state_and_cursor_wake_without_polling() {
 
 struct NativeCaptureMock {
     clip: parking_lot::Mutex<Option<(i32, i32, i32, i32)>>,
+    clip_applied: parking_lot::Mutex<Option<bool>>,
     entry: parking_lot::Mutex<Option<(i32, i32)>>,
     exited: AtomicBool,
 }
@@ -588,6 +589,7 @@ impl NativeCaptureMock {
     fn new() -> Self {
         Self {
             clip: parking_lot::Mutex::new(None),
+            clip_applied: parking_lot::Mutex::new(None),
             entry: parking_lot::Mutex::new(None),
             exited: AtomicBool::new(false),
         }
@@ -607,8 +609,18 @@ impl InputCaptureHandle for NativeCaptureMock {
         entry_y: i32,
         clip_rect: (i32, i32, i32, i32),
     ) -> bool {
+        self.enter_headless_native_cursor_ex(entry_x, entry_y, clip_rect, true)
+    }
+    fn enter_headless_native_cursor_ex(
+        &self,
+        entry_x: i32,
+        entry_y: i32,
+        outer_bounds: (i32, i32, i32, i32),
+        apply_clip: bool,
+    ) -> bool {
         *self.entry.lock() = Some((entry_x, entry_y));
-        *self.clip.lock() = Some(clip_rect);
+        *self.clip.lock() = Some(outer_bounds);
+        *self.clip_applied.lock() = Some(apply_clip);
         true
     }
     fn exit_remote_mode(&self, _: i32, _: i32) {
@@ -665,6 +677,16 @@ async fn native_hardware_cursor_mode_maps_content_rect_syncs_shapes_and_exits_on
             rect: (i32, i32, i32, i32),
         ) -> bool {
             self.0.enter_headless_native_cursor(ex, ey, rect)
+        }
+        fn enter_headless_native_cursor_ex(
+            &self,
+            ex: i32,
+            ey: i32,
+            rect: (i32, i32, i32, i32),
+            apply_clip: bool,
+        ) -> bool {
+            self.0
+                .enter_headless_native_cursor_ex(ex, ey, rect, apply_clip)
         }
         fn exit_remote_mode(&self, x: i32, y: i32) {
             self.0.exit_remote_mode(x, y);
@@ -842,4 +864,596 @@ async fn elevated_foreground_blocked_emits_uipi_toast_and_screen_changed_refresh
     };
     route(&engine, CapturedEvent::ScreenChanged);
     assert_ne!(engine.inner.read().local_screen.virtual_width, 123);
+}
+
+#[test]
+fn valid_screen_supports_multi_monitor_and_rejects_mismatched_union() {
+    let dual_neg = ScreenInfo {
+        virtual_x: -1920,
+        virtual_y: 0,
+        virtual_width: 3840,
+        virtual_height: 1080,
+        monitors: vec![
+            MonitorRect {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+        ],
+    };
+    assert!(desktop::valid_screen(&dual_neg));
+
+    // Mismatched virtual_width must be rejected.
+    let mut bad_union = dual_neg.clone();
+    bad_union.virtual_width = 1920;
+    assert!(!desktop::valid_screen(&bad_union));
+
+    // Missing primary must be rejected.
+    let mut no_primary = dual_neg.clone();
+    no_primary.monitors[1].is_primary = false;
+    assert!(!desktop::valid_screen(&no_primary));
+
+    // More than 4 displays must be rejected.
+    let five = ScreenInfo {
+        virtual_x: 0,
+        virtual_y: 0,
+        virtual_width: 5 * 1920,
+        virtual_height: 1080,
+        monitors: (0..5)
+            .map(|i| MonitorRect {
+                x: i * 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: i == 0,
+            })
+            .collect(),
+    };
+    assert!(!desktop::valid_screen(&five));
+}
+
+#[tokio::test]
+async fn dual_monitor_headless_v5_piecewise_cursor_l_shape_and_corner_dead_zone() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let mut rx = configure(&engine);
+    let _mac = configure_mac(&engine);
+    let mut events = engine.subscribe();
+
+    // Host: L-shaped dual monitors (1920x1080 left + 2560x1440 right).
+    // Headless Windows workstation: dual 1920x1080 extended displays.
+    let host_dual = ScreenInfo {
+        virtual_x: 0,
+        virtual_y: 0,
+        virtual_width: 4480,
+        virtual_height: 1440,
+        monitors: vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorRect {
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ],
+    };
+    let remote_dual = ScreenInfo {
+        virtual_x: 0,
+        virtual_y: 0,
+        virtual_width: 3840,
+        virtual_height: 1080,
+        monitors: vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorRect {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ],
+    };
+
+    // First verify equal-height aligned layout enables ClipCursor (`apply_clip == true`),
+    // while L-shaped layout disables ClipCursor (`apply_clip == false`).
+    let aligned_pairs = vec![
+        (remote_dual.monitors[0].clone(), remote_dual.monitors[0].clone()),
+        (remote_dual.monitors[1].clone(), remote_dual.monitors[1].clone()),
+    ];
+    let aligned_layout =
+        compute_headless_native_layout(&remote_dual, &remote_dual, Some(&aligned_pairs));
+    assert!(aligned_layout.apply_clip);
+    assert_eq!(aligned_layout.outer_bounds, (0, 0, 3840, 1080));
+
+    {
+        let mut g = engine.inner.write();
+        g.local_screen = host_dual.clone();
+        g.topology.update_host_screen(host_dual.clone());
+        g.topology
+            .upsert_client("win".into(), remote_dual.clone(), Some(GridPos { x: -1, y: 0 }));
+        let win = g.peers.get_mut("win").unwrap();
+        win.screen = remote_dual.clone();
+        win.desktop_v5_capable = true;
+        g.config.corner_dead_zone_px = 40;
+    }
+
+    let mock = Arc::new(NativeCaptureMock::new());
+    struct DualMock(Arc<NativeCaptureMock>);
+    impl InputCaptureHandle for DualMock {
+        fn left_button_down(&self) -> bool {
+            false
+        }
+        fn enter_remote_mode(&self, x: i32, y: i32) {
+            self.0.enter_remote_mode(x, y);
+        }
+        fn enter_headless_native_cursor(
+            &self,
+            ex: i32,
+            ey: i32,
+            rect: (i32, i32, i32, i32),
+        ) -> bool {
+            self.0.enter_headless_native_cursor(ex, ey, rect)
+        }
+        fn enter_headless_native_cursor_ex(
+            &self,
+            ex: i32,
+            ey: i32,
+            rect: (i32, i32, i32, i32),
+            apply_clip: bool,
+        ) -> bool {
+            self.0
+                .enter_headless_native_cursor_ex(ex, ey, rect, apply_clip)
+        }
+        fn exit_remote_mode(&self, x: i32, y: i32) {
+            self.0.exit_remote_mode(x, y);
+        }
+        fn is_remote_captured(&self) -> bool {
+            self.0.is_remote_captured()
+        }
+        fn stop(&self) {}
+    }
+    let cap: Arc<Box<dyn InputCaptureHandle>> = Arc::new(Box::new(DualMock(mock.clone())));
+    let mut hot_remote = None;
+    let mut before = Instant::now() - Duration::from_secs(5);
+    let rt = tokio::runtime::Handle::current();
+
+    // Step 1: Touch Host's left edge -> triggers DesktopStreamMulti { count: 2 } + OpenDesktop with 2 monitors!
+    engine.process_host_captured_event(
+        CapturedEvent::LocalMouseMove { x: 0, y: 540 },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    match rx.try_recv().expect("DesktopStreamMulti sent") {
+        ControlMessage::DesktopStreamMulti { count, .. } => assert_eq!(count, 2),
+        other => panic!("expected DesktopStreamMulti, got {other:?}"),
+    }
+    let mut opened_monitors = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let EngineEvent::UiAction(UiActionEvent::OpenDesktop { monitors, .. }) = ev {
+            opened_monitors = monitors;
+        }
+    }
+    assert_eq!(opened_monitors.len(), 2);
+    assert_eq!(opened_monitors[0].width, 1920);
+    assert_eq!(opened_monitors[1].width, 2560);
+
+    let id = engine.inner.read().viewer.as_ref().unwrap().id.clone();
+
+    // Step 2: Confirm display 0 ONLY -> must remain Waiting until display 1 ALSO paints!
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        v.displays[0].frame = Some(Arc::new(frame()));
+        v.displays[0].seq = 1;
+        v.displays[1].frame = Some(Arc::new(frame()));
+        v.displays[1].seq = 1;
+    }
+    assert!(engine.confirm_frame_for(&id, 0, 1));
+    assert_eq!(engine.viewer_active(&id), Some(false));
+    assert!(!engine.window_ready(&id));
+
+    assert!(engine.confirm_frame_for(&id, 1, 1));
+    assert_eq!(engine.viewer_active(&id), Some(true));
+    assert!(engine.window_ready(&id));
+
+    // Step 3: Enter dual headless native cursor mode.
+    engine.process_host_captured_event(
+        CapturedEvent::LocalMouseMove { x: 0, y: 540 },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert!(engine.desktop_native_cursor.load(Ordering::Acquire));
+    assert_eq!(*mock.clip.lock(), Some((0, 0, 4480, 1440)));
+    assert_eq!(*mock.clip_applied.lock(), Some(false));
+    let (ex, ey) = mock.entry.lock().expect("entry coords");
+    // Entry is on right edge of Host M1 (4480 wide, 1440 tall), never in an empty notch!
+    assert!((4470..=4479).contains(&ex));
+    assert!((0..1440).contains(&ey));
+    while rx.try_recv().is_ok() {}
+
+    // Step 4: Verify piecewise linear cursor mapping across the mismatched seam with ZERO offset!
+    engine.last_switch_ms.store(0, Ordering::Release);
+    let mut check_point = |hx: i32, hy: i32, expected_nx: f32, expected_ny: f32, hot: &mut Option<HotRemoteState>, rx: &mut mpsc::Receiver<ControlMessage>| {
+        engine.process_host_captured_event(
+            CapturedEvent::HeadlessNativeMove {
+                x: hx,
+                y: hy,
+                push_x: 0,
+                push_y: 0,
+            },
+            &cap,
+            &mut None,
+            &mut 0,
+            &mut (0, 0),
+            &mut (Instant::now(), false),
+            &mut before,
+            hot,
+            &rt,
+        );
+        match rx.try_recv().expect("MouseMoveAbs sent") {
+            ControlMessage::Input(InputEvent::MouseMoveAbs { norm_x, norm_y }) => {
+                assert!(
+                    (norm_x - expected_nx).abs() < 0.005 && (norm_y - expected_ny).abs() < 0.005,
+                    "host=({hx},{hy}) -> got ({norm_x:.4},{norm_y:.4}), expected ({expected_nx:.4},{expected_ny:.4})"
+                );
+            }
+            other => panic!("expected MouseMoveAbs, got {other:?}"),
+        }
+    };
+    // Center of Host M0 (960, 540) -> Center of Remote R0 (0.25, 0.5)
+    check_point(960, 540, 0.25, 0.5, &mut hot_remote, &mut rx);
+    // Seam left pixel (1919, 540) -> Remote R0 right edge (~0.500)
+    check_point(1919, 540, 1919.0 / 3839.0, 0.5, &mut hot_remote, &mut rx);
+    // Seam right pixel (1920, 540) -> Remote R1 left edge (~0.500)
+    check_point(1920, 540, 1920.0 / 3839.0, 540.0 / 1439.0, &mut hot_remote, &mut rx);
+    // Center of Host M1 (1920 + 1280 = 3200, 720) -> Center of Remote R1 (0.75, 0.5)
+    check_point(3200, 720, 0.75, 0.5, &mut hot_remote, &mut rx);
+
+    // Step 5: Corner dead-zone at top-right of Host M1 (4479, 12) must NOT exit.
+    engine.process_host_captured_event(
+        CapturedEvent::HeadlessNativeMove {
+            x: 4479,
+            y: 12,
+            push_x: 32,
+            push_y: 0,
+        },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert!(matches!(
+        engine.inner.read().active_target,
+        ActiveTarget::Remote { .. }
+    ));
+
+    // Step 6: Pushing right at mid-height of Host M1 (4479, 720) exits cleanly back to Host!
+    engine.process_host_captured_event(
+        CapturedEvent::HeadlessNativeMove {
+            x: 4479,
+            y: 720,
+            push_x: 24,
+            push_y: 0,
+        },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert!(matches!(
+        engine.inner.read().active_target,
+        ActiveTarget::Local
+    ));
+    assert!(engine.inner.read().viewer.is_none());
+    assert!(mock.exited.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn dual_monitor_encrypted_v5_streams_authenticate_and_route_independently() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = TempDir::new().unwrap();
+        let engine = isolated_engine(&dir);
+        let _rx = configure(&engine);
+
+        let dual = ScreenInfo {
+            virtual_x: 0,
+            virtual_y: 0,
+            virtual_width: 3840,
+            virtual_height: 1080,
+            monitors: vec![
+                MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                },
+                MonitorRect {
+                    x: 1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: 1.0,
+                    is_primary: false,
+                },
+            ],
+        };
+        {
+            let mut g = engine.inner.write();
+            g.local_screen = dual.clone();
+            g.topology.update_host_screen(dual.clone());
+            let win = g.peers.get_mut("win").unwrap();
+            win.screen = dual.clone();
+            win.desktop_v5_capable = true;
+        }
+        engine.set_desktop_viewer_caps_for(0, true, 1920, 1080, 60);
+        engine.set_desktop_viewer_caps_for(1, true, 2560, 1440, 60);
+
+        let (id, key) = request(&engine);
+        assert_eq!(engine.inner.read().viewer.as_ref().unwrap().displays.len(), 2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (local, screen, pin) = engine.local_identity();
+        let peer = engine.inner.read().peers["win"].identity.clone();
+
+        // Connect display 0 and display 1 concurrently.
+        let mut clients = Vec::new();
+        let mut tasks = Vec::new();
+        for disp_idx in 0..2usize {
+            let accept = async {
+                let (stream, addr) = listener.accept().await.unwrap();
+                accept_handshake(stream, addr, local.clone(), screen.clone(), &pin)
+                    .await
+                    .unwrap()
+            };
+            let connect = connect_handshake(
+                &address,
+                ChannelKind::Desktop,
+                peer.clone(),
+                dual.clone(),
+                &pin,
+            );
+            let (server, client) = tokio::join!(accept, connect);
+            let mut client = client.unwrap();
+            assert!(server.desktop_v5_capable && client.desktop_v5_capable);
+            let receiver = engine.clone();
+            let task = tokio::spawn(async move { receiver.receive_desktop(server).await });
+            let (send_tag, recv_tag) = desktop::desktop_auth_tags(disp_idx);
+            let proof = compute_auth_proof(&key, &client.binding, "", &send_tag);
+            client.writer.send(&proof).await.unwrap();
+            let reply = client.reader.recv::<[u8; 32]>().await.unwrap();
+            let expected = compute_auth_proof(&key, &client.binding, "", &recv_tag);
+            verify_auth_proof(&expected, &reply).unwrap();
+            let cfg = client.reader.recv::<DesktopStreamConfig>().await.unwrap();
+            if disp_idx == 0 {
+                assert_eq!((cfg.max_width, cfg.max_height), (1920, 1080));
+            } else {
+                assert_eq!((cfg.max_width, cfg.max_height), (2560, 1440));
+            }
+            clients.push(client);
+            tasks.push(task);
+        }
+
+        // Send distinct keyframes on display 0 (1920x1080) and display 1 (2560x1440) and verify
+        // each routes exclusively to its own display queue.
+        clients[0]
+            .writer
+            .send(&DesktopPacket::H264 {
+                seq: 1,
+                width: 1920,
+                height: 1080,
+                timestamp_us: 10,
+                is_keyframe: true,
+                cursor: None,
+                data: vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x65, 0x88],
+            })
+            .await
+            .unwrap();
+        clients[1]
+            .writer
+            .send(&DesktopPacket::H264 {
+                seq: 1,
+                width: 2560,
+                height: 1440,
+                timestamp_us: 20,
+                is_keyframe: true,
+                cursor: None,
+                data: vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x33, 0, 0, 0, 1, 0x65, 0x88],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            clients[0].reader.recv::<DesktopFeedback>().await.unwrap(),
+            DesktopFeedback::Ack { seq: 1 }
+        );
+        assert_eq!(
+            clients[1].reader.recv::<DesktopFeedback>().await.unwrap(),
+            DesktopFeedback::Ack { seq: 1 }
+        );
+
+        let p0 = engine
+            .wait_desktop_packet_for(&id, 0, 0, 0, false)
+            .await
+            .unwrap();
+        let p1 = engine
+            .wait_desktop_packet_for(&id, 1, 0, 0, false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            p0.kind,
+            ViewerPacketKind::H264 {
+                width: 1920,
+                height: 1080,
+                ..
+            }
+        ));
+        assert!(matches!(
+            p1.kind,
+            ViewerPacketKind::H264 {
+                width: 2560,
+                height: 1440,
+                ..
+            }
+        ));
+
+        // Confirm both displays -> activate -> verify software-cursor per-display filtering:
+        // cursor at global norm (0.75, 0.5) belongs to display 1 (local 0.5, 0.5) and is hidden on display 0!
+        assert!(engine.confirm_frame_for(&id, 0, 1));
+        assert!(engine.confirm_frame_for(&id, 1, 1));
+        assert!(engine.window_ready(&id));
+        assert!(engine.prepare_view(&mut engine.inner.write(), "win", Edge::Left));
+        engine.update_desktop_cursor(0.75, 0.5);
+
+        let c0 = engine.wait_desktop_cursor_state_for(&id, 0, 0).await.unwrap();
+        let c1 = engine.wait_desktop_cursor_state_for(&id, 1, 0).await.unwrap();
+        assert_eq!(c0.shape, DesktopCursorShape::Hidden);
+        assert!(c0.x < 0.0);
+        assert_eq!(c1.shape, DesktopCursorShape::Default);
+        assert!((c1.x - 0.5).abs() < 0.01 && (c1.y - 0.5).abs() < 0.01);
+
+        drop(clients);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(engine.inner.read().viewer.is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn desktop_auto_allow_persists_per_trusted_host_survives_restart_and_update_config() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let (status_tx, mut status_rx) = watch::channel(DesktopStatus::NeedsConsent);
+    let real_outputs = crosslink_input::desktop_outputs();
+    let has_real_outputs = !real_outputs.is_empty();
+    let synthetic_screen = ScreenInfo::default();
+    let synthetic_output = crosslink_input::DesktopOutput {
+        id: "DISPLAY1".into(),
+        monitor: synthetic_screen.monitors[0].clone(),
+        virtual_display: true,
+    };
+
+    {
+        let mut g = engine.inner.write();
+        g.role = DeviceRole::Client;
+        g.grant_id = "gen-1".into();
+        g.client_connected_host = Some("Studio-PC".into());
+        g.client_host_device_id = Some("trusted-host-id".into());
+        g.sender.capable = true;
+        g.sender.status = Some(status_tx);
+        if has_real_outputs {
+            g.local_screen = get_screen_info();
+            g.sender.outputs = real_outputs;
+        } else {
+            g.local_screen = synthetic_screen;
+            g.sender.outputs = vec![synthetic_output];
+        }
+    }
+
+    // Stale generation must be rejected without mutating config.
+    assert!(engine
+        .set_desktop_auto_allow(true, "stale-gen".into())
+        .await
+        .is_err());
+    assert!(!engine.snapshot().await.desktop_auto_allowed);
+
+    // Enabling auto-allow persists trusted host ID and immediately activates current session.
+    engine
+        .set_desktop_auto_allow(true, "gen-1".into())
+        .await
+        .unwrap();
+    let snap = engine.snapshot().await;
+    assert!(snap.desktop_auto_allowed);
+    assert!(snap.desktop_allowed);
+    assert_eq!(*status_rx.borrow_and_update(), DesktopStatus::Ready);
+
+    // Saving a stale Settings form must NEVER erase `desktop_auto_allow_hosts`.
+    let mut stale_cfg = snap.config.clone();
+    stale_cfg.desktop_auto_allow_hosts.clear();
+    engine.update_config(stale_cfg).await.unwrap();
+    assert!(engine
+        .inner
+        .read()
+        .config
+        .is_desktop_auto_allowed("trusted-host-id"));
+
+    // Reloading a fresh engine from disk (simulating Windows reboot / app restart) preserves
+    // auto-allow ONLY for the verified trusted host, never for unrelated hosts.
+    let reloaded = isolated_engine(&dir);
+    assert!(reloaded
+        .inner
+        .read()
+        .config
+        .is_desktop_auto_allowed("trusted-host-id"));
+    assert!(!reloaded
+        .inner
+        .read()
+        .config
+        .is_desktop_auto_allowed("other-host-id"));
+
+    // Disabling auto-allow removes the host and persists cleanly.
+    engine
+        .set_desktop_auto_allow(false, "gen-1".into())
+        .await
+        .unwrap();
+    assert!(!engine.snapshot().await.desktop_auto_allowed);
+    let reloaded_after_off = isolated_engine(&dir);
+    assert!(!reloaded_after_off
+        .inner
+        .read()
+        .config
+        .is_desktop_auto_allowed("trusted-host-id"));
 }

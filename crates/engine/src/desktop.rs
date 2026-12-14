@@ -20,6 +20,21 @@ const MAX_IN_FLIGHT_PACKETS: u64 = 3;
 const INITIAL_JPEG_QUALITY: u8 = 84;
 const MIN_JPEG_QUALITY: u8 = 64;
 const MAX_JPEG_QUALITY: u8 = 90;
+pub(super) const MAX_HEADLESS_DISPLAYS: usize = 4;
+
+/// Per-display mutual-auth domain tags on `ChannelKind::Desktop`.
+/// Display 0 keeps the exact v1..v4 tags (`desktop-sender` / `desktop-receiver`) for 100%
+/// backwards compatibility; extended displays `1..3` bind their display index into the HMAC proof.
+pub(super) fn desktop_auth_tags(display_index: usize) -> (Vec<u8>, Vec<u8>) {
+    if display_index == 0 {
+        (b"desktop-sender".to_vec(), b"desktop-receiver".to_vec())
+    } else {
+        (
+            format!("desktop-sender-{display_index}").into_bytes(),
+            format!("desktop-receiver-{display_index}").into_bytes(),
+        )
+    }
+}
 
 /// Wire-identical borrowed view of `DesktopFrame` (v1) so resending cached static frames
 /// avoids cloning 100-400 KiB JPEG buffers.
@@ -57,17 +72,17 @@ impl Drop for AbortOnDrop {
 #[derive(Default)]
 pub(super) struct Sender {
     pub(super) capable: bool,
-    pub(super) output: Option<DesktopOutput>,
+    pub(super) outputs: Vec<DesktopOutput>,
     pub(super) allowed: bool,
     pub(super) status: Option<watch::Sender<DesktopStatus>>,
     generation: u64,
-    stream: Option<tokio::task::JoinHandle<()>>,
+    streams: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Sender {
     pub(super) fn stop(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        if let Some(task) = self.stream.take() {
+        for task in self.streams.drain(..) {
             task.abort();
         }
     }
@@ -80,14 +95,24 @@ impl Drop for Sender {
 }
 
 impl RuntimeInner {
+    pub(super) fn desktop_outputs_ready(&self) -> bool {
+        self.sender.capable
+            && !self.sender.outputs.is_empty()
+            && valid_screen(&self.local_screen)
+            && self.local_screen.monitors.len() == self.sender.outputs.len()
+            && self
+                .sender
+                .outputs
+                .iter()
+                .all(|o| self.local_screen.monitors.contains(&o.monitor))
+    }
+
     pub(super) fn desktop_status(&self) -> DesktopStatus {
         if !self.sender.capable {
             DesktopStatus::Unsupported
         } else if self.paused {
             DesktopStatus::Paused
-        } else if !self.sender.output.as_ref().is_some_and(|o| {
-            valid_screen(&self.local_screen) && self.local_screen.monitors[0] == o.monitor
-        }) {
+        } else if !self.desktop_outputs_ready() {
             DesktopStatus::NoDisplay
         } else if self.sender.allowed {
             DesktopStatus::Ready
@@ -111,21 +136,41 @@ impl RuntimeInner {
 }
 
 pub(super) fn valid_screen(screen: &ScreenInfo) -> bool {
-    let [m] = screen.monitors.as_slice() else {
+    let mons = screen.monitors.as_slice();
+    if mons.is_empty() || mons.len() > MAX_HEADLESS_DISPLAYS {
         return false;
-    };
-    m.is_primary
-        && (2..=8192).contains(&m.width)
-        && (2..=8192).contains(&m.height)
-        && m.width * m.height <= 16_777_216
-        && m.scale_factor.is_finite()
-        && m.scale_factor > 0.0
-        && m.x == screen.virtual_x
-        && m.y == screen.virtual_y
-        && m.width == screen.virtual_width
-        && m.height == screen.virtual_height
-        && m.x.checked_add(m.width).is_some()
-        && m.y.checked_add(m.height).is_some()
+    }
+    if !mons.iter().any(|m| m.is_primary) {
+        return false;
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for m in mons {
+        if !(2..=8192).contains(&m.width)
+            || !(2..=8192).contains(&m.height)
+            || (m.width as i64) * (m.height as i64) > 16_777_216
+            || !m.scale_factor.is_finite()
+            || m.scale_factor <= 0.0
+        {
+            return false;
+        }
+        let Some(right) = m.x.checked_add(m.width) else {
+            return false;
+        };
+        let Some(bottom) = m.y.checked_add(m.height) else {
+            return false;
+        };
+        min_x = min_x.min(m.x);
+        min_y = min_y.min(m.y);
+        max_x = max_x.max(right);
+        max_y = max_y.max(bottom);
+    }
+    min_x == screen.virtual_x
+        && min_y == screen.virtual_y
+        && max_x.checked_sub(min_x) == Some(screen.virtual_width)
+        && max_y.checked_sub(min_y) == Some(screen.virtual_height)
 }
 
 fn spawn_capture_worker(
@@ -174,7 +219,11 @@ impl KvmEngine {
         allowed: bool,
         generation: String,
     ) -> Result<(), String> {
-        let output = allowed.then(crosslink_input::desktop_output).flatten();
+        let outputs = if allowed {
+            crosslink_input::desktop_outputs()
+        } else {
+            Vec::new()
+        };
         let result = {
             let mut g = self.inner.write();
             if g.role != DeviceRole::Client || !g.sender.capable || generation != g.grant_id {
@@ -183,7 +232,7 @@ impl KvmEngine {
             g.sender.stop();
             g.sender.allowed = false;
             if allowed {
-                g.sender.output = output;
+                g.sender.outputs = outputs;
             }
             let invalid = allowed && g.desktop_status() != DesktopStatus::NeedsConsent;
             g.sender.allowed = allowed && !invalid;
@@ -192,7 +241,7 @@ impl KvmEngine {
                 g.sender.allowed = false;
             }
             if invalid {
-                Err("请确认仅启用一块显示器，并在更改后重新连接".into())
+                Err("请确认工作机已启用 1–4 块有效显示器，并在更改显示设置后重新连接".into())
             } else {
                 sent
             }
@@ -202,6 +251,95 @@ impl KvmEngine {
         }
         self.emit_snapshot().await;
         result
+    }
+
+    /// Persist opt-in automatic headless desktop authorization for the currently connected
+    /// PIN-verified Host so reboots and reconnects grant desktop sharing without manual clicks.
+    pub async fn set_desktop_auto_allow(
+        self: &Arc<Self>,
+        enabled: bool,
+        generation: String,
+    ) -> Result<(), String> {
+        let fresh_outputs = if enabled {
+            crosslink_input::desktop_outputs()
+        } else {
+            Vec::new()
+        };
+        let fresh_screen = if enabled { Some(get_screen_info()) } else { None };
+        let (host_name, auto_activated, screen_update) = {
+            let mut g = self.inner.write();
+            if g.role != DeviceRole::Client || !g.sender.capable || generation != g.grant_id {
+                return Err("连接已变化，请重新核对主控".into());
+            }
+            let Some(host_id) = g.client_host_device_id.clone() else {
+                return Err("未连接主控".into());
+            };
+            let host_name = g
+                .client_connected_host
+                .clone()
+                .unwrap_or_else(|| "主控端".into());
+            let mut next_cfg = g.config.clone();
+            next_cfg.set_desktop_auto_allowed(&host_id, enabled);
+            next_cfg
+                .save_to(&self.config_file)
+                .map_err(|e| format!("保存自动授权配置失败: {e}"))?;
+            g.config = next_cfg;
+
+            let mut auto_activated = false;
+            let mut screen_update: Option<(mpsc::Sender<ControlMessage>, ScreenInfo)> = None;
+            if enabled {
+                if !fresh_outputs.is_empty() {
+                    if let Some(screen) = fresh_screen {
+                        if valid_screen(&screen)
+                            && screen.monitors.len() == fresh_outputs.len()
+                            && fresh_outputs
+                                .iter()
+                                .all(|o| screen.monitors.contains(&o.monitor))
+                            && g.local_screen != screen
+                        {
+                            g.local_screen = screen.clone();
+                            if let Some(tx) = g.client_control_tx.clone() {
+                                screen_update = Some((tx, screen));
+                            }
+                        }
+                    }
+                    g.sender.outputs = fresh_outputs;
+                }
+                if !g.sender.allowed && g.desktop_outputs_ready() {
+                    g.sender.allowed = true;
+                    if g.report_desktop().is_err() {
+                        g.sender.allowed = false;
+                    } else {
+                        auto_activated = true;
+                    }
+                }
+            }
+            (host_name, auto_activated, screen_update)
+        };
+        if let Some((tx, screen)) = screen_update {
+            let _ = tx.try_send(ControlMessage::ScreenUpdate(screen));
+        }
+        tracing::info!(
+            target: "crosslink_audit",
+            event = "desktop.auto_allow",
+            enabled,
+            auto_activated
+        );
+        if enabled {
+            self.push_log(
+                "desktop.auto_allow_on",
+                "info",
+                format!("已开启无屏自动授权：重启或重连 {host_name} 时将自动允许桌面共享"),
+            );
+        } else {
+            self.push_log(
+                "desktop.auto_allow_off",
+                "info",
+                format!("已关闭对 {host_name} 的无屏自动授权"),
+            );
+        }
+        self.emit_snapshot().await;
+        Ok(())
     }
 
     fn release_desktop_input(&self) {
@@ -217,6 +355,24 @@ impl KvmEngine {
         source: &mpsc::Sender<ControlMessage>,
         request: Option<[u8; 32]>,
     ) {
+        self.start_desktop_streams(source, request.map(|k| (k, 1)));
+    }
+
+    pub(super) fn desktop_request_multi(
+        self: &Arc<Self>,
+        source: &mpsc::Sender<ControlMessage>,
+        key: [u8; 32],
+        count: u8,
+    ) {
+        let clamped = (count as usize).clamp(1, MAX_HEADLESS_DISPLAYS);
+        self.start_desktop_streams(source, Some((key, clamped)));
+    }
+
+    fn start_desktop_streams(
+        self: &Arc<Self>,
+        source: &mpsc::Sender<ControlMessage>,
+        request: Option<([u8; 32], usize)>,
+    ) {
         let mut g = self.inner.write();
         if !g
             .client_control_tx
@@ -226,7 +382,7 @@ impl KvmEngine {
             return;
         }
         g.sender.stop();
-        let Some(key) = request else {
+        let Some((key, requested_count)) = request else {
             let release = g.client_is_focused;
             g.client_is_focused = false;
             drop(g);
@@ -239,35 +395,65 @@ impl KvmEngine {
         if g.desktop_status() != DesktopStatus::Ready {
             return;
         }
-        let Some(output) = g.sender.output.clone() else {
+        if g.sender.outputs.is_empty() {
             return;
+        }
+        let all_outputs = g.sender.outputs.clone();
+        let selected: Vec<DesktopOutput> = if requested_count <= 1 {
+            all_outputs
+                .iter()
+                .find(|o| o.monitor.is_primary)
+                .cloned()
+                .or_else(|| all_outputs.first().cloned())
+                .into_iter()
+                .collect()
+        } else {
+            all_outputs
+                .iter()
+                .take(requested_count.min(MAX_HEADLESS_DISPLAYS))
+                .cloned()
+                .collect()
         };
+        if selected.is_empty() {
+            return;
+        }
         let Some(host) = g.client_host_device_id.clone() else {
             return;
         };
         let addr = g.config.last_host_addr.clone();
-        let engine = self.clone();
-        let tx = source.clone();
-        g.sender.stream = Some(tokio::spawn(async move {
-            if engine.send_desktop(addr, host, output.clone(), key).await.is_err() {
-                let changed = crosslink_input::desktop_output() != Some(output);
-                if changed {
-                    let mut g = engine.inner.write();
-                    if g.sender.generation == generation
-                        && g.client_control_tx
-                            .as_ref()
-                            .is_some_and(|s| s.same_channel(&tx))
-                    {
-                        g.sender.allowed = false;
-                        g.sender.output = None;
-                        if g.report_desktop().is_err() {
-                            tracing::warn!("无法发送显示器变更状态");
+        let total_displays = selected.len();
+        for (display_index, output) in selected.into_iter().enumerate() {
+            let engine = self.clone();
+            let tx = source.clone();
+            let addr_c = addr.clone();
+            let host_c = host.clone();
+            let expected_outputs = all_outputs.clone();
+            g.sender.streams.push(tokio::spawn(async move {
+                if engine
+                    .send_desktop(addr_c, host_c, output, display_index, total_displays, key)
+                    .await
+                    .is_err()
+                {
+                    let changed = crosslink_input::desktop_outputs() != expected_outputs;
+                    if changed {
+                        let mut g = engine.inner.write();
+                        if g.sender.generation == generation
+                            && g.client_control_tx
+                                .as_ref()
+                                .is_some_and(|s| s.same_channel(&tx))
+                        {
+                            g.sender.stop();
+                            g.sender.allowed = false;
+                            g.sender.outputs.clear();
+                            if g.report_desktop().is_err() {
+                                tracing::warn!("无法发送显示器变更状态");
+                            }
                         }
                     }
+                    engine.emit_snapshot().await;
                 }
-                engine.emit_snapshot().await;
-            }
-        }));
+            }));
+        }
     }
 
     async fn send_desktop(
@@ -275,6 +461,8 @@ impl KvmEngine {
         addr: String,
         host: String,
         output: DesktopOutput,
+        display_index: usize,
+        total_displays: usize,
         key: [u8; 32],
     ) -> Result<(), String> {
         let (identity, screen, pin) = self.local_identity();
@@ -286,9 +474,10 @@ impl KvmEngine {
         if !conn.desktop_capable || conn.peer_identity.device_id != host {
             return Err("主控不匹配".into());
         }
+        let (sender_tag, receiver_tag) = desktop_auth_tags(display_index);
         // Prove that the encrypted video connection terminates at the same
         // endpoint as the control channel before sending any pixels.
-        let proof = compute_auth_proof(&key, &conn.binding, "", b"desktop-sender");
+        let proof = compute_auth_proof(&key, &conn.binding, "", &sender_tag);
         timeout(IO_LIMIT, conn.writer.send(&proof))
             .await
             .map_err(|_| "确认超时")?
@@ -297,22 +486,25 @@ impl KvmEngine {
             .await
             .map_err(|_| "确认超时")?
             .map_err(|_| "确认失败")?;
-        let expected = compute_auth_proof(&key, &conn.binding, "", b"desktop-receiver");
+        let expected = compute_auth_proof(&key, &conn.binding, "", &receiver_tag);
         verify_auth_proof(&expected, &response).map_err(|_| "画面请求已失效")?;
 
         if conn.desktop_v2_capable {
-            self.send_desktop_v2(conn, output).await
+            self.send_desktop_v2(conn, output, display_index, total_displays)
+                .await
         } else {
             self.send_desktop_v1(conn, output).await
         }
     }
 
-    /// Full-duplex Desktop Stream v2: GPU/SW H.264 @ up to 60fps + 4:4:4 sharp still refresh
+    /// Full-duplex Desktop Stream v2+: GPU/SW H.264 @ up to 60fps + 4:4:4/PNG sharp stills
     /// + sliding-window pipelining (eliminates per-frame stop-and-wait RTT stall).
     async fn send_desktop_v2(
         &self,
         mut conn: HandshakedConnection,
         output: DesktopOutput,
+        display_index: usize,
+        total_displays: usize,
     ) -> Result<(), String> {
         let stream_cfg = timeout(IO_LIMIT, conn.reader.recv::<DesktopStreamConfig>())
             .await
@@ -328,7 +520,8 @@ impl KvmEngine {
             allow_lossless_patches: conn.desktop_v3_capable,
             target_fps,
         };
-        let v4_capable = conn.desktop_v4_capable;
+        // Only display 0 samples the global Windows cursor shape so parallel streams don't duplicate packets.
+        let v4_capable = conn.desktop_v4_capable && display_index == 0;
         let (req_tx, mut res_rx) = spawn_capture_worker(output.clone(), cap_cfg)?;
         let mut cursor_sampler = CursorShapeSampler::new();
 
@@ -372,12 +565,17 @@ impl KvmEngine {
         let mut last_send = Instant::now() - KEEPALIVE_INTERVAL;
         let mut quality: u8 = INITIAL_JPEG_QUALITY;
         let mut ewma_send_ms: f64 = 4.0;
-        let max_bitrate = default_v2_bitrate(
+        let single_max = default_v2_bitrate(
             output.monitor.width.max(2) as u32,
             output.monitor.height.max(2) as u32,
             cap_cfg.max_width,
             cap_cfg.max_height,
         );
+        let max_bitrate = match total_displays {
+            0 | 1 => single_max,
+            2 => single_max.min(50_000_000),
+            _ => single_max.min(35_000_000),
+        };
         let mut bitrate_bps = max_bitrate;
         let mut last_applied_bitrate = bitrate_bps;
         let mut has_sent_visual = false;
@@ -706,7 +904,7 @@ impl KvmEngine {
         let Ok(Ok(proof)) = timeout(IO_LIMIT, conn.reader.recv::<[u8; 32]>()).await else {
             return;
         };
-        let key = {
+        let (key, display_index) = {
             let mut g = self.inner.write();
             let Some(p) = g.peers.get(peer) else {
                 return;
@@ -717,31 +915,48 @@ impl KvmEngine {
             let Some(view) = g.viewer.as_mut() else {
                 return;
             };
-            if view.peer != *peer || view.connected {
+            if view.peer != *peer {
                 return;
             }
-            let expected = compute_auth_proof(&view.key, &conn.binding, "", b"desktop-sender");
-            if verify_auth_proof(&expected, &proof).is_err() {
-                return;
+            let mut matched = None;
+            for (idx, disp) in view.displays.iter_mut().enumerate() {
+                if disp.connected {
+                    continue;
+                }
+                let (sender_tag, _) = desktop_auth_tags(idx);
+                let expected = compute_auth_proof(&view.key, &conn.binding, "", &sender_tag);
+                if verify_auth_proof(&expected, &proof).is_ok() {
+                    disp.connected = true;
+                    matched = Some(idx);
+                    break;
+                }
             }
-            view.connected = true;
-            view.key
+            let Some(idx) = matched else {
+                return;
+            };
+            (view.key, idx)
         };
-        let response = compute_auth_proof(&key, &conn.binding, "", b"desktop-receiver");
+        let (_, receiver_tag) = desktop_auth_tags(display_index);
+        let response = compute_auth_proof(&key, &conn.binding, "", &receiver_tag);
         if !matches!(timeout(IO_LIMIT, conn.writer.send(&response)).await, Ok(Ok(()))) {
             self.end_view(key);
             return;
         }
 
         if conn.desktop_v2_capable {
-            self.receive_desktop_v2(conn, key).await;
+            self.receive_desktop_v2(conn, key, display_index).await;
         } else {
-            self.receive_desktop_v1(conn, key).await;
+            self.receive_desktop_v1(conn, key, display_index).await;
         }
     }
 
-    async fn receive_desktop_v2(&self, mut conn: HandshakedConnection, key: [u8; 32]) {
-        let cfg = self.desktop_stream_config().await;
+    async fn receive_desktop_v2(
+        &self,
+        mut conn: HandshakedConnection,
+        key: [u8; 32],
+        display_index: usize,
+    ) {
+        let cfg = self.desktop_stream_config_for(display_index).await;
         if !matches!(timeout(IO_LIMIT, conn.writer.send(&cfg)).await, Ok(Ok(()))) {
             self.end_view(key);
             return;
@@ -756,8 +971,13 @@ impl KvmEngine {
         let (fb_tx, mut fb_rx) = mpsc::channel::<DesktopFeedback>(32);
         {
             let mut g = self.inner.write();
-            if let Some(view) = g.viewer.as_mut().filter(|v| v.key == key) {
-                view.feedback_tx = Some(fb_tx.clone());
+            if let Some(disp) = g
+                .viewer
+                .as_mut()
+                .filter(|v| v.key == key)
+                .and_then(|v| v.displays.get_mut(display_index))
+            {
+                disp.feedback_tx = Some(fb_tx.clone());
             } else {
                 return;
             }
@@ -789,10 +1009,15 @@ impl KvmEngine {
             if let DesktopPacket::CursorShape { shape, .. } = packet {
                 let valid_view = {
                     let mut g = self.inner.write();
-                    let Some(view) = g.viewer.as_mut().filter(|v| v.key == key) else {
+                    let Some(disp) = g
+                        .viewer
+                        .as_mut()
+                        .filter(|v| v.key == key)
+                        .and_then(|v| v.displays.get_mut(display_index))
+                    else {
                         return;
                     };
-                    view.received = Instant::now();
+                    disp.received = Instant::now();
                     true
                 };
                 if valid_view {
@@ -802,18 +1027,28 @@ impl KvmEngine {
             }
             let notify = {
                 let mut g = self.inner.write();
-                let Some(view) = g.viewer.as_mut().filter(|v| v.key == key) else {
+                let Some(disp) = g
+                    .viewer
+                    .as_mut()
+                    .filter(|v| v.key == key)
+                    .and_then(|v| v.displays.get_mut(display_index))
+                else {
                     return;
                 };
-                view.push_v2_packet(packet);
-                Arc::clone(&view.frame_notify)
+                disp.push_v2_packet(packet);
+                Arc::clone(&disp.frame_notify)
             };
             notify.notify_waiters();
         }
         self.end_view(key);
     }
 
-    async fn receive_desktop_v1(&self, mut conn: HandshakedConnection, key: [u8; 32]) {
+    async fn receive_desktop_v1(
+        &self,
+        mut conn: HandshakedConnection,
+        key: [u8; 32],
+        display_index: usize,
+    ) {
         loop {
             let Ok(Ok(frame)) = timeout(IO_LIMIT, conn.reader.recv::<DesktopFrame>()).await else {
                 break;
@@ -823,11 +1058,16 @@ impl KvmEngine {
             }
             let notify = {
                 let mut g = self.inner.write();
-                let Some(view) = g.viewer.as_mut().filter(|v| v.key == key) else {
+                let Some(disp) = g
+                    .viewer
+                    .as_mut()
+                    .filter(|v| v.key == key)
+                    .and_then(|v| v.displays.get_mut(display_index))
+                else {
                     return;
                 };
-                view.push_v1_frame(Arc::new(frame));
-                Arc::clone(&view.frame_notify)
+                disp.push_v1_frame(Arc::new(frame));
+                Arc::clone(&disp.frame_notify)
             };
             notify.notify_waiters();
             if !matches!(timeout(IO_LIMIT, conn.writer.send(&())).await, Ok(Ok(()))) {
