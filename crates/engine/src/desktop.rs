@@ -408,7 +408,6 @@ impl KvmEngine {
         } else {
             Vec::new()
         };
-        let fresh_screen = if enabled { Some(get_screen_info()) } else { None };
         let (host_name, auto_activated, screen_update) = {
             let mut g = self.inner.write();
             if g.role != DeviceRole::Client || !g.sender.capable || generation != g.grant_id {
@@ -439,13 +438,6 @@ impl KvmEngine {
                         }
                     }
                     g.sender.outputs = fresh_outputs;
-                } else if let Some(screen) = fresh_screen {
-                    if g.local_screen != screen {
-                        g.local_screen = screen.clone();
-                        if let Some(tx) = g.client_control_tx.clone() {
-                            screen_update = Some((tx, screen));
-                        }
-                    }
                 }
                 if !g.sender.allowed && g.desktop_outputs_ready() {
                     g.sender.allowed = true;
