@@ -50,7 +50,7 @@
   height: 100vh;
   background: black;
   overflow: hidden;
-  cursor: none;
+  cursor: default;
 }
 
 .remote-desktop {
@@ -59,7 +59,7 @@
   height: 100vh;
   background: black;
   object-fit: contain;
-  cursor: none;
+  cursor: inherit;
 }
 
 .remote-desktop-cursor {

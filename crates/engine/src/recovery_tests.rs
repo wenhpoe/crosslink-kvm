@@ -313,6 +313,7 @@ async fn revocation_releases_focus_and_an_old_connection_cannot_remove_its_repla
                 screen_streaming: false,
                 desktop_status: DesktopStatus::Unsupported,
                 desktop_capable: false,
+                udp_mouse_abs_capable: false,
                 inject_ready: Some(true),
                 screen,
                 rtt_ms: None,

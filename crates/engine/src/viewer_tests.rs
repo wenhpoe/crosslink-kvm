@@ -70,7 +70,7 @@ fn configure_mac(engine: &KvmEngine) -> mpsc::Receiver<ControlMessage> {
         },
         ip: "127.0.0.1".into(), mac_address: None,
         virtual_display_supported: false, screen_streaming: false,
-        desktop_status: DesktopStatus::Unsupported, desktop_capable: false, inject_ready: Some(true),
+        desktop_status: DesktopStatus::Unsupported, desktop_capable: false, udp_mouse_abs_capable: false, inject_ready: Some(true),
         screen: ScreenInfo::default(), rtt_ms: None, control_tx: tx, bulk_tx: None, udp_peer: None,
         shutdown_tx: watch::channel(false).0,
     });
@@ -109,7 +109,7 @@ fn configure(engine: &Arc<KvmEngine>) -> mpsc::Receiver<ControlMessage> {
         },
         ip: "127.0.0.1".into(), mac_address: None,
         virtual_display_supported: false, screen_streaming: false,
-        desktop_status: DesktopStatus::Ready, desktop_capable: true, inject_ready: Some(true),
+        desktop_status: DesktopStatus::Ready, desktop_capable: true, udp_mouse_abs_capable: false, inject_ready: Some(true),
         screen, rtt_ms: None, control_tx: tx, bulk_tx: None, udp_peer: None,
         shutdown_tx: watch::channel(false).0,
     });
@@ -402,6 +402,22 @@ async fn encrypted_video_rejects_wrong_request_before_accepting_valid_frame() {
                         ..
                     }
                 ));
+
+                // 5. Send a Desktop v4 OS cursor shape (I-beam Text) and verify Ack + shape state update.
+                assert!(client.desktop_v4_capable);
+                client
+                    .writer
+                    .send(&DesktopPacket::CursorShape {
+                        seq: 4,
+                        shape: DesktopCursorShape::Text,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    client.reader.recv::<DesktopFeedback>().await.unwrap(),
+                    DesktopFeedback::Ack { seq: 4 }
+                );
+                assert_eq!(*engine.desktop_cursor_shape.read(), DesktopCursorShape::Text);
             } else {
                 assert!(reply.is_err());
                 assert_eq!(engine.viewer_active(&id), Some(false));
@@ -560,4 +576,270 @@ async fn event_driven_viewer_frame_state_and_cursor_wake_without_polling() {
     })
     .await
     .unwrap();
+}
+
+struct NativeCaptureMock {
+    clip: parking_lot::Mutex<Option<(i32, i32, i32, i32)>>,
+    entry: parking_lot::Mutex<Option<(i32, i32)>>,
+    exited: AtomicBool,
+}
+
+impl NativeCaptureMock {
+    fn new() -> Self {
+        Self {
+            clip: parking_lot::Mutex::new(None),
+            entry: parking_lot::Mutex::new(None),
+            exited: AtomicBool::new(false),
+        }
+    }
+}
+
+impl InputCaptureHandle for NativeCaptureMock {
+    fn left_button_down(&self) -> bool {
+        false
+    }
+    fn enter_remote_mode(&self, _: i32, _: i32) {
+        panic!("Windows native-cursor headless mode should not fall back to enter_remote_mode");
+    }
+    fn enter_headless_native_cursor(
+        &self,
+        entry_x: i32,
+        entry_y: i32,
+        clip_rect: (i32, i32, i32, i32),
+    ) -> bool {
+        *self.entry.lock() = Some((entry_x, entry_y));
+        *self.clip.lock() = Some(clip_rect);
+        true
+    }
+    fn exit_remote_mode(&self, _: i32, _: i32) {
+        self.exited.store(true, Ordering::Release);
+    }
+    fn is_remote_captured(&self) -> bool {
+        self.clip.lock().is_some() && !self.exited.load(Ordering::Acquire)
+    }
+    fn stop(&self) {}
+}
+
+#[tokio::test]
+async fn native_hardware_cursor_mode_maps_content_rect_syncs_shapes_and_exits_on_edge_push() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let mut rx = configure(&engine);
+    let _mac = configure_mac(&engine);
+
+    // Host ultrawide 3440x1440 (21:9) viewing a 1920x1080 (16:9) workstation -> centered 2560x1440.
+    {
+        let mut g = engine.inner.write();
+        let ultrawide = ScreenInfo {
+            virtual_x: 0,
+            virtual_y: 0,
+            virtual_width: 3440,
+            virtual_height: 1440,
+            monitors: vec![crosslink_protocol::MonitorRect {
+                x: 0,
+                y: 0,
+                width: 3440,
+                height: 1440,
+                scale_factor: 1.0,
+                is_primary: true,
+            }],
+        };
+        g.local_screen = ultrawide.clone();
+        g.topology.update_host_screen(ultrawide);
+        g.config.corner_dead_zone_px = 40;
+    }
+
+    let mock = Arc::new(NativeCaptureMock::new());
+    struct MockWrapper(Arc<NativeCaptureMock>);
+    impl InputCaptureHandle for MockWrapper {
+        fn left_button_down(&self) -> bool {
+            self.0.left_button_down()
+        }
+        fn enter_remote_mode(&self, x: i32, y: i32) {
+            self.0.enter_remote_mode(x, y);
+        }
+        fn enter_headless_native_cursor(
+            &self,
+            ex: i32,
+            ey: i32,
+            rect: (i32, i32, i32, i32),
+        ) -> bool {
+            self.0.enter_headless_native_cursor(ex, ey, rect)
+        }
+        fn exit_remote_mode(&self, x: i32, y: i32) {
+            self.0.exit_remote_mode(x, y);
+        }
+        fn is_remote_captured(&self) -> bool {
+            self.0.is_remote_captured()
+        }
+        fn stop(&self) {
+            self.0.stop();
+        }
+    }
+    let cap: Arc<Box<dyn InputCaptureHandle>> = Arc::new(Box::new(MockWrapper(mock.clone())));
+    let mut hot_remote = None;
+    let mut before = Instant::now() - Duration::from_secs(5);
+    let rt = tokio::runtime::Handle::current();
+
+    // Step 1: Request headless stream at Host's left edge.
+    engine.process_host_captured_event(
+        CapturedEvent::LocalMouseMove { x: 0, y: 720 },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    let id = engine.inner.read().viewer.as_ref().unwrap().id.clone();
+    render(&engine, &id);
+
+    // Step 2: Enter headless mode -> native hardware cursor activates inside centered 2560x1440 rect!
+    engine.process_host_captured_event(
+        CapturedEvent::LocalMouseMove { x: 0, y: 720 },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert!(engine.desktop_native_cursor.load(Ordering::Acquire));
+    assert_eq!(*mock.clip.lock(), Some((440, 0, 3000, 1440)));
+    let (ex, ey) = mock.entry.lock().expect("entry coords set");
+    assert!((2990..=2999).contains(&ex));
+    assert!((700..=740).contains(&ey));
+    while rx.try_recv().is_ok() {}
+
+    // Initial cursor state immediately reports native_cursor=true + Default shape.
+    let init = engine.wait_desktop_cursor_state(&id, 0).await.unwrap();
+    assert!(init.native_cursor);
+    assert_eq!(init.shape, DesktopCursorShape::Default);
+
+    // Step 3: Native hardware cursor move to center (1720, 720) maps to ~(0.5, 0.5) MouseMoveAbs.
+    engine.last_switch_ms.store(0, Ordering::Release);
+    engine.process_host_captured_event(
+        CapturedEvent::HeadlessNativeMove {
+            x: 1720,
+            y: 720,
+            push_x: 0,
+            push_y: 0,
+        },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    match rx.try_recv().expect("MouseMoveAbs forwarded") {
+        ControlMessage::Input(InputEvent::MouseMoveAbs { norm_x, norm_y }) => {
+            assert!((norm_x - 0.5).abs() < 0.01, "norm_x={norm_x}");
+            assert!((norm_y - 0.5).abs() < 0.01, "norm_y={norm_y}");
+        }
+        other => panic!("expected MouseMoveAbs, got {other:?}"),
+    }
+
+    // Step 4: Remote Windows cursor changes to I-beam Text -> immediately wakes viewer with Text shape!
+    let eng_c = engine.clone();
+    let id_c = id.clone();
+    let wait_shape = tokio::spawn(async move {
+        eng_c.wait_desktop_cursor_state(&id_c, init.seq).await
+    });
+    tokio::task::yield_now().await;
+    engine.update_desktop_cursor_shape(DesktopCursorShape::Text);
+    let shape_upd = tokio::time::timeout(Duration::from_secs(1), wait_shape)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(shape_upd.native_cursor);
+    assert_eq!(shape_upd.shape, DesktopCursorShape::Text);
+
+    // Step 5: Pushing against the top-right corner dead-zone (clicking close X) must NOT exit!
+    engine.process_host_captured_event(
+        CapturedEvent::HeadlessNativeMove {
+            x: 2999,
+            y: 12,
+            push_x: 32,
+            push_y: 0,
+        },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert!(matches!(
+        engine.inner.read().active_target,
+        ActiveTarget::Remote { .. }
+    ));
+    assert!(!mock.exited.load(Ordering::Acquire));
+
+    // Step 6: Pushing right across the right edge in the middle band exits cleanly back to Host!
+    engine.process_host_captured_event(
+        CapturedEvent::HeadlessNativeMove {
+            x: 2999,
+            y: 720,
+            push_x: 24,
+            push_y: 0,
+        },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (0, 0),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert!(matches!(engine.inner.read().active_target, ActiveTarget::Local));
+    assert!(engine.inner.read().viewer.is_none());
+    assert!(mock.exited.load(Ordering::Acquire));
+    assert!(!engine.desktop_native_cursor.load(Ordering::Acquire));
+    let mut saw_leave = false;
+    while let Ok(m) = rx.try_recv() {
+        saw_leave |= m == ControlMessage::Leave;
+    }
+    assert!(saw_leave);
+}
+
+#[tokio::test]
+async fn elevated_foreground_blocked_emits_uipi_toast_and_screen_changed_refreshes_bounds() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let _rx = configure_mac(&engine);
+    let mut events = engine.subscribe();
+
+    route(&engine, CapturedEvent::ElevatedForegroundBlocked);
+
+    let mut saw_uipi_toast = false;
+    while let Ok(ev) = events.try_recv() {
+        if let EngineEvent::OverlayEffect(OverlayEffectEvent::HandoffToast { kind, .. }) = ev {
+            if kind.contains("UIPI") {
+                saw_uipi_toast = true;
+            }
+        }
+    }
+    assert!(saw_uipi_toast);
+
+    // Force a stale local screen geometry and verify ScreenChanged refreshes it cleanly without deadlock.
+    engine.inner.write().local_screen = ScreenInfo {
+        virtual_x: 0,
+        virtual_y: 0,
+        virtual_width: 123,
+        virtual_height: 456,
+        monitors: vec![],
+    };
+    route(&engine, CapturedEvent::ScreenChanged);
+    assert_ne!(engine.inner.read().local_screen.virtual_width, 123);
 }

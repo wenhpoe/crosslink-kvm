@@ -1,11 +1,14 @@
 use super::*;
 use crosslink_capture::{
-    DesktopCaptureConfig, DesktopCaptureOutcome, DesktopCapturer, DesktopFramePayload,
+    CursorShapeSampler, DesktopCaptureConfig, DesktopCaptureOutcome, DesktopCapturer,
+    DesktopFramePayload,
 };
 use crosslink_input::DesktopOutput;
 use crosslink_net::crypto::{compute_auth_proof, verify_auth_proof};
 use crosslink_net::HandshakedConnection;
-use crosslink_protocol::{DesktopFeedback, DesktopFrame, DesktopPacket, DesktopStreamConfig};
+use crosslink_protocol::{
+    DesktopCursorShape, DesktopFeedback, DesktopFrame, DesktopPacket, DesktopStreamConfig,
+};
 use serde::Serialize;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -325,7 +328,9 @@ impl KvmEngine {
             allow_lossless_patches: conn.desktop_v3_capable,
             target_fps,
         };
+        let v4_capable = conn.desktop_v4_capable;
         let (req_tx, mut res_rx) = spawn_capture_worker(output.clone(), cap_cfg)?;
+        let mut cursor_sampler = CursorShapeSampler::new();
 
         let HandshakedConnection {
             mut reader,
@@ -434,6 +439,19 @@ impl KvmEngine {
             };
 
             let cursor = sample_cursor(&output);
+            if v4_capable {
+                if let Some(shape) = cursor_sampler.sample_if_changed() {
+                    sent_seq += 1;
+                    let shape_pkt = DesktopPacket::CursorShape {
+                        seq: sent_seq,
+                        shape,
+                    };
+                    timeout(IO_LIMIT, writer.send(&shape_pkt))
+                        .await
+                        .map_err(|_| "画面发送超时")?
+                        .map_err(|_| "画面中断")?;
+                }
+            }
             let packet = match outcome {
                 DesktopCaptureOutcome::Frame(DesktopFramePayload::H264 {
                     width,
@@ -764,9 +782,24 @@ impl KvmEngine {
                 DesktopPacket::H264 { seq, .. }
                 | DesktopPacket::Jpeg { seq, .. }
                 | DesktopPacket::Heartbeat { seq, .. }
-                | DesktopPacket::Patch { seq, .. } => *seq,
+                | DesktopPacket::Patch { seq, .. }
+                | DesktopPacket::CursorShape { seq, .. } => *seq,
             };
             let _ = fb_tx.try_send(DesktopFeedback::Ack { seq: wire_seq });
+            if let DesktopPacket::CursorShape { shape, .. } = packet {
+                let valid_view = {
+                    let mut g = self.inner.write();
+                    let Some(view) = g.viewer.as_mut().filter(|v| v.key == key) else {
+                        return;
+                    };
+                    view.received = Instant::now();
+                    true
+                };
+                if valid_view {
+                    self.update_desktop_cursor_shape(shape);
+                }
+                continue;
+            }
             let notify = {
                 let mut g = self.inner.write();
                 let Some(view) = g.viewer.as_mut().filter(|v| v.key == key) else {
@@ -939,6 +972,30 @@ pub(super) fn valid_packet(pkt: &DesktopPacket) -> bool {
                 .ok()
                 == Some((*width, *height))
         }
+        DesktopPacket::CursorShape { shape, .. } => match shape {
+            DesktopCursorShape::Custom {
+                hotspot_x,
+                hotspot_y,
+                width,
+                height,
+                png,
+            } => {
+                if !(1..=128).contains(width)
+                    || !(1..=128).contains(height)
+                    || *hotspot_x >= *width
+                    || *hotspot_y >= *height
+                    || png.is_empty()
+                    || png.len() > 64 * 1024
+                {
+                    return false;
+                }
+                image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png)
+                    .into_dimensions()
+                    .ok()
+                    == Some((*width as u32, *height as u32))
+            }
+            _ => true,
+        },
     }
 }
 

@@ -69,16 +69,19 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 无屏模式原画级清晰度引擎与鼠标定位修复
+            ## CrossLink KVM v__VERSION__ — 0ms 原生硬件光标、实时手势同步与最小化防失活
 
-            - **彻底修复鼠标定位偏移与左右跳动**：无屏模式改用有序 TCP 控制流直接发送精准绝对坐标 `MouseMoveAbs`，并锁定主控本地坐标为唯一权威光源，彻底消除 UDP 相对位移漂移及延迟帧回拉导致的左右横跳。
-            - **1:1 原生分辨率原画 + 无损 PNG 脏矩形补丁**：
-              - 强制保持 Windows 工作机 1:1 原生分辨率（最高 4K `3840×2160`），修复 macOS Retina 缩放因子识别，不再把 2K/4K 工作机压缩到 1080p。
-              - H.264 动态流拉满局域网原画参数（45–80 Mbps、`MaxQP = 18`、High Profile CABAC），停顿 **80ms** 立刻补发 **Bit-for-Bit 真无损 PNG 原画定格**（超大高熵照片自动切换 4:4:4 `q=97` 超清帧）。
-              - 新增 DXGI `GetFrameDirtyRects` 局部脏矩形原画保真：打字、闪烁光标、悬停高亮、弹出菜单等小区域更新（≤ 18% 屏面积）直接发送几 KB 的无损 PNG 局部补丁，不再退回 4:2:0 把整屏文字变糊。
-            - 建议主控与工作机两端同步升级至 `v__VERSION__` 体验原画与零漂移鼠标（单端升级仍自动兼容旧版）。
+            - **Windows 主控 0ms 原生硬件光标（无屏模式）**：
+              - Windows 主控切入无屏 Windows 工作机时，直接复用主控系统原生硬件指针（`ClipCursor` + `WM_MOUSEMOVE` 透传），完整保留本机鼠标加速度、高刷刷新率与 **0ms 跟手体验**，彻底告别假 SVG 指针延迟。
+              - 新增 **Desktop v4 实时系统光标手势同步**：工作机侧通过 `GetCursorInfo` / `GetIconInfo` 实时采集标准指针（默认箭头、输入框 I-beam、链接小手、缩放双向箭头、等待等）与自定义位图光标并直达主控端渲染，点选输入框、拖窗口边缘与本机无异。
+              - 新增 **加密 UDP 绝对坐标快车道（`TAG_MOUSE_ABS`）** 与 500Hz 最新坐标合并，点击/滚轮前自动 TCP 保序对齐，高速甩鼠零排队、零错点；完全向后兼容 `v0.3.10` 及更早版本。
+            - **彻底修复主控窗口最小化后无法跨屏**：
+              - 主动退出 Windows 11 EcoQoS 能效节流与后台计时器降频（`ProcessPowerThrottling`）及 macOS App Nap，提升 Win32 钩子线程优先级并禁用隐藏无屏 WebView2 原生遮挡冻结。
+              - 升级 Windows 全屏防误触识别（结合 `SHQueryUserNotificationState` 与 `WS_MAXIMIZE`/`WS_THICKFRAME`/`WS_EX_TOOLWINDOW`），不再把最小化后露出的无边框最大化应用或桌面工具误判为全屏游戏。
+              - 新增 40ms Win32 钩子自愈看门狗、左键状态自愈、`WM_DISPLAYCHANGE` 分辨率热刷新，以及前台管理员窗口（Windows UIPI）拦截浮层提示。
+            - 建议主控与工作机两端同步升级至 `v__VERSION__` 体验 0ms 原生硬件光标与完整手势同步。
 
-            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.10/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
+            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.11/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

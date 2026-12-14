@@ -27,15 +27,16 @@ use tokio::time::timeout;
 use x25519_dalek::PublicKey;
 
 // This prefix is covered by both handshake proofs. Keep the exact v1 prefix (`CLK-DS01`)
-// for backwards compatibility and advertise streaming protocol capability (`HV2\0` / `HV3\0`)
+// for backwards compatibility and advertise streaming protocol capability (`HV2\0`..`HV4\0`)
 // in bytes 8..12 while retaining 160 bits of per-side random entropy (320 bits combined + X25519).
 const DESKTOP_V1: &[u8; 8] = b"CLK-DS01";
 const DESKTOP_V2: &[u8; 12] = b"CLK-DS01HV2\0";
 const DESKTOP_V3: &[u8; 12] = b"CLK-DS01HV3\0";
+const DESKTOP_V4: &[u8; 12] = b"CLK-DS01HV4\0";
 
 fn hello_nonce() -> [u8; 32] {
     let mut nonce = random_nonce32();
-    nonce[..DESKTOP_V3.len()].copy_from_slice(DESKTOP_V3);
+    nonce[..DESKTOP_V4.len()].copy_from_slice(DESKTOP_V4);
     nonce
 }
 
@@ -212,6 +213,7 @@ pub struct HandshakedConnection {
     pub desktop_capable: bool,
     pub desktop_v2_capable: bool,
     pub desktop_v3_capable: bool,
+    pub desktop_v4_capable: bool,
     pub binding: [u8; 32],
     pub channel: ChannelKind,
     pub peer_identity: DeviceIdentity,
@@ -321,8 +323,11 @@ pub async fn accept_handshake(
             binding: transcript,
             desktop_capable: client_hello.client_nonce.starts_with(DESKTOP_V1),
             desktop_v2_capable: client_hello.client_nonce.starts_with(DESKTOP_V2)
-                || client_hello.client_nonce.starts_with(DESKTOP_V3),
-            desktop_v3_capable: client_hello.client_nonce.starts_with(DESKTOP_V3),
+                || client_hello.client_nonce.starts_with(DESKTOP_V3)
+                || client_hello.client_nonce.starts_with(DESKTOP_V4),
+            desktop_v3_capable: client_hello.client_nonce.starts_with(DESKTOP_V3)
+                || client_hello.client_nonce.starts_with(DESKTOP_V4),
+            desktop_v4_capable: client_hello.client_nonce.starts_with(DESKTOP_V4),
             channel: client_hello.channel,
             peer_identity: client_hello.identity,
             peer_screen: client_hello.screen,
@@ -431,8 +436,11 @@ pub async fn connect_handshake(
             binding: transcript,
             desktop_capable: server_hello.server_nonce.starts_with(DESKTOP_V1),
             desktop_v2_capable: server_hello.server_nonce.starts_with(DESKTOP_V2)
-                || server_hello.server_nonce.starts_with(DESKTOP_V3),
-            desktop_v3_capable: server_hello.server_nonce.starts_with(DESKTOP_V3),
+                || server_hello.server_nonce.starts_with(DESKTOP_V3)
+                || server_hello.server_nonce.starts_with(DESKTOP_V4),
+            desktop_v3_capable: server_hello.server_nonce.starts_with(DESKTOP_V3)
+                || server_hello.server_nonce.starts_with(DESKTOP_V4),
+            desktop_v4_capable: server_hello.server_nonce.starts_with(DESKTOP_V4),
             channel,
             peer_identity: server_hello.identity,
             peer_screen: server_hello.screen,

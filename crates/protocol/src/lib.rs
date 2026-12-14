@@ -436,7 +436,34 @@ pub struct DesktopStreamConfig {
     pub target_fps: u8,
 }
 
-/// Client -> Host continuous video / sharp-still packets on Desktop Stream v2.
+/// OS cursor appearance sampled on the Windows workstation so the Host can mirror the exact
+/// native hardware cursor shape (arrow, I-beam text caret, hand pointer, resize arrows, custom).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesktopCursorShape {
+    Default,
+    Text,
+    Pointer,
+    Crosshair,
+    Wait,
+    Progress,
+    Move,
+    NsResize,
+    EwResize,
+    NwseResize,
+    NeswResize,
+    NotAllowed,
+    Help,
+    Hidden,
+    Custom {
+        hotspot_x: u16,
+        hotspot_y: u16,
+        width: u16,
+        height: u16,
+        png: Vec<u8>,
+    },
+}
+
+/// Client -> Host continuous video / sharp-still packets on Desktop Stream v2+.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DesktopPacket {
     /// Zero-B-frame Annex-B H.264 access unit (IDR keyframes always carry SPS+PPS).
@@ -476,6 +503,12 @@ pub enum DesktopPacket {
         is_png: bool,
         cursor: Option<(f32, f32)>,
         data: Vec<u8>,
+    },
+    /// Real-time OS cursor shape update (Desktop v4) so Host's native hardware cursor changes
+    /// instantly to I-beam, hand, resize arrows, or custom app cursors.
+    CursorShape {
+        seq: u64,
+        shape: DesktopCursorShape,
     },
 }
 

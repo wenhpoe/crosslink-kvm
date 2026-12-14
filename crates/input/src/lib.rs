@@ -410,6 +410,18 @@ pub struct ModifierState {
 pub enum CapturedEvent {
     /// Emitted in local monitoring mode so the engine can detect screen edges.
     LocalMouseMove { x: i32, y: i32 },
+    /// Emitted in Windows headless native-cursor mode when the OS hardware cursor moves
+    /// directly across the fullscreen remote desktop window (0ms hardware cursor latency).
+    HeadlessNativeMove {
+        /// Clamped physical desktop X coordinate inside the remote content rect.
+        x: i32,
+        /// Clamped physical desktop Y coordinate inside the remote content rect.
+        y: i32,
+        /// Accumulated push beyond the clipped content boundary (`<0` left, `>0` right).
+        push_x: i32,
+        /// Accumulated push beyond the clipped content boundary (`<0` top, `>0` bottom).
+        push_y: i32,
+    },
     /// Emitted in remote captured mode to forward directly over the network.
     RemoteInput(InputEvent),
     /// User dragged OS files to a connected screen edge while holding left mouse button.
@@ -424,6 +436,11 @@ pub enum CapturedEvent {
     HotkeyTriggered(GlobalHotkey),
     /// Emergency fail-safe hotkey (`Ctrl + Alt + Esc`) triggered inside the OS hook.
     EmergencyRelease,
+    /// OS display geometry or resolution changed (e.g. monitor wake/hotplug/DPI change).
+    ScreenChanged,
+    /// Windows UIPI blocked low-level mouse hooks because an Administrator window is foreground
+    /// while CrossLink is running without elevation.
+    ElevatedForegroundBlocked,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,6 +461,22 @@ pub trait InputCaptureHandle: Send + Sync {
     /// Switch into remote capture mode: suppresses local input delivery and emits
     /// relative mouse deltas + keyboard/button events anchored at `(anchor_x, anchor_y)`.
     fn enter_remote_mode(&self, anchor_x: i32, anchor_y: i32);
+
+    /// Switch into native-hardware-cursor headless mode (Windows Host):
+    /// keeps the local OS hardware cursor visible & moving at 0ms latency inside `clip_rect`
+    /// `(left, top, right, bottom)` while swallowing clicks, wheels, and keyboard globally.
+    /// Returns `true` when activated; `false` instructs the engine to fall back to `enter_remote_mode`.
+    fn enter_headless_native_cursor(
+        &self,
+        _entry_x: i32,
+        _entry_y: i32,
+        _clip_rect: (i32, i32, i32, i32),
+    ) -> bool {
+        false
+    }
+
+    /// Update the hardware cursor clip rectangle while native-cursor headless mode is active.
+    fn update_headless_clip_rect(&self, _clip_rect: (i32, i32, i32, i32)) {}
 
     /// Return control to the local desktop and warp cursor to `(return_x, return_y)`.
     fn exit_remote_mode(&self, return_x: i32, return_y: i32);
@@ -997,6 +1030,19 @@ pub fn is_left_button_down() -> bool {
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         false
+    }
+}
+
+/// Opt out of OS background power throttling (Windows 11 EcoQoS / background timer throttling,
+/// macOS App Nap) so minimizing the desktop window never stalls global hooks or LAN input routing.
+pub fn disable_background_throttling() {
+    #[cfg(windows)]
+    {
+        windows::disable_background_power_throttling();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::disable_app_nap();
     }
 }
 

@@ -1,8 +1,20 @@
 # CrossLink KVM 版本变更日志（Changelog）
 
-本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.10` 的功能演进、底层重构与稳定性修复。
+本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.11` 的功能演进、底层重构与稳定性修复。
 
 ---
+
+## [v0.3.11] — 2026-12-14
+### 无屏模式 0ms 原生硬件光标、实时手势同步与最小化跨屏修复
+- **Windows 主控 0ms 原生硬件光标（无屏模式）**：Windows 主控切入无屏工作机后直接使用本机 OS 硬件光标（`ClipCursor` + `WM_MOUSEMOVE` 透传），原生跟手、保留系统加速与高刷新率；按内容区 `object-fit: contain` 精确映射并在中段向外推边退出，完全兼容异形屏/超宽屏。
+- **实时远程 Windows 光标手势同步（Desktop v4）**：工作机侧通过 `GetCursorInfo` / `GetIconInfo` 低开销采集标准光标（I-beam 输入框、手型链接、双向缩放、十字、等待等）及自定义 RGBA 光标并走独立控制通道实时同步到主控渲染，向后兼容旧版协议。
+- **加密 UDP 绝对坐标快车道（`TAG_MOUSE_ABS`）**：新增单调递增序号防乱序 UDP 绝对坐标通道与 500Hz 最新坐标合并，点击/滚轮前自动 TCP 保序同步，彻底消除高速移动排队滞后。
+- **彻底修复桌面端窗口最小化后无法跨屏**：
+  - 主动退出 Windows 11 EcoQoS 能效节流与后台计时器降频（`ProcessPowerThrottling`）及 macOS App Nap，提权 Win32 钩子线程，禁用隐藏 WebView2 原生遮挡冻结，无屏窗展示前自动 `unminimize()`。
+  - 修复 Windows `is_foreground_fullscreen()` 对最小化后露出的无边框最大化应用/桌面工具误判为全屏游戏的问题（引入 `SHQueryUserNotificationState` 与 `WS_MAXIMIZE`/`WS_THICKFRAME`/`WS_EX_TOOLWINDOW` 精确分类）。
+  - 新增 40ms Win32 钩子自愈看门狗（静默脱钩自动重装 + 边缘补发）、左键卡死状态自动清零、`WM_DISPLAYCHANGE` 分辨率热刷新与前台管理员窗口（Windows UIPI）拦截浮层提示。
+
+[查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.11/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
 
 ## [v0.3.10] — 2026-12-14
 ### 无屏模式原画级清晰度引擎与鼠标定位修复

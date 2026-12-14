@@ -241,8 +241,19 @@ pub(super) async fn desktop_frame(
     Ok(IpcResponse::new(out))
 }
 
-/// Binary long-poll live cursor delivery `[seq: u32 LE][x: f32 LE][y: f32 LE]` for native-feeling
-/// <4ms cursor feedback during active headless remote control.
+/// Binary long-poll live cursor & OS cursor-shape delivery:
+/// `[0..4]   seq: u32 LE`
+/// `[4..8]   x: f32 LE`
+/// `[8..12]  y: f32 LE`
+/// `[12]     flags: u8 (bit0 = native_cursor_mode)`
+/// `[13]     shape_kind: u8 (0=Default, 1=Text, 2=Pointer, ..., 13=Hidden, 14=Custom)`
+/// `[14..16] reserved: u16`
+/// When `shape_kind == 14`:
+/// `[16..18] hotspot_x: u16 LE`
+/// `[18..20] hotspot_y: u16 LE`
+/// `[20..22] width: u16 LE`
+/// `[22..24] height: u16 LE`
+/// `[24..]   RGBA PNG bytes`
 #[tauri::command]
 pub(super) async fn desktop_cursor(
     window: tauri::WebviewWindow,
@@ -251,16 +262,51 @@ pub(super) async fn desktop_cursor(
     after_seq: u32,
 ) -> Result<IpcResponse, String> {
     validate_desktop_session_window(window.label(), &id)?;
-    let (seq, x, y) = state
+    let upd = state
         .engine
-        .wait_desktop_cursor(&id, after_seq)
+        .wait_desktop_cursor_state(&id, after_seq)
         .await
         .map_err(|_| "会话已结束".to_string())?;
     tracing::trace!(target: "crosslink_count", desktop_cursor = 1u64);
-    let mut out = Vec::with_capacity(12);
-    out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&x.to_le_bytes());
-    out.extend_from_slice(&y.to_le_bytes());
+    let flags: u8 = if upd.native_cursor { 1 } else { 0 };
+    let (shape_kind, custom): (u8, Option<(u16, u16, u16, u16, &[u8])>) = match &upd.shape {
+        crosslink_protocol::DesktopCursorShape::Default => (0, None),
+        crosslink_protocol::DesktopCursorShape::Text => (1, None),
+        crosslink_protocol::DesktopCursorShape::Pointer => (2, None),
+        crosslink_protocol::DesktopCursorShape::Crosshair => (3, None),
+        crosslink_protocol::DesktopCursorShape::Wait => (4, None),
+        crosslink_protocol::DesktopCursorShape::Progress => (5, None),
+        crosslink_protocol::DesktopCursorShape::Move => (6, None),
+        crosslink_protocol::DesktopCursorShape::NsResize => (7, None),
+        crosslink_protocol::DesktopCursorShape::EwResize => (8, None),
+        crosslink_protocol::DesktopCursorShape::NwseResize => (9, None),
+        crosslink_protocol::DesktopCursorShape::NeswResize => (10, None),
+        crosslink_protocol::DesktopCursorShape::NotAllowed => (11, None),
+        crosslink_protocol::DesktopCursorShape::Help => (12, None),
+        crosslink_protocol::DesktopCursorShape::Hidden => (13, None),
+        crosslink_protocol::DesktopCursorShape::Custom {
+            hotspot_x,
+            hotspot_y,
+            width,
+            height,
+            png,
+        } => (14, Some((*hotspot_x, *hotspot_y, *width, *height, png.as_slice()))),
+    };
+    let extra = custom.map(|(_, _, _, _, png)| 8 + png.len()).unwrap_or(0);
+    let mut out = Vec::with_capacity(16 + extra);
+    out.extend_from_slice(&upd.seq.to_le_bytes());
+    out.extend_from_slice(&upd.x.to_le_bytes());
+    out.extend_from_slice(&upd.y.to_le_bytes());
+    out.push(flags);
+    out.push(shape_kind);
+    out.extend_from_slice(&[0u8; 2]);
+    if let Some((hx, hy, w, h, png)) = custom {
+        out.extend_from_slice(&hx.to_le_bytes());
+        out.extend_from_slice(&hy.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(png);
+    }
     Ok(IpcResponse::new(out))
 }
 
@@ -341,11 +387,18 @@ pub(super) async fn present(app: AppHandle, engine: Arc<KvmEngine>, id: String) 
             break;
         }
         if active && !shown {
+            let _ = window.unminimize();
             if window.show().is_err()
                 || !window.is_visible().unwrap_or(false)
                 || !engine.window_ready(&id)
             {
                 break;
+            }
+            #[cfg(windows)]
+            {
+                // Foreground the fullscreen headless window so WebView2 applies hardware cursor
+                // shape changes immediately even while stationary and keeps full 60/120fps pacing.
+                let _ = window.set_focus();
             }
             shown = true;
         }

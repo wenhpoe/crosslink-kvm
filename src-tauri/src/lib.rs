@@ -2119,6 +2119,22 @@ fn format_tray_tooltip(snap: &EngineSnapshot) -> String {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    {
+        // Opt out of Windows 11 EcoQoS CPU & timer throttling when minimized, and keep hidden
+        // pre-warmed `#desktop` WebView2 decode responsive when `main` is minimized.
+        crosslink_input::disable_background_throttling();
+        const OCCLUSION_FLAG: &str = "--disable-features=CalculateNativeWinOcclusion";
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !existing.contains("CalculateNativeWinOcclusion") {
+            let combined = if existing.trim().is_empty() {
+                OCCLUSION_FLAG.to_string()
+            } else {
+                format!("{existing} {OCCLUSION_FLAG}")
+            };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", combined);
+        }
+    }
     let startup = std::time::Instant::now();
     let mut logger = audit::install();
     let engine = KvmEngine::new();
@@ -2136,6 +2152,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(AppState { engine, snip_pins })
         .setup(move |app| {
+            crosslink_input::disable_background_throttling();
             let eng_bg = engine_setup.clone();
             let store_bg = snip_pins_setup.clone();
             let store_menu = snip_pins_setup.clone();

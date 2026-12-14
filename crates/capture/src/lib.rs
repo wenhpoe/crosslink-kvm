@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod win_cursor;
+#[cfg(windows)]
 mod win_desktop;
 #[cfg(windows)]
 mod win_h264;
@@ -99,7 +101,24 @@ pub enum DesktopCaptureOutcome {
 }
 
 #[cfg(windows)]
+pub use win_cursor::CursorShapeSampler;
+#[cfg(windows)]
 pub use win_desktop::DesktopCapturer;
+
+#[cfg(not(windows))]
+#[derive(Default)]
+pub struct CursorShapeSampler;
+
+#[cfg(not(windows))]
+impl CursorShapeSampler {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn sample_if_changed(&mut self) -> Option<crosslink_protocol::DesktopCursorShape> {
+        None
+    }
+}
 
 #[cfg(not(windows))]
 pub struct DesktopCapturer;

@@ -1,5 +1,7 @@
 use super::*;
-use crosslink_protocol::{DesktopFeedback, DesktopFrame, DesktopPacket, DesktopStreamConfig};
+use crosslink_protocol::{
+    DesktopCursorShape, DesktopFeedback, DesktopFrame, DesktopPacket, DesktopStreamConfig,
+};
 use serde::Serialize;
 use tokio::sync::Notify;
 
@@ -43,6 +45,15 @@ pub struct ViewerPacket {
     pub seq: u64,
     pub cursor: Option<(f32, f32)>,
     pub kind: ViewerPacketKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesktopCursorUpdate {
+    pub seq: u32,
+    pub x: f32,
+    pub y: f32,
+    pub native_cursor: bool,
+    pub shape: DesktopCursorShape,
 }
 
 #[inline]
@@ -94,6 +105,7 @@ pub(super) struct Viewer {
     pub(super) state_notify: Arc<Notify>,
     active_flag: Arc<AtomicBool>,
     pending_flag: Arc<AtomicBool>,
+    native_cursor_flag: Arc<AtomicBool>,
     id: String,
     edge: Edge,
     rendered: u64,
@@ -108,6 +120,7 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         self.active_flag.store(false, Ordering::Release);
         self.pending_flag.store(false, Ordering::Release);
+        self.native_cursor_flag.store(false, Ordering::Release);
         self.frame_notify.notify_waiters();
         self.state_notify.notify_waiters();
     }
@@ -120,11 +133,13 @@ impl Viewer {
         control: mpsc::Sender<ControlMessage>,
         active_flag: Arc<AtomicBool>,
         pending_flag: Arc<AtomicBool>,
+        native_cursor_flag: Arc<AtomicBool>,
     ) -> Option<Self> {
         // Reserve stop capacity before starting, even if input saturates the queue.
         let stop = control.clone().try_reserve_owned().ok()?;
         active_flag.store(false, Ordering::Release);
         pending_flag.store(true, Ordering::Release);
+        native_cursor_flag.store(false, Ordering::Release);
         Some(Self {
             stop: Some(stop),
             peer: peer.to_owned(),
@@ -141,6 +156,7 @@ impl Viewer {
             state_notify: Arc::new(Notify::new()),
             active_flag,
             pending_flag,
+            native_cursor_flag,
             id: Uuid::new_v4().to_string(),
             edge,
             rendered: 0,
@@ -317,6 +333,7 @@ impl Viewer {
                     },
                 });
             }
+            DesktopPacket::CursorShape { .. } => {}
         }
     }
 
@@ -377,6 +394,7 @@ impl KvmEngine {
             p.control_tx.clone(),
             Arc::clone(&self.desktop_viewer_active),
             Arc::clone(&self.desktop_viewer_pending),
+            Arc::clone(&self.desktop_native_cursor),
         ) else {
             return false;
         };
@@ -385,6 +403,8 @@ impl KvmEngine {
         }
         self.desktop_cursor_packed.store(CURSOR_UNSET, Ordering::Release);
         self.desktop_cursor_ms.store(0, Ordering::Release);
+        *self.desktop_cursor_shape.write() = DesktopCursorShape::Default;
+        self.desktop_cursor_shape_seq.store(1, Ordering::Release);
         let id = view.id.clone();
         g.viewer = Some(view);
         self.viewer_session_notify.notify_waiters();
@@ -426,6 +446,24 @@ impl KvmEngine {
             .store(pack_cursor(nx, ny), Ordering::Release);
         self.desktop_cursor_ms
             .store(now_epoch_ms(), Ordering::Release);
+        self.desktop_cursor_seq.fetch_add(1, Ordering::Release);
+        if !self.desktop_native_cursor.load(Ordering::Relaxed) {
+            self.desktop_cursor_notify.notify_waiters();
+        }
+    }
+
+    pub(super) fn update_desktop_cursor_shape(&self, shape: DesktopCursorShape) {
+        {
+            let mut guard = self.desktop_cursor_shape.write();
+            if *guard == shape {
+                return;
+            }
+            *guard = shape;
+        }
+        let next_shape = self.desktop_cursor_shape_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if next_shape == 0 {
+            self.desktop_cursor_shape_seq.store(1, Ordering::Release);
+        }
         self.desktop_cursor_seq.fetch_add(1, Ordering::Release);
         self.desktop_cursor_notify.notify_waiters();
     }
@@ -596,8 +634,16 @@ impl KvmEngine {
         fallback
     }
 
-    /// Event-driven live cursor stream for active headless desktop rendering (<4ms cursor feedback).
-    pub async fn wait_desktop_cursor(&self, id: &str, after_seq: u32) -> Result<(u32, f32, f32), ()> {
+    /// Event-driven live cursor & cursor-shape stream for active headless desktop rendering.
+    /// - In native hardware-cursor mode (Windows Host): wakes immediately on session activation
+    ///   and whenever the remote Windows OS cursor shape changes (I-beam, pointer, resize, custom),
+    ///   emitting ZERO IPC traffic while moving the hardware cursor.
+    /// - In software SVG-cursor mode (macOS/Linux Host): wakes on every cursor position or shape change.
+    pub async fn wait_desktop_cursor_state(
+        &self,
+        id: &str,
+        after_seq: u32,
+    ) -> Result<DesktopCursorUpdate, ()> {
         loop {
             let state_notify = {
                 let g = self.inner.read();
@@ -606,13 +652,8 @@ impl KvmEngine {
                 };
                 Arc::clone(&v.state_notify)
             };
-            if self.desktop_viewer_active.load(Ordering::Acquire) {
-                let seq = self.desktop_cursor_seq.load(Ordering::Acquire);
-                if seq != after_seq {
-                    if let Some((x, y)) = unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire)) {
-                        return Ok((seq, x, y));
-                    }
-                }
+            if let Some(update) = self.try_read_cursor_update(after_seq) {
+                return Ok(update);
             }
             let cur_notified = self.desktop_cursor_notify.notified();
             let st_notified = state_notify.notified();
@@ -627,13 +668,8 @@ impl KvmEngine {
                     return Err(());
                 }
             }
-            if self.desktop_viewer_active.load(Ordering::Acquire) {
-                let seq = self.desktop_cursor_seq.load(Ordering::Acquire);
-                if seq != after_seq {
-                    if let Some((x, y)) = unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire)) {
-                        return Ok((seq, x, y));
-                    }
-                }
+            if let Some(update) = self.try_read_cursor_update(after_seq) {
+                return Ok(update);
             }
             tokio::select! {
                 _ = cur_notified => {}
@@ -641,6 +677,53 @@ impl KvmEngine {
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
+    }
+
+    fn try_read_cursor_update(&self, after_seq: u32) -> Option<DesktopCursorUpdate> {
+        if !self.desktop_viewer_active.load(Ordering::Acquire) {
+            return None;
+        }
+        let native = self.desktop_native_cursor.load(Ordering::Acquire);
+        if native {
+            let seq = (self.desktop_cursor_shape_seq.load(Ordering::Acquire) & 0x7FFF_FFFF).max(1)
+                | 0x8000_0000;
+            if seq != after_seq {
+                let (x, y) = unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire))
+                    .unwrap_or((0.5, 0.5));
+                let shape = self.desktop_cursor_shape.read().clone();
+                return Some(DesktopCursorUpdate {
+                    seq,
+                    x,
+                    y,
+                    native_cursor: true,
+                    shape,
+                });
+            }
+            None
+        } else {
+            let seq = self.desktop_cursor_seq.load(Ordering::Acquire) & 0x7FFF_FFFF;
+            if seq != after_seq {
+                if let Some((x, y)) =
+                    unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire))
+                {
+                    let shape = self.desktop_cursor_shape.read().clone();
+                    return Some(DesktopCursorUpdate {
+                        seq,
+                        x,
+                        y,
+                        native_cursor: false,
+                        shape,
+                    });
+                }
+            }
+            None
+        }
+    }
+
+    /// Backwards-compatible wrapper for existing unit tests.
+    pub async fn wait_desktop_cursor(&self, id: &str, after_seq: u32) -> Result<(u32, f32, f32), ()> {
+        let u = self.wait_desktop_cursor_state(id, after_seq).await?;
+        Ok((u.seq, u.x, u.y))
     }
 
     /// Event-driven wait for viewer presentation state changes (replaces 16ms polling loop).

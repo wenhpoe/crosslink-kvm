@@ -1117,6 +1117,46 @@ unsafe fn query_frontmost_ax_fullscreen(front_pid: i32) -> Option<bool> {
     result
 }
 
+static APP_NAP_ACTIVITY_TOKEN: OnceLock<usize> = OnceLock::new();
+
+/// Opt out of macOS App Nap via `NSProcessInfo.beginActivityWithOptions:reason:` so minimizing or
+/// hiding the CrossLink window never throttles background event taps, timers, or LAN sockets
+/// (while still allowing normal system idle sleep).
+pub fn disable_app_nap() {
+    APP_NAP_ACTIVITY_TOKEN.get_or_init(|| unsafe {
+        let cls = objc_getClass(b"NSProcessInfo\0".as_ptr() as *const libc::c_char);
+        if cls.is_null() {
+            return 0;
+        }
+        let sel_info = sel_registerName(b"processInfo\0".as_ptr() as *const libc::c_char);
+        let msg_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let info = msg_obj(cls, sel_info);
+        if info.is_null() {
+            return 0;
+        }
+        let reason = make_cf_string(b"CrossLink KVM background input routing");
+        if reason.is_null() {
+            return 0;
+        }
+        // NSActivityUserInitiatedAllowingIdleSystemSleep (0x00EF_FFFF)
+        // | NSActivityLatencyCritical (0xFF_0000_0000)
+        const OPTIONS: u64 = 0x0000_00FF_00EF_FFFF;
+        let sel_begin = sel_registerName(
+            b"beginActivityWithOptions:reason:\0".as_ptr() as *const libc::c_char,
+        );
+        let msg_begin: unsafe extern "C" fn(*mut c_void, *mut c_void, u64, CFStringRef) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let token = msg_begin(info, sel_begin, OPTIONS, reason);
+        CFRelease(reason);
+        if token.is_null() {
+            return 0;
+        }
+        let sel_retain = sel_registerName(b"retain\0".as_ptr() as *const libc::c_char);
+        msg_obj(token, sel_retain) as usize
+    });
+}
+
 /// Detect whether the *currently frontmost* application holds a true fullscreen window
 /// (native macOS Fullscreen Space / exclusive game). Uses Accessibility `AXFullScreen` first
 /// so maximized desktop windows — even with macOS Auto-Hide Menu Bar enabled — NEVER falsely
@@ -2101,6 +2141,7 @@ impl Drop for MacCaptureHandle {
 }
 
 pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<CapturedEvent>), InputError> {
+    disable_app_nap();
     if !unsafe { AXIsProcessTrusted() } {
         return Err(InputError::PermissionDenied(
             "macOS Accessibility permission is required to capture input".to_string(),

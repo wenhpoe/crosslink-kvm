@@ -68,6 +68,7 @@ const MAX_PACKET_LEN: usize = 1500;
 const TAG_REGISTER: u8 = 0x01;
 const TAG_REGISTER_ACK: u8 = 0x02;
 const TAG_MOUSE_REL: u8 = 0x03;
+const TAG_MOUSE_ABS: u8 = 0x04;
 const TAG_UDP_PING: u8 = 0x05;
 const TAG_UDP_PONG: u8 = 0x06;
 
@@ -202,6 +203,43 @@ impl UdpPeerHandle {
         plaintext[0] = TAG_MOUSE_REL;
         plaintext[1..5].copy_from_slice(&dx.to_be_bytes());
         plaintext[5..9].copy_from_slice(&dy.to_be_bytes());
+
+        let mut packet = [0u8; HEADER_LEN + 9 + AEAD_TAG_LEN];
+        packet[..8].copy_from_slice(&self.token);
+        packet[8..16].copy_from_slice(&seq.to_be_bytes());
+
+        if self
+            .tx_cipher
+            .encrypt_seq_into(seq, &plaintext, &mut packet[HEADER_LEN..])
+            .is_err()
+        {
+            return false;
+        }
+
+        self.socket.send_to(&packet, addr)
+            .inspect_err(|_| tracing::trace!(target: "crosslink_count", udp_send_failed = 1u64))
+            .is_ok()
+    }
+
+    /// Zero-allocation, synchronous encrypted UDP transmission of normalized absolute mouse coordinates.
+    /// Client enforces strictly monotonic sequence numbers so out-of-order datagrams never pull the cursor back.
+    #[inline]
+    pub fn send_mouse_abs(&self, norm_x: f32, norm_y: f32) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let addr = match self.remote_addr.read().ok().and_then(|g| *g) {
+            Some(a) => a,
+            None => return false,
+        };
+
+        let nx = norm_x.clamp(0.0, 1.0);
+        let ny = norm_y.clamp(0.0, 1.0);
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut plaintext = [0u8; 9];
+        plaintext[0] = TAG_MOUSE_ABS;
+        plaintext[1..5].copy_from_slice(&nx.to_be_bytes());
+        plaintext[5..9].copy_from_slice(&ny.to_be_bytes());
 
         let mut packet = [0u8; HEADER_LEN + 9 + AEAD_TAG_LEN];
         packet[..8].copy_from_slice(&self.token);
@@ -415,14 +453,16 @@ pub struct UdpFastClient {
 }
 
 impl UdpFastClient {
-    pub fn start<FMove, FReady>(
+    pub fn start<FMove, FAbs, FReady>(
         host_udp_addr: SocketAddr,
         keys: UdpSessionKeys,
         on_mouse_rel: FMove,
+        on_mouse_abs: FAbs,
         on_ready: FReady,
     ) -> Result<Self, NetError>
     where
         FMove: Fn(i32, i32) + Send + 'static,
+        FAbs: Fn(f32, f32) + Send + 'static,
         FReady: Fn() + Send + 'static,
     {
         let bind_addr = if host_udp_addr.is_ipv6() {
@@ -468,6 +508,7 @@ impl UdpFastClient {
 
                 let mut buf = [0u8; MAX_PACKET_LEN];
                 let mut pt = [0u8; MAX_PACKET_LEN];
+                let mut last_abs_seq: u64 = 0;
 
                 while !rx_stop.load(Ordering::Relaxed) {
                     let interval = if rx_active.load(Ordering::Relaxed) {
@@ -538,6 +579,24 @@ impl UdpFastClient {
                             let dy = i32::from_be_bytes(pt[5..9].try_into().unwrap());
                             tracing::trace!(target: "crosslink_count", mouse_udp = 1u64);
                             on_mouse_rel(dx, dy);
+                        }
+                        TAG_MOUSE_ABS if pt_len == 9 => {
+                            if !rx_active.swap(true, Ordering::Release) {
+                                on_ready();
+                            }
+                            if seq > last_abs_seq {
+                                let nx = f32::from_be_bytes(pt[1..5].try_into().unwrap());
+                                let ny = f32::from_be_bytes(pt[5..9].try_into().unwrap());
+                                if nx.is_finite()
+                                    && ny.is_finite()
+                                    && (0.0..=1.0).contains(&nx)
+                                    && (0.0..=1.0).contains(&ny)
+                                {
+                                    last_abs_seq = seq;
+                                    tracing::trace!(target: "crosslink_count", mouse_udp = 1u64);
+                                    on_mouse_abs(nx, ny);
+                                }
+                            }
                         }
                         TAG_UDP_PING if pt_len == 9 => {
                             if !rx_active.swap(true, Ordering::Release) {
@@ -629,6 +688,8 @@ mod tests {
 
         let received = Arc::new(Mutex::new(Vec::<(i32, i32)>::new()));
         let received_cb = Arc::clone(&received);
+        let received_abs = Arc::new(Mutex::new(Vec::<(f32, f32)>::new()));
+        let received_abs_cb = Arc::clone(&received_abs);
         let cli_ready = Arc::new(AtomicBool::new(false));
         let cli_ready_cb = Arc::clone(&cli_ready);
 
@@ -637,6 +698,9 @@ mod tests {
             cli_keys,
             move |dx, dy| {
                 received_cb.lock().unwrap().push((dx, dy));
+            },
+            move |nx, ny| {
+                received_abs_cb.lock().unwrap().push((nx, ny));
             },
             move || {
                 cli_ready_cb.store(true, Ordering::SeqCst);
@@ -653,9 +717,10 @@ mod tests {
         assert!(host_ready.load(Ordering::SeqCst));
         assert!(cli_ready.load(Ordering::SeqCst));
 
-        // Mouse Host -> Client
+        // Mouse Host -> Client (relative & absolute)
         assert!(peer_handle.send_mouse_rel(12, -5));
         assert!(peer_handle.send_mouse_rel(-3, 27));
+        assert!(peer_handle.send_mouse_abs(0.25, 0.75));
 
         // UDP micro-ping / anti-DTIM RTT measurement
         peer_handle.set_focused(true);
@@ -664,11 +729,16 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline
-            && (received.lock().unwrap().len() < 2 || peer_handle.rtt_ms().is_none())
+            && (received.lock().unwrap().len() < 2
+                || received_abs.lock().unwrap().is_empty()
+                || peer_handle.rtt_ms().is_none())
         {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(*received.lock().unwrap(), vec![(12, -5), (-3, 27)]);
+        let abs = received_abs.lock().unwrap();
+        assert_eq!(abs.len(), 1);
+        assert!((abs[0].0 - 0.25).abs() < 1e-5 && (abs[0].1 - 0.75).abs() < 1e-5);
         assert!(peer_handle.rtt_ms().unwrap() < 100);
 
         client.stop();

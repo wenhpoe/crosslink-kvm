@@ -4,12 +4,55 @@ import "../components/desktop-mode.css";
 
 const PACKET_HEADER_BYTES = 36;
 const PATCH_RECT_BYTES = 16;
+const CURSOR_HEADER_BYTES = 16;
+const CURSOR_FLAG_NATIVE = 1;
+const CURSOR_SHAPE_HIDDEN = 13;
+const CURSOR_SHAPE_CUSTOM = 14;
 const KIND_H264 = 1;
 const KIND_JPEG = 2;
 const KIND_HEARTBEAT = 3;
 const KIND_PATCH = 4;
 const FLAG_HAS_CURSOR = 1;
 const FLAG_KEY_OR_STILL = 2;
+
+const STANDARD_CSS_CURSORS: readonly string[] = [
+  "default", // 0: Default
+  "text", // 1: Text (I-beam)
+  "pointer", // 2: Pointer (hand)
+  "crosshair", // 3: Crosshair
+  "wait", // 4: Wait
+  "progress", // 5: Progress
+  "move", // 6: Move
+  "ns-resize", // 7: NsResize
+  "ew-resize", // 8: EwResize
+  "nwse-resize", // 9: NwseResize
+  "nesw-resize", // 10: NeswResize
+  "not-allowed", // 11: NotAllowed
+  "help", // 12: Help
+  "none", // 13: Hidden
+];
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    const slice = bytes.subarray(i, Math.min(i + chunk, bytes.length));
+    bin += String.fromCharCode(...slice);
+  }
+  return btoa(bin);
+}
+
+function decodeCursorShapeCss(shapeKind: number, view: DataView, buf: ArrayBuffer): string {
+  if (shapeKind === CURSOR_SHAPE_CUSTOM && buf.byteLength > CURSOR_HEADER_BYTES + 8) {
+    const hx = view.getUint16(CURSOR_HEADER_BYTES, true);
+    const hy = view.getUint16(CURSOR_HEADER_BYTES + 2, true);
+    const pngBytes = new Uint8Array(buf, CURSOR_HEADER_BYTES + 8);
+    if (pngBytes.byteLength > 0) {
+      return `url("data:image/png;base64,${bytesToBase64(pngBytes)}") ${hx} ${hy}, default`;
+    }
+  }
+  return STANDARD_CSS_CURSORS[shapeKind] ?? "default";
+}
 
 function computeContentRect(frameW: number, frameH: number) {
   const vw = window.innerWidth;
@@ -26,12 +69,6 @@ function computeContentRect(frameW: number, frameH: number) {
     renderW,
     renderH,
   };
-}
-
-function nextAnimationFrame(): Promise<void> {
-  return new Promise((resolve) => {
-    window.requestAnimationFrame(() => resolve());
-  });
 }
 
 function toHexByte(n: number): string {
@@ -111,6 +148,7 @@ function measurePhysicalBudget(): { maxWidth: number; maxHeight: number } {
 }
 
 export function DesktopWindow() {
+  const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cursorRef = useRef<SVGSVGElement>(null);
 
@@ -121,9 +159,22 @@ export function DesktopWindow() {
     let cursorX = 0;
     let cursorY = 0;
     let cursorVisible = false;
+    let currentStageCursor = "default";
 
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d", { alpha: false, desynchronized: true }) ?? null;
+
+    function applyStageCursor(cssCursor: string) {
+      if (cssCursor === currentStageCursor) return;
+      currentStageCursor = cssCursor;
+      const stage = stageRef.current;
+      if (stage) {
+        stage.style.cursor = cssCursor;
+      }
+      if (canvas) {
+        canvas.style.cursor = cssCursor;
+      }
+    }
 
     function applyCursorTransform() {
       const el = cursorRef.current;
@@ -164,6 +215,7 @@ export function DesktopWindow() {
 
     function clearStage() {
       hideCursor();
+      applyStageCursor("default");
       if (canvas && ctx && canvas.width > 0 && canvas.height > 0) {
         ctx.fillStyle = "black";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -177,6 +229,7 @@ export function DesktopWindow() {
       let sessionEnded = false;
       let cursorStarted = false;
       let hasLocalCursor = false;
+      let nativeCursorActive = false;
       let after = 0;
       let rendered = 0;
       let firstVisualDrawn = false;
@@ -309,15 +362,31 @@ export function DesktopWindow() {
                 afterSeq,
               });
               if (cancelled || sessionEnded) break;
-              if (buf.byteLength >= 12) {
+              if (buf.byteLength >= CURSOR_HEADER_BYTES) {
                 const view = new DataView(buf);
                 afterSeq = view.getUint32(0, true);
                 const nx = view.getFloat32(4, true);
                 const ny = view.getFloat32(8, true);
+                const curFlags = view.getUint8(12);
+                const shapeKind = view.getUint8(13);
+                const isNative = (curFlags & CURSOR_FLAG_NATIVE) !== 0;
                 hasLocalCursor = true;
-                setCursor(nx, ny);
+                if (isNative) {
+                  // Windows Host native hardware cursor mode (0ms latency): hide the fake SVG
+                  // and apply the live remote Windows cursor shape directly to the OS cursor.
+                  nativeCursorActive = true;
+                  hideCursor();
+                  applyStageCursor(decodeCursorShapeCss(shapeKind, view, buf));
+                } else {
+                  nativeCursorActive = false;
+                  applyStageCursor("none");
+                  if (shapeKind === CURSOR_SHAPE_HIDDEN) {
+                    hideCursor();
+                  } else {
+                    setCursor(nx, ny);
+                  }
+                }
               }
-              await nextAnimationFrame();
             } catch {
               break;
             }
@@ -488,10 +557,11 @@ export function DesktopWindow() {
             // Keepalive / cursor-only packet; never confirms initial paint before a visual frame.
           }
 
-          // Once the Host local absolute cursor stream is active, keep it as the single source
-          // of truth so delayed remote frame cursor samples never pull the cursor back and forth.
-          if (!hasLocalCursor) {
-            if (hasCursor) {
+          // Once the Host local cursor / native hardware cursor stream is active, keep it as the
+          // single source of truth so delayed remote frame cursor samples never pull or flash SVG.
+          if (!hasLocalCursor && !nativeCursorActive) {
+            if (hasCursor && !navigator.userAgent.includes("Windows")) {
+              applyStageCursor("none");
               setCursor(cx, cy);
             } else {
               hideCursor();
@@ -544,7 +614,7 @@ export function DesktopWindow() {
   }, []);
 
   return (
-    <div className="remote-desktop-stage">
+    <div ref={stageRef} className="remote-desktop-stage">
       <canvas ref={canvasRef} className="remote-desktop" aria-label="工作机桌面" />
       <svg
         ref={cursorRef}

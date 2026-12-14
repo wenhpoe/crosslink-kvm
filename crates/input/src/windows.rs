@@ -22,11 +22,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
-    BOOL, E_NOINTERFACE, HWND, LPARAM, LRESULT, POINT, RECT, S_OK, TRUE, WPARAM,
+    CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, E_NOINTERFACE, HANDLE, HWND, LPARAM,
+    LRESULT, POINT, RECT, S_OK, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
@@ -41,7 +45,13 @@ use windows_sys::Win32::System::Ole::{
     OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
     DROPEFFECT_NONE,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, ProcessPowerThrottling, SetProcessInformation, SetThreadPriority,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
+};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
@@ -55,21 +65,26 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE,
     VK_LBUTTON,
 };
-use windows_sys::Win32::UI::Shell::{DragQueryFileW, ShellExecuteW, HDROP};
+use windows_sys::Win32::UI::Shell::{
+    DragQueryFileW, SHQueryUserNotificationState, ShellExecuteW, HDROP,
+    QUERY_USER_NOTIFICATION_STATE, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     FindWindowExW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    KillTimer, PostMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_STYLE, HHOOK,
-    HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA,
-    MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-    WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IsIconic, KillTimer, PostMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
+    GWL_STYLE, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+    LLMHF_INJECTED, LWA_ALPHA, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
     XBUTTON1, XBUTTON2,
 };
 
@@ -153,6 +168,107 @@ const WM_APP_SHOW_CATCHER: u32 = WM_APP + 10;
 const WM_APP_HIDE_CATCHER: u32 = WM_APP + 11;
 const WM_APP_WARP_ANCHOR: u32 = WM_APP + 12;
 const WM_APP_EXIT_WARP: u32 = WM_APP + 13;
+const WM_APP_CLIP_CURSOR: u32 = WM_APP + 14;
+const WM_APP_UNCLIP_CURSOR: u32 = WM_APP + 15;
+const HOST_WATCHDOG_TIMER_ID: usize = 0x4857; // "HW"
+
+static CURRENT_PROCESS_ELEVATED: OnceLock<bool> = OnceLock::new();
+
+/// Opt out of Windows 11 EcoQoS (Efficiency Mode) CPU throttling and background timer throttling
+/// so minimizing or hiding CrossLink's window never starves `WH_MOUSE_LL` or the 2ms input router.
+pub fn disable_background_power_throttling() {
+    unsafe {
+        let hproc = GetCurrentProcess();
+        let both = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        let ok = SetProcessInformation(
+            hproc,
+            ProcessPowerThrottling,
+            (&both as *const PROCESS_POWER_THROTTLING_STATE) as *const c_void,
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        if ok == 0 {
+            // Older Windows 10 builds reject `IGNORE_TIMER_RESOLUTION`; fall back to execution speed only.
+            let speed_only = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: 0,
+            };
+            let _ = SetProcessInformation(
+                hproc,
+                ProcessPowerThrottling,
+                (&speed_only as *const PROCESS_POWER_THROTTLING_STATE) as *const c_void,
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+}
+
+fn is_current_process_elevated() -> bool {
+    *CURRENT_PROCESS_ELEVATED.get_or_init(|| unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION) as *mut c_void,
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    })
+}
+
+/// Detect whether the currently active foreground window belongs to a higher-privilege
+/// (Administrator) process while CrossLink itself is running non-elevated (UIPI blocks hooks).
+fn is_foreground_window_elevated_blocked() -> bool {
+    if is_current_process_elevated() {
+        return false;
+    }
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return false;
+        }
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hproc.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut token: HANDLE = null_mut();
+        let tok_ok = OpenProcessToken(hproc, TOKEN_QUERY, &mut token);
+        if tok_ok == 0 || token.is_null() {
+            let err = GetLastError();
+            CloseHandle(hproc);
+            return err == ERROR_ACCESS_DENIED;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let info_ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION) as *mut c_void,
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        CloseHandle(hproc);
+        info_ok != 0 && elev.TokenIsElevated != 0
+    }
+}
 
 const EDGE_BIT_LEFT: u8 = 1 << 0;
 const EDGE_BIT_RIGHT: u8 = 1 << 1;
@@ -288,15 +404,19 @@ pub fn get_screen_info() -> ScreenInfo {
 }
 
 pub fn check_diagnostics() -> PlatformDiagnostics {
+    let mut warnings = Vec::new();
+    if !is_current_process_elevated() {
+        warnings.push(
+            "提示：当前未以管理员身份运行。当管理员权限窗口（如任务管理器、管理员终端/IDE）位于前台或最小化后切到管理员窗口时，Windows UIPI 会拦截全局跨屏与输入；如需全程可用，请以管理员身份运行 CrossLink。"
+                .to_string(),
+        );
+    }
     PlatformDiagnostics {
         os: OsKind::Windows,
         display_server: "Win32 Desktop".to_string(),
         capture_ready: true,
         inject_ready: true,
-        warnings: vec![
-            "提示：如需在被控端操作管理员权限窗口（如任务管理器、UAC），请以管理员身份运行 CrossLink。"
-                .to_string(),
-        ],
+        warnings,
     }
 }
 
@@ -631,6 +751,64 @@ pub fn is_left_button_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
 }
 
+/// Pure fullscreen-window classifier shared by `is_foreground_fullscreen` and unit tests.
+/// Distinguishes genuine exclusive/borderless fullscreen games, F11 video, and presentations from
+/// maximized custom-chrome desktop apps (Electron/Chrome/VSCode/WeChat), auto-hide taskbar apps,
+/// and desktop shell overlays exposed when CrossLink is minimized.
+fn classify_fullscreen_candidate(
+    quns: Option<QUERY_USER_NOTIFICATION_STATE>,
+    is_iconic: bool,
+    style: u32,
+    ex_style: u32,
+    class_name: &str,
+    win_rect: (i32, i32, i32, i32),
+    mon_rect: (i32, i32, i32, i32),
+) -> bool {
+    if is_iconic {
+        return false;
+    }
+    if let Some(qstate) = quns {
+        if qstate == QUNS_RUNNING_D3D_FULL_SCREEN {
+            return true;
+        }
+        // Windows Shell explicitly confirms normal desktop (no fullscreen/D3D/presentation active).
+        if qstate == QUNS_ACCEPTS_NOTIFICATIONS || qstate == QUNS_QUIET_TIME {
+            return false;
+        }
+    }
+    // Normal windows with title bars (even maximized with auto-hide taskbar) retain WS_CAPTION.
+    if (style & WS_CAPTION) == WS_CAPTION {
+        return false;
+    }
+    // Maximized resizable custom-chrome/frameless desktop apps (Electron, Chrome, WeChat, Qt, etc.)
+    // keep WS_MAXIMIZE + WS_THICKFRAME; true fullscreen games and F11 video strip both.
+    if (style & WS_MAXIMIZE) != 0 && (style & WS_THICKFRAME) != 0 {
+        return false;
+    }
+    // Floating tool/widget/desktop organizer windows are never fullscreen games.
+    if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+        return false;
+    }
+    if matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Shell_Desktop"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "TaskListThumbnailWnd"
+            | "Xaml_WindowedPopupClass"
+            | "CrossLinkEdgeDropCatcher"
+    ) {
+        return false;
+    }
+    let (wl, wt, wr, wb) = win_rect;
+    let (ml, mt, mr, mb) = mon_rect;
+    wl <= ml + 2 && wt <= mt + 2 && wr >= mr - 2 && wb >= mb - 2
+}
+
 /// Detect whether the foreground Windows window is a true borderless/exclusive fullscreen app
 /// (game, fullscreen video, PPT) while ignoring our own windows and normal maximized desktop apps.
 pub fn is_foreground_fullscreen() -> bool {
@@ -645,24 +823,24 @@ pub fn is_foreground_fullscreen() -> bool {
         if owner_pid == GetCurrentProcessId() {
             return false;
         }
-        // Normal maximized windows (even with auto-hide taskbar) retain WS_CAPTION; real fullscreen apps drop it.
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        if (style & WS_CAPTION) == WS_CAPTION {
+        let is_iconic = IsIconic(hwnd) != 0;
+        if is_iconic {
             return false;
         }
+        let mut qstate: QUERY_USER_NOTIFICATION_STATE = 0;
+        let quns = (SHQueryUserNotificationState(&mut qstate) == S_OK).then_some(qstate);
+        if quns == Some(QUNS_RUNNING_D3D_FULL_SCREEN) {
+            return true;
+        }
+        if matches!(quns, Some(QUNS_ACCEPTS_NOTIFICATIONS | QUNS_QUIET_TIME)) {
+            return false;
+        }
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         let mut cls_buf = [0u16; 128];
         let n = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
         let cls = String::from_utf16_lossy(&cls_buf[..n.max(0) as usize]);
-        if matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "CrossLinkEdgeDropCatcher"
-        ) {
-            return false;
-        }
 
         let mut rect: RECT = std::mem::zeroed();
         if GetWindowRect(hwnd, &mut rect) == 0 {
@@ -678,10 +856,15 @@ pub fn is_foreground_fullscreen() -> bool {
             return false;
         }
         let m = mi.rcMonitor;
-        rect.left <= m.left + 2
-            && rect.top <= m.top + 2
-            && rect.right >= m.right - 2
-            && rect.bottom >= m.bottom - 2
+        classify_fullscreen_candidate(
+            quns,
+            is_iconic,
+            style,
+            ex_style,
+            cls.as_str(),
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (m.left, m.top, m.right, m.bottom),
+        )
     }
 }
 
@@ -886,6 +1069,15 @@ fn send_synthetic_escape() {
 
 struct HookSharedState {
     captured: AtomicBool,
+    native_cursor_mode: AtomicBool,
+    clip_left: AtomicI32,
+    clip_top: AtomicI32,
+    clip_right: AtomicI32,
+    clip_bottom: AtomicI32,
+    native_cur_x: AtomicI32,
+    native_cur_y: AtomicI32,
+    edge_push_x: AtomicI32,
+    edge_push_y: AtomicI32,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
     return_x: AtomicI32,
@@ -893,6 +1085,14 @@ struct HookSharedState {
     capture_entered_ms: AtomicU64,
     raw_input_registered: AtomicBool,
     last_raw_input_ms: AtomicU64,
+    mouse_hook_handle: AtomicIsize,
+    kb_hook_handle: AtomicIsize,
+    last_mouse_hook_ms: AtomicU64,
+    wd_last_pos_x: AtomicI32,
+    wd_last_pos_y: AtomicI32,
+    wd_last_bounds_ms: AtomicU64,
+    wd_last_reinstall_ms: AtomicU64,
+    wd_last_uipi_notice_ms: AtomicU64,
     ctrl_down: AtomicBool,
     alt_down: AtomicBool,
     shift_down: AtomicBool,
@@ -925,6 +1125,15 @@ fn shared_hook_state() -> &'static Arc<HookSharedState> {
         let s = get_screen_info();
         Arc::new(HookSharedState {
             captured: AtomicBool::new(false),
+            native_cursor_mode: AtomicBool::new(false),
+            clip_left: AtomicI32::new(s.virtual_x),
+            clip_top: AtomicI32::new(s.virtual_y),
+            clip_right: AtomicI32::new(s.virtual_x + s.virtual_width.max(1)),
+            clip_bottom: AtomicI32::new(s.virtual_y + s.virtual_height.max(1)),
+            native_cur_x: AtomicI32::new(500),
+            native_cur_y: AtomicI32::new(500),
+            edge_push_x: AtomicI32::new(0),
+            edge_push_y: AtomicI32::new(0),
             anchor_x: AtomicI32::new(500),
             anchor_y: AtomicI32::new(500),
             return_x: AtomicI32::new(500),
@@ -932,6 +1141,14 @@ fn shared_hook_state() -> &'static Arc<HookSharedState> {
             capture_entered_ms: AtomicU64::new(0),
             raw_input_registered: AtomicBool::new(false),
             last_raw_input_ms: AtomicU64::new(0),
+            mouse_hook_handle: AtomicIsize::new(0),
+            kb_hook_handle: AtomicIsize::new(0),
+            last_mouse_hook_ms: AtomicU64::new(0),
+            wd_last_pos_x: AtomicI32::new(i32::MIN),
+            wd_last_pos_y: AtomicI32::new(i32::MIN),
+            wd_last_bounds_ms: AtomicU64::new(0),
+            wd_last_reinstall_ms: AtomicU64::new(0),
+            wd_last_uipi_notice_ms: AtomicU64::new(0),
             ctrl_down: AtomicBool::new(false),
             alt_down: AtomicBool::new(false),
             shift_down: AtomicBool::new(false),
@@ -1255,10 +1472,57 @@ unsafe extern "system" fn catcher_wnd_proc(
                         let dx = mouse.lLastX;
                         let dy = mouse.lLastY;
                         if dx != 0 || dy != 0 {
-                            emit_event(CapturedEvent::RemoteInput(InputEvent::MouseMoveRel {
-                                dx,
-                                dy,
-                            }));
+                            if state.native_cursor_mode.load(Ordering::Acquire) {
+                                // In native hardware-cursor mode, `WM_MOUSEMOVE` provides the OS-accelerated
+                                // absolute position; Raw Input is only used to detect outward boundary push
+                                // when `ClipCursor` clamps the hardware cursor at the content rect edge.
+                                let l = state.clip_left.load(Ordering::Relaxed);
+                                let t = state.clip_top.load(Ordering::Relaxed);
+                                let r = state.clip_right.load(Ordering::Relaxed);
+                                let b = state.clip_bottom.load(Ordering::Relaxed);
+                                let cx = state.native_cur_x.load(Ordering::Relaxed);
+                                let cy = state.native_cur_y.load(Ordering::Relaxed);
+                                let mut pushed = false;
+                                let push_x = if (cx <= l + 1 && dx < 0) || (cx >= r - 2 && dx > 0) {
+                                    pushed = true;
+                                    let prev = state.edge_push_x.load(Ordering::Relaxed);
+                                    let next = if (prev > 0 && dx < 0) || (prev < 0 && dx > 0) {
+                                        dx
+                                    } else {
+                                        (prev + dx).clamp(-2000, 2000)
+                                    };
+                                    state.edge_push_x.store(next, Ordering::Relaxed);
+                                    next
+                                } else {
+                                    state.edge_push_x.load(Ordering::Relaxed)
+                                };
+                                let push_y = if (cy <= t + 1 && dy < 0) || (cy >= b - 2 && dy > 0) {
+                                    pushed = true;
+                                    let prev = state.edge_push_y.load(Ordering::Relaxed);
+                                    let next = if (prev > 0 && dy < 0) || (prev < 0 && dy > 0) {
+                                        dy
+                                    } else {
+                                        (prev + dy).clamp(-2000, 2000)
+                                    };
+                                    state.edge_push_y.store(next, Ordering::Relaxed);
+                                    next
+                                } else {
+                                    state.edge_push_y.load(Ordering::Relaxed)
+                                };
+                                if pushed {
+                                    emit_event(CapturedEvent::HeadlessNativeMove {
+                                        x: cx,
+                                        y: cy,
+                                        push_x,
+                                        push_y,
+                                    });
+                                }
+                            } else {
+                                emit_event(CapturedEvent::RemoteInput(InputEvent::MouseMoveRel {
+                                    dx,
+                                    dy,
+                                }));
+                            }
                         }
                     }
                 }
@@ -1277,10 +1541,35 @@ unsafe extern "system" fn catcher_wnd_proc(
         WM_APP_EXIT_WARP => {
             let state = shared_hook_state();
             if !state.captured.load(Ordering::Acquire) {
+                ClipCursor(null());
                 let rx = state.return_x.load(Ordering::Relaxed);
                 let ry = state.return_y.load(Ordering::Relaxed);
                 SetCursorPos(rx, ry);
             }
+            0
+        }
+        WM_APP_CLIP_CURSOR => {
+            let state = shared_hook_state();
+            if state.captured.load(Ordering::Acquire)
+                && state.native_cursor_mode.load(Ordering::Acquire)
+            {
+                let rect = RECT {
+                    left: state.clip_left.load(Ordering::Relaxed),
+                    top: state.clip_top.load(Ordering::Relaxed),
+                    right: state.clip_right.load(Ordering::Relaxed),
+                    bottom: state.clip_bottom.load(Ordering::Relaxed),
+                };
+                ClipCursor(&rect);
+                if w_param != 0 {
+                    let ax = state.anchor_x.load(Ordering::Relaxed);
+                    let ay = state.anchor_y.load(Ordering::Relaxed);
+                    SetCursorPos(ax, ay);
+                }
+            }
+            0
+        }
+        WM_APP_UNCLIP_CURSOR => {
+            ClipCursor(null());
             0
         }
         WM_APP_SHOW_CATCHER => {
@@ -1345,8 +1634,110 @@ unsafe extern "system" fn catcher_wnd_proc(
             ShowWindow(hwnd, SW_HIDE);
             0
         }
+        WM_DISPLAYCHANGE => {
+            let state = shared_hook_state();
+            refresh_hook_screen_bounds(state);
+            emit_event(CapturedEvent::ScreenChanged);
+            0
+        }
+        WM_TIMER if w_param == HOST_WATCHDOG_TIMER_ID => {
+            let state = shared_hook_state();
+            if state.captured.load(Ordering::Acquire) {
+                return 0;
+            }
+            let now = now_ms();
+            if now.saturating_sub(state.wd_last_bounds_ms.load(Ordering::Relaxed)) >= 3_000 {
+                state.wd_last_bounds_ms.store(now, Ordering::Relaxed);
+                refresh_hook_screen_bounds(state);
+            }
+            let phys_left = is_left_button_down();
+            if !phys_left && state.local_left_down.swap(false, Ordering::AcqRel) {
+                state.drag_catch_suppressed.store(false, Ordering::Release);
+                post_hide_catcher(state);
+            }
+
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                let prev_x = state.wd_last_pos_x.swap(pt.x, Ordering::Relaxed);
+                let prev_y = state.wd_last_pos_y.swap(pt.y, Ordering::Relaxed);
+                let moved = prev_x != i32::MIN && (pt.x != prev_x || pt.y != prev_y);
+                let hook_silent_ms =
+                    now.saturating_sub(state.last_mouse_hook_ms.load(Ordering::Relaxed));
+
+                if moved && hook_silent_ms >= 400 {
+                    if is_foreground_window_elevated_blocked() {
+                        if !phys_left && detect_near_connected_edge(state, pt.x, pt.y, 2).is_some()
+                        {
+                            let last_notice =
+                                state.wd_last_uipi_notice_ms.load(Ordering::Relaxed);
+                            if now.saturating_sub(last_notice) >= 12_000 {
+                                state.wd_last_uipi_notice_ms.store(now, Ordering::Relaxed);
+                                emit_event(CapturedEvent::ElevatedForegroundBlocked);
+                            }
+                        }
+                    } else {
+                        let last_re = state.wd_last_reinstall_ms.load(Ordering::Relaxed);
+                        if now.saturating_sub(last_re) >= 2_000 {
+                            state.wd_last_reinstall_ms.store(now, Ordering::Relaxed);
+                            reinstall_low_level_hooks(state);
+                        }
+                        if !phys_left {
+                            emit_event(CapturedEvent::LocalMouseMove { x: pt.x, y: pt.y });
+                        }
+                    }
+                } else if !phys_left
+                    && hook_silent_ms >= 25
+                    && detect_near_connected_edge(state, pt.x, pt.y, 2).is_some()
+                {
+                    if is_foreground_window_elevated_blocked() {
+                        let last_notice = state.wd_last_uipi_notice_ms.load(Ordering::Relaxed);
+                        if now.saturating_sub(last_notice) >= 12_000 {
+                            state.wd_last_uipi_notice_ms.store(now, Ordering::Relaxed);
+                            emit_event(CapturedEvent::ElevatedForegroundBlocked);
+                        }
+                    } else {
+                        emit_event(CapturedEvent::LocalMouseMove { x: pt.x, y: pt.y });
+                    }
+                }
+            }
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, w_param, l_param),
     }
+}
+
+unsafe fn reinstall_low_level_hooks(state: &HookSharedState) {
+    let hmod = GetModuleHandleW(null());
+    let old_m = state.mouse_hook_handle.swap(0, Ordering::AcqRel) as HHOOK;
+    if !old_m.is_null() {
+        UnhookWindowsHookEx(old_m);
+    }
+    let old_k = state.kb_hook_handle.swap(0, Ordering::AcqRel) as HHOOK;
+    if !old_k.is_null() {
+        UnhookWindowsHookEx(old_k);
+    }
+    let new_m = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
+    let new_k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0);
+    if !new_m.is_null() {
+        state
+            .mouse_hook_handle
+            .store(new_m as isize, Ordering::Release);
+    }
+    if !new_k.is_null() {
+        state.kb_hook_handle.store(new_k as isize, Ordering::Release);
+    }
+    state.last_mouse_hook_ms.store(now_ms(), Ordering::Relaxed);
+    tracing::warn!(
+        target: "crosslink_audit",
+        event = "input.hooks_reinstalled",
+        mouse_ok = !new_m.is_null(),
+        kb_ok = !new_k.is_null()
+    );
+    warn!(
+        "Win32 low-level hooks reinstalled by watchdog (mouse_ok={}, kb_ok={})",
+        !new_m.is_null(),
+        !new_k.is_null()
+    );
 }
 
 unsafe fn create_edge_catcher_window(
@@ -1442,6 +1833,7 @@ unsafe extern "system" fn low_level_mouse_proc(
         }
 
         let state = shared_hook_state();
+        state.last_mouse_hook_ms.store(now_ms(), Ordering::Relaxed);
         let captured = state.captured.load(Ordering::Acquire);
         let msg = w_param as u32;
 
@@ -1463,7 +1855,16 @@ unsafe extern "system" fn low_level_mouse_proc(
                     }
                 }
                 WM_MOUSEMOVE => {
-                    if state.local_left_down.load(Ordering::Acquire) {
+                    let mut holding_left = state.local_left_down.load(Ordering::Acquire);
+                    // Self-heal immediately if `WM_LBUTTONUP` was missed across a minimize /
+                    // elevated-window / UAC transition so `LocalMouseMove` never stalls.
+                    if holding_left && !is_left_button_down() {
+                        state.local_left_down.store(false, Ordering::Release);
+                        state.drag_catch_suppressed.store(false, Ordering::Release);
+                        post_hide_catcher(state);
+                        holding_left = false;
+                    }
+                    if holding_left {
                         if !state.drag_catch_suppressed.load(Ordering::Acquire) {
                             if let Some(edge_idx) =
                                 detect_near_connected_edge(state, info.pt.x, info.pt.y, 18)
@@ -1506,12 +1907,80 @@ unsafe extern "system" fn low_level_mouse_proc(
             return CallNextHookEx(null_mut(), n_code, w_param, l_param);
         }
 
-        // Captured remote mode: swallow local cursor movement (`return 1`).
-        // Relative deltas come primarily from hardware Raw Input (`WM_INPUT`), which has zero
-        // anchor drift and zero edge clamping; if a virtual/stylus pointer bypasses Raw Input,
-        // fall back cleanly to `info.pt - live GetCursorPos` (never a stale anchor!).
+        // Captured remote mode:
+        // - In headless native-cursor mode, pass `WM_MOUSEMOVE` straight through to Windows so the
+        //   OS hardware cursor moves at 0ms latency with native acceleration & refresh rate, while
+        //   all clicks, wheels, and keyboard events remain globally swallowed and forwarded.
+        // - In standard multi-monitor remote mode, swallow `WM_MOUSEMOVE` (`return 1`) and stream
+        //   relative Raw Input deltas (`WM_INPUT`).
         match msg {
             WM_MOUSEMOVE => {
+                if state.native_cursor_mode.load(Ordering::Acquire) {
+                    let l = state.clip_left.load(Ordering::Relaxed);
+                    let t = state.clip_top.load(Ordering::Relaxed);
+                    let r = state.clip_right.load(Ordering::Relaxed).max(l + 2);
+                    let b = state.clip_bottom.load(Ordering::Relaxed).max(t + 2);
+                    let cx = info.pt.x.clamp(l, r - 1);
+                    let cy = info.pt.y.clamp(t, b - 1);
+                    state.native_cur_x.store(cx, Ordering::Relaxed);
+                    state.native_cur_y.store(cy, Ordering::Relaxed);
+
+                    let ov_x = if info.pt.x < l {
+                        info.pt.x - l
+                    } else if info.pt.x > r - 1 {
+                        info.pt.x - (r - 1)
+                    } else {
+                        0
+                    };
+                    let ov_y = if info.pt.y < t {
+                        info.pt.y - t
+                    } else if info.pt.y > b - 1 {
+                        info.pt.y - (b - 1)
+                    } else {
+                        0
+                    };
+
+                    let push_x = if cx > l + 2 && cx < r - 3 {
+                        state.edge_push_x.store(0, Ordering::Relaxed);
+                        0
+                    } else if ov_x != 0 {
+                        let prev = state.edge_push_x.load(Ordering::Relaxed);
+                        let next = if (prev > 0 && ov_x < 0) || (prev < 0 && ov_x > 0) {
+                            ov_x
+                        } else {
+                            (prev + ov_x).clamp(-2000, 2000)
+                        };
+                        state.edge_push_x.store(next, Ordering::Relaxed);
+                        next
+                    } else {
+                        state.edge_push_x.load(Ordering::Relaxed)
+                    };
+
+                    let push_y = if cy > t + 2 && cy < b - 3 {
+                        state.edge_push_y.store(0, Ordering::Relaxed);
+                        0
+                    } else if ov_y != 0 {
+                        let prev = state.edge_push_y.load(Ordering::Relaxed);
+                        let next = if (prev > 0 && ov_y < 0) || (prev < 0 && ov_y > 0) {
+                            ov_y
+                        } else {
+                            (prev + ov_y).clamp(-2000, 2000)
+                        };
+                        state.edge_push_y.store(next, Ordering::Relaxed);
+                        next
+                    } else {
+                        state.edge_push_y.load(Ordering::Relaxed)
+                    };
+
+                    emit_event(CapturedEvent::HeadlessNativeMove {
+                        x: cx,
+                        y: cy,
+                        push_x,
+                        push_y,
+                    });
+                    return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+                }
+
                 let raw_active = state.raw_input_registered.load(Ordering::Acquire)
                     && now_ms().saturating_sub(state.last_raw_input_ms.load(Ordering::Relaxed))
                         < 120;
@@ -1684,7 +2153,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
             match code {
                 KeyCode::Escape => {
                     if state.captured.swap(false, Ordering::AcqRel) {
+                        state.native_cursor_mode.store(false, Ordering::SeqCst);
+                        state.edge_push_x.store(0, Ordering::Relaxed);
+                        state.edge_push_y.store(0, Ordering::Relaxed);
                         state.remote_file_dragging.store(false, Ordering::Release);
+                        ClipCursor(null());
                         emit_event(CapturedEvent::EmergencyRelease);
                         return 1;
                     }
@@ -1728,6 +2201,9 @@ impl InputCaptureHandle for WindowsCaptureHandle {
     fn enter_remote_mode(&self, anchor_x: i32, anchor_y: i32) {
         let state = shared_hook_state();
         post_hide_catcher(state);
+        state.native_cursor_mode.store(false, Ordering::SeqCst);
+        state.edge_push_x.store(0, Ordering::Relaxed);
+        state.edge_push_y.store(0, Ordering::Relaxed);
         state.anchor_x.store(anchor_x, Ordering::Relaxed);
         state.anchor_y.store(anchor_y, Ordering::Relaxed);
         state.capture_entered_ms.store(now_ms(), Ordering::Relaxed);
@@ -1735,10 +2211,85 @@ impl InputCaptureHandle for WindowsCaptureHandle {
         // can race and pull the physical cursor back to the screen edge!
         state.captured.store(true, Ordering::SeqCst);
         unsafe {
+            ClipCursor(null());
             SetCursorPos(anchor_x, anchor_y);
             let raw = state.catcher_hwnd.load(Ordering::Acquire);
             if raw != 0 {
+                PostMessageW(raw as HWND, WM_APP_UNCLIP_CURSOR, 0, 0);
                 PostMessageW(raw as HWND, WM_APP_WARP_ANCHOR, 0, 0);
+            }
+        }
+    }
+
+    fn enter_headless_native_cursor(
+        &self,
+        entry_x: i32,
+        entry_y: i32,
+        clip_rect: (i32, i32, i32, i32),
+    ) -> bool {
+        let (l, t, r, b) = clip_rect;
+        if r <= l + 1 || b <= t + 1 {
+            return false;
+        }
+        let ex = entry_x.clamp(l, r - 1);
+        let ey = entry_y.clamp(t, b - 1);
+        let state = shared_hook_state();
+        post_hide_catcher(state);
+        state.clip_left.store(l, Ordering::Relaxed);
+        state.clip_top.store(t, Ordering::Relaxed);
+        state.clip_right.store(r, Ordering::Relaxed);
+        state.clip_bottom.store(b, Ordering::Relaxed);
+        state.anchor_x.store(ex, Ordering::Relaxed);
+        state.anchor_y.store(ey, Ordering::Relaxed);
+        state.native_cur_x.store(ex, Ordering::Relaxed);
+        state.native_cur_y.store(ey, Ordering::Relaxed);
+        state.edge_push_x.store(0, Ordering::Relaxed);
+        state.edge_push_y.store(0, Ordering::Relaxed);
+        state.capture_entered_ms.store(now_ms(), Ordering::Relaxed);
+        state.native_cursor_mode.store(true, Ordering::SeqCst);
+        state.captured.store(true, Ordering::SeqCst);
+        unsafe {
+            let rect = RECT {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            };
+            ClipCursor(&rect);
+            SetCursorPos(ex, ey);
+            let raw = state.catcher_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                PostMessageW(raw as HWND, WM_APP_CLIP_CURSOR, 1, 0);
+            }
+        }
+        true
+    }
+
+    fn update_headless_clip_rect(&self, clip_rect: (i32, i32, i32, i32)) {
+        let (l, t, r, b) = clip_rect;
+        if r <= l + 1 || b <= t + 1 {
+            return;
+        }
+        let state = shared_hook_state();
+        state.clip_left.store(l, Ordering::Relaxed);
+        state.clip_top.store(t, Ordering::Relaxed);
+        state.clip_right.store(r, Ordering::Relaxed);
+        state.clip_bottom.store(b, Ordering::Relaxed);
+        if state.captured.load(Ordering::Acquire)
+            && state.native_cursor_mode.load(Ordering::Acquire)
+        {
+            unsafe {
+                let rect = RECT {
+                    left: l,
+                    top: t,
+                    right: r,
+                    bottom: b,
+                };
+                ClipCursor(&rect);
+                let raw = state.catcher_hwnd.load(Ordering::Acquire);
+                if raw != 0 {
+                    PostMessageW(raw as HWND, WM_APP_CLIP_CURSOR, 0, 0);
+                }
             }
         }
     }
@@ -1748,6 +2299,9 @@ impl InputCaptureHandle for WindowsCaptureHandle {
         let phys_left_down = is_left_button_down();
         state.return_x.store(return_x, Ordering::Relaxed);
         state.return_y.store(return_y, Ordering::Relaxed);
+        state.native_cursor_mode.store(false, Ordering::SeqCst);
+        state.edge_push_x.store(0, Ordering::Relaxed);
+        state.edge_push_y.store(0, Ordering::Relaxed);
         state.captured.store(false, Ordering::SeqCst);
         state.remote_file_dragging.store(false, Ordering::Release);
         // Preserve actual physical LButton state! When returning to Host while carrying a Pin or
@@ -1760,9 +2314,11 @@ impl InputCaptureHandle for WindowsCaptureHandle {
             .store(phys_left_down, Ordering::Release);
         post_hide_catcher(state);
         unsafe {
+            ClipCursor(null());
             SetCursorPos(return_x, return_y);
             let raw = state.catcher_hwnd.load(Ordering::Acquire);
             if raw != 0 {
+                PostMessageW(raw as HWND, WM_APP_UNCLIP_CURSOR, 0, 0);
                 PostMessageW(raw as HWND, WM_APP_EXIT_WARP, 0, 0);
             }
         }
@@ -1820,7 +2376,13 @@ impl InputCaptureHandle for WindowsCaptureHandle {
             return;
         }
         let state = shared_hook_state();
+        state.native_cursor_mode.store(false, Ordering::SeqCst);
+        state.edge_push_x.store(0, Ordering::Relaxed);
+        state.edge_push_y.store(0, Ordering::Relaxed);
         state.captured.store(false, Ordering::Release);
+        unsafe {
+            ClipCursor(null());
+        }
         state.remote_file_dragging.store(false, Ordering::Release);
         state.local_left_down.store(false, Ordering::Release);
         state.connected_edges_mask.store(0, Ordering::Relaxed);
@@ -1842,10 +2404,26 @@ impl Drop for WindowsCaptureHandle {
 }
 
 pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<CapturedEvent>), InputError> {
+    disable_background_power_throttling();
     let (tx, rx) = mpsc::sync_channel::<CapturedEvent>(4096);
     {
         let state = shared_hook_state();
+        let now = now_ms();
         state.captured.store(false, Ordering::Release);
+        state.native_cursor_mode.store(false, Ordering::Release);
+        state.edge_push_x.store(0, Ordering::Relaxed);
+        state.edge_push_y.store(0, Ordering::Relaxed);
+        unsafe {
+            ClipCursor(null());
+        }
+        state.mouse_hook_handle.store(0, Ordering::Release);
+        state.kb_hook_handle.store(0, Ordering::Release);
+        state.last_mouse_hook_ms.store(now, Ordering::Relaxed);
+        state.wd_last_pos_x.store(i32::MIN, Ordering::Relaxed);
+        state.wd_last_pos_y.store(i32::MIN, Ordering::Relaxed);
+        state.wd_last_bounds_ms.store(now, Ordering::Relaxed);
+        state.wd_last_reinstall_ms.store(0, Ordering::Relaxed);
+        state.wd_last_uipi_notice_ms.store(0, Ordering::Relaxed);
         state.ctrl_down.store(false, Ordering::Relaxed);
         state.alt_down.store(false, Ordering::Relaxed);
         state.shift_down.store(false, Ordering::Relaxed);
@@ -1864,6 +2442,9 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
     thread::Builder::new()
         .name("crosslink-win32-hooks".to_string())
         .spawn(move || unsafe {
+            // Keep the Win32 low-level hook pump at high scheduling priority so Windows 11
+            // background throttling never starves `WH_MOUSE_LL` past `LowLevelHooksTimeout`.
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             let tid = GetCurrentThreadId();
             thread_id_clone.store(tid, Ordering::Release);
 
@@ -1919,7 +2500,18 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 return;
             }
 
-            debug!("Win32 low-level hooks, Raw Input (WM_INPUT) & OLE edge catcher active (tid={tid})");
+            {
+                let st = shared_hook_state();
+                st.mouse_hook_handle
+                    .store(mouse_hook as isize, Ordering::Release);
+                st.kb_hook_handle.store(kb_hook as isize, Ordering::Release);
+                st.last_mouse_hook_ms.store(now_ms(), Ordering::Relaxed);
+            }
+            if let Some((hwnd, _)) = catcher {
+                SetTimer(hwnd, HOST_WATCHDOG_TIMER_ID, 40, None);
+            }
+
+            debug!("Win32 low-level hooks, Raw Input (WM_INPUT), watchdog & OLE edge catcher active (tid={tid})");
             let _ = ready_tx.send(Ok(()));
 
             let mut msg = std::mem::zeroed();
@@ -1928,9 +2520,19 @@ pub fn start_capture() -> Result<(Box<dyn InputCaptureHandle>, Receiver<Captured
                 DispatchMessageW(&msg);
             }
 
-            UnhookWindowsHookEx(mouse_hook);
-            UnhookWindowsHookEx(kb_hook);
+            {
+                let st = shared_hook_state();
+                let mh = st.mouse_hook_handle.swap(0, Ordering::AcqRel) as HHOOK;
+                if !mh.is_null() {
+                    UnhookWindowsHookEx(mh);
+                }
+                let kh = st.kb_hook_handle.swap(0, Ordering::AcqRel) as HHOOK;
+                if !kh.is_null() {
+                    UnhookWindowsHookEx(kh);
+                }
+            }
             if let Some((hwnd, target)) = catcher {
+                KillTimer(hwnd, HOST_WATCHDOG_TIMER_ID);
                 shared_hook_state().catcher_hwnd.store(0, Ordering::Release);
                 shared_hook_state()
                     .raw_input_registered
@@ -2964,5 +3566,87 @@ mod tests {
         }
         // Exercise COM IShellWindows enumeration cleanly even when no CabinetWClass is in this desktop.
         let _ = resolve_explorer_window_dir(null_mut());
+    }
+
+    #[test]
+    fn fullscreen_classifier_ignores_maximized_frameless_and_shell_windows() {
+        let mon = (0, 0, 1920, 1080);
+        // Exclusive D3D game -> always fullscreen
+        assert!(classify_fullscreen_candidate(
+            Some(QUNS_RUNNING_D3D_FULL_SCREEN),
+            false,
+            WS_POPUP,
+            0,
+            "GameWnd",
+            mon,
+            mon
+        ));
+        // Borderless fullscreen game / Chrome F11 (QUNS_BUSY, WS_POPUP without caption/thickframe/maximize)
+        assert!(classify_fullscreen_candidate(
+            Some(2), // QUNS_BUSY
+            false,
+            WS_POPUP,
+            0,
+            "Chrome_WidgetWin_1",
+            mon,
+            mon
+        ));
+        // Normal desktop (QUNS_ACCEPTS_NOTIFICATIONS) -> never fullscreen even if frameless & monitor-sized
+        assert!(!classify_fullscreen_candidate(
+            Some(QUNS_ACCEPTS_NOTIFICATIONS),
+            false,
+            WS_POPUP,
+            0,
+            "DesktopOrganizer",
+            mon,
+            mon
+        ));
+        // Maximized custom-chrome frameless app with auto-hide taskbar (WS_MAXIMIZE | WS_THICKFRAME) -> NOT fullscreen
+        assert!(!classify_fullscreen_candidate(
+            Some(2), // QUNS_BUSY
+            false,
+            WS_MAXIMIZE | WS_THICKFRAME,
+            0,
+            "Chrome_WidgetWin_1",
+            (-8, -8, 1928, 1088),
+            mon
+        ));
+        // Desktop tool / widget overlay (WS_EX_TOOLWINDOW) -> NOT fullscreen
+        assert!(!classify_fullscreen_candidate(
+            Some(2),
+            false,
+            WS_POPUP,
+            WS_EX_TOOLWINDOW,
+            "WallpaperOverlay",
+            mon,
+            mon
+        ));
+        // Minimized / iconic foreground window -> NOT fullscreen
+        assert!(!classify_fullscreen_candidate(
+            Some(QUNS_RUNNING_D3D_FULL_SCREEN),
+            true,
+            WS_POPUP,
+            0,
+            "GameWnd",
+            mon,
+            mon
+        ));
+        // Shell / desktop class -> NOT fullscreen
+        assert!(!classify_fullscreen_candidate(
+            Some(2),
+            false,
+            WS_POPUP,
+            0,
+            "Shell_Desktop",
+            mon,
+            mon
+        ));
+    }
+
+    #[test]
+    fn background_power_throttling_opt_out_and_elevation_probe_do_not_panic() {
+        disable_background_power_throttling();
+        let _ = is_current_process_elevated();
+        let _ = is_foreground_window_elevated_blocked();
     }
 }

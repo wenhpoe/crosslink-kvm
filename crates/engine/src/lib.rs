@@ -2,9 +2,9 @@ pub mod audit;
 pub mod config;
 mod desktop;
 mod viewer;
-pub use viewer::{ViewFrame, ViewerPacket, ViewerPacketKind};
+pub use viewer::{DesktopCursorUpdate, ViewFrame, ViewerPacket, ViewerPacketKind};
 use config::DisplayMode;
-use crosslink_protocol::{DesktopStatus, DesktopStreamConfig};
+use crosslink_protocol::{DesktopCursorShape, DesktopStatus, DesktopStreamConfig};
 mod permissions;
 mod session;
 #[cfg(test)]
@@ -67,6 +67,8 @@ use uuid::Uuid;
 
 const CLIPBOARD_IMAGE_BULK_THRESHOLD: usize = 64 * 1024;
 const MOUSE_COALESCE_WINDOW: Duration = Duration::from_millis(4);
+const HEADLESS_NATIVE_COALESCE_WINDOW: Duration = Duration::from_millis(2);
+const HEADLESS_NATIVE_EXIT_PUSH_PX: i32 = 16;
 
 #[inline]
 fn screen_norm_coords(screen: &ScreenInfo, x: i32, y: i32) -> (f32, f32) {
@@ -76,6 +78,108 @@ fn screen_norm_coords(screen: &ScreenInfo, x: i32, y: i32) -> (f32, f32) {
         ((x - screen.virtual_x) as f32 / max_dx).clamp(0.0, 1.0),
         ((y - screen.virtual_y) as f32 / max_dy).clamp(0.0, 1.0),
     )
+}
+
+/// Compute the exact physical desktop rectangle `(left, top, right, bottom)` where the remote
+/// workstation frame is rendered inside the Host's primary fullscreen headless viewer window
+/// (`object-fit: contain`), matching `DesktopWindow.tsx::computeContentRect`.
+fn compute_headless_content_rect(
+    host_screen: &ScreenInfo,
+    remote_screen: &ScreenInfo,
+) -> (i32, i32, i32, i32) {
+    let (mx, my, mw, mh) = host_screen
+        .monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .map(|m| (m.x, m.y, m.width.max(2), m.height.max(2)))
+        .unwrap_or((
+            host_screen.virtual_x,
+            host_screen.virtual_y,
+            host_screen.virtual_width.max(2),
+            host_screen.virtual_height.max(2),
+        ));
+    let fw = remote_screen.virtual_width.max(2) as f64;
+    let fh = remote_screen.virtual_height.max(2) as f64;
+    let vw = mw as f64;
+    let vh = mh as f64;
+    let scale = (vw / fw).min(vh / fh);
+    let rw = (fw * scale).round().clamp(2.0, vw) as i32;
+    let rh = (fh * scale).round().clamp(2.0, vh) as i32;
+    let ox = mx + ((mw - rw) / 2).max(0);
+    let oy = my + ((mh - rh) / 2).max(0);
+    (ox, oy, ox + rw, oy + rh)
+}
+
+/// Compute initial physical cursor entry point inside `content_rect` inset slightly from the
+/// entry border so the hardware cursor is immediately visible and doesn't trip edge-push exit.
+fn headless_native_entry_coords(
+    rect: (i32, i32, i32, i32),
+    entry_edge: Edge,
+    normalized_pos: f32,
+) -> (i32, i32) {
+    let (l, t, r, b) = rect;
+    let w = (r - l).max(2);
+    let h = (b - t).max(2);
+    let inset_x = 6.min(w / 4);
+    let inset_y = 6.min(h / 4);
+    let pos = normalized_pos.clamp(0.02, 0.98);
+    match entry_edge {
+        Edge::Left => (l + inset_x, t + ((h - 1) as f32 * pos).round() as i32),
+        Edge::Right => (r - 1 - inset_x, t + ((h - 1) as f32 * pos).round() as i32),
+        Edge::Top => (l + ((w - 1) as f32 * pos).round() as i32, t + inset_y),
+        Edge::Bottom => (l + ((w - 1) as f32 * pos).round() as i32, b - 1 - inset_y),
+    }
+}
+
+#[inline]
+fn rect_norm_coords(rect: (i32, i32, i32, i32), x: i32, y: i32) -> (f32, f32) {
+    let (l, t, r, b) = rect;
+    let max_dx = (r - l - 1).max(1) as f32;
+    let max_dy = (b - t - 1).max(1) as f32;
+    (
+        ((x - l) as f32 / max_dx).clamp(0.0, 1.0),
+        ((y - t) as f32 / max_dy).clamp(0.0, 1.0),
+    )
+}
+
+#[inline]
+fn send_headless_abs(hr: &mut HotRemoteState, norm_x: f32, norm_y: f32) {
+    let nx = norm_x.clamp(0.0, 1.0);
+    let ny = norm_y.clamp(0.0, 1.0);
+    if hr.udp_mouse_abs_capable
+        && hr
+            .udp_peer
+            .as_ref()
+            .is_some_and(|u| u.send_mouse_abs(nx, ny))
+    {
+        hr.last_abs_sent_udp = Some((nx, ny));
+        return;
+    }
+    hr.last_abs_sent_udp = None;
+    if hr
+        .control_tx
+        .try_send(ControlMessage::Input(InputEvent::MouseMoveAbs {
+            norm_x: nx,
+            norm_y: ny,
+        }))
+        .is_err()
+    {
+        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+    }
+}
+
+/// Before sending a TCP click or scroll event, flush the latest UDP absolute position inline on
+/// TCP so a TCP click can never overtake a 0.5ms-in-flight UDP move and click the previous pixel.
+#[inline]
+fn flush_udp_abs_before_tcp_action(hr: &mut HotRemoteState) {
+    if let Some((norm_x, norm_y)) = hr.last_abs_sent_udp.take() {
+        let _ = hr
+            .control_tx
+            .try_send(ControlMessage::Input(InputEvent::MouseMoveAbs {
+                norm_x,
+                norm_y,
+            }));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -159,6 +263,7 @@ enum BulkSendJob {
 struct PeerHandle {
     desktop_status: DesktopStatus,
     desktop_capable: bool,
+    udp_mouse_abs_capable: bool,
     identity: DeviceIdentity,
     ip: String,
     mac_address: Option<String>,
@@ -246,6 +351,9 @@ struct HotRemoteState {
     profile: PeerProfile,
     control_tx: mpsc::Sender<ControlMessage>,
     udp_peer: Option<Arc<UdpPeerHandle>>,
+    udp_mouse_abs_capable: bool,
+    headless_native_rect: Option<(i32, i32, i32, i32)>,
+    last_abs_sent_udp: Option<(f32, f32)>,
     key_mode: CrossOsKeyMode,
 }
 
@@ -338,9 +446,12 @@ pub struct KvmEngine {
     viewer_session_notify: Arc<tokio::sync::Notify>,
     desktop_viewer_active: Arc<AtomicBool>,
     desktop_viewer_pending: Arc<AtomicBool>,
+    desktop_native_cursor: Arc<AtomicBool>,
     desktop_cursor_packed: AtomicU64,
     desktop_cursor_seq: AtomicU32,
     desktop_cursor_ms: AtomicU64,
+    desktop_cursor_shape: RwLock<DesktopCursorShape>,
+    desktop_cursor_shape_seq: AtomicU32,
     desktop_cursor_notify: Arc<tokio::sync::Notify>,
     desktop_viewer_caps: RwLock<DesktopStreamConfig>,
     desktop_caps_reported: AtomicBool,
@@ -463,9 +574,12 @@ impl KvmEngine {
             viewer_session_notify: Arc::new(tokio::sync::Notify::new()),
             desktop_viewer_active: Arc::new(AtomicBool::new(false)),
             desktop_viewer_pending: Arc::new(AtomicBool::new(false)),
+            desktop_native_cursor: Arc::new(AtomicBool::new(false)),
             desktop_cursor_packed: AtomicU64::new(u64::MAX),
             desktop_cursor_seq: AtomicU32::new(0),
             desktop_cursor_ms: AtomicU64::new(0),
+            desktop_cursor_shape: RwLock::new(DesktopCursorShape::Default),
+            desktop_cursor_shape_seq: AtomicU32::new(1),
             desktop_cursor_notify: Arc::new(tokio::sync::Notify::new()),
             desktop_viewer_caps: RwLock::new(default_viewer_caps),
             desktop_caps_reported: AtomicBool::new(false),
@@ -1234,6 +1348,7 @@ impl KvmEngine {
                 let mut last_switch_time = Instant::now() - Duration::from_secs(5);
                 let mut hot_remote: Option<HotRemoteState> = None;
                 let mut pending_mouse: Option<(i32, i32)> = None;
+                let mut pending_native_move: Option<(i32, i32, i32, i32)> = None;
                 let mut last_mouse_send = Instant::now() - Duration::from_secs(1);
 
                 loop {
@@ -1241,12 +1356,14 @@ impl KvmEngine {
                         break;
                     }
 
-                    // Adaptive 4ms (250Hz) micro-coalescer:
-                    // - First motion after >=4ms idle sends with 0.0ms added latency.
-                    // - 1000Hz gaming-mouse bursts coalesce into <=250 pkt/s to eliminate
-                    //   Wi-Fi 802.11 airtime contention and macOS WindowServer saturation.
-                    // - Any click/key/wheel/edge event flushes accumulated deltas immediately first.
-                    let wait = if pending_mouse.is_some() {
+                    // Adaptive micro-coalescer:
+                    // - Native hardware-cursor headless mode: 2ms (500Hz) latest-position coalescing
+                    //   with 0ms added latency on first motion (local hardware cursor is 0ms).
+                    // - Standard remote mode: 4ms (250Hz) delta coalescing to avoid Wi-Fi saturation.
+                    // - Any click/key/wheel/edge event flushes pending motion immediately first.
+                    let wait = if pending_native_move.is_some() {
+                        HEADLESS_NATIVE_COALESCE_WINDOW.saturating_sub(last_mouse_send.elapsed())
+                    } else if pending_mouse.is_some() {
                         MOUSE_COALESCE_WINDOW.saturating_sub(last_mouse_send.elapsed())
                     } else if engine_cap.desktop_viewer_pending.load(Ordering::Relaxed) {
                         Duration::from_millis(4)
@@ -1256,27 +1373,31 @@ impl KvmEngine {
                         Duration::from_millis(25)
                     };
 
-                    let incoming = if wait.is_zero() && pending_mouse.is_some() {
-                        None
-                    } else {
-                        match event_rx.recv_timeout(wait) {
-                            Ok(e) => Some(e),
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    };
+                    let incoming =
+                        if wait.is_zero() && (pending_mouse.is_some() || pending_native_move.is_some())
+                        {
+                            None
+                        } else {
+                            match event_rx.recv_timeout(wait) {
+                                Ok(e) => Some(e),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        };
 
                     if engine_cap.expire_view() {
                         let engine = engine_cap.clone();
                         rt_handle.spawn(async move { engine.emit_snapshot().await });
                         edge_dwell = None;
                         hot_remote = None;
+                        pending_native_move = None;
                         continue;
                     }
                     // Auto-complete edge dwell even when cursor stops moving right at the screen
                     // boundary (common on MacBook Trackpads with inertia stopping at the edge).
                     if incoming.is_none()
                         && pending_mouse.is_none()
+                        && pending_native_move.is_none()
                         && edge_dwell.is_some()
                         && !capture_arc.is_remote_captured()
                     {
@@ -1297,6 +1418,33 @@ impl KvmEngine {
 
                     let mut follow_up: Option<CapturedEvent> = None;
                     match incoming {
+                        Some(CapturedEvent::HeadlessNativeMove {
+                            mut x,
+                            mut y,
+                            mut push_x,
+                            mut push_y,
+                        }) => {
+                            while let Ok(next) = event_rx.try_recv() {
+                                match next {
+                                    CapturedEvent::HeadlessNativeMove {
+                                        x: nx,
+                                        y: ny,
+                                        push_x: npx,
+                                        push_y: npy,
+                                    } => {
+                                        x = nx;
+                                        y = ny;
+                                        push_x = npx;
+                                        push_y = npy;
+                                    }
+                                    other => {
+                                        follow_up = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            pending_native_move = Some((x, y, push_x, push_y));
+                        }
                         Some(CapturedEvent::RemoteInput(InputEvent::MouseMoveRel { dx, dy })) => {
                             let (acc_x, acc_y) = pending_mouse.unwrap_or((0, 0));
                             let mut tx = acc_x + dx;
@@ -1322,6 +1470,34 @@ impl KvmEngine {
                             follow_up = Some(other);
                         }
                         None => {}
+                    }
+
+                    if let Some((x, y, push_x, push_y)) = pending_native_move {
+                        let force_exit_check = push_x.abs() >= HEADLESS_NATIVE_EXIT_PUSH_PX
+                            || push_y.abs() >= HEADLESS_NATIVE_EXIT_PUSH_PX;
+                        if follow_up.is_some()
+                            || force_exit_check
+                            || last_mouse_send.elapsed() >= HEADLESS_NATIVE_COALESCE_WINDOW
+                        {
+                            pending_native_move = None;
+                            last_mouse_send = Instant::now();
+                            engine_cap.process_host_captured_event(
+                                CapturedEvent::HeadlessNativeMove {
+                                    x,
+                                    y,
+                                    push_x,
+                                    push_y,
+                                },
+                                &capture_arc,
+                                &mut edge_dwell,
+                                &mut edge_push_px,
+                                &mut last_local_pos,
+                                &mut last_fs_check,
+                                &mut last_switch_time,
+                                &mut hot_remote,
+                                &rt_handle,
+                            );
+                        }
                     }
 
                     if let Some((dx, dy)) = pending_mouse {
@@ -1431,6 +1607,7 @@ impl KvmEngine {
                             virtual_display_supported: false,
                             screen_streaming: false,
                             desktop_capable: conn.desktop_capable,
+                            udp_mouse_abs_capable: conn.desktop_v4_capable,
                             desktop_status: DesktopStatus::Unsupported,
                             inject_ready: (conn.peer_identity.os != OsKind::MacOS).then_some(true),
                             screen: conn.peer_screen.clone(),
@@ -1508,6 +1685,29 @@ impl KvmEngine {
                                     }
                                 }
                                 ControlMessage::Input(InputEvent::MouseMoveRel { dx, dy })
+                            }
+                            ControlMessage::Input(InputEvent::MouseMoveAbs {
+                                mut norm_x,
+                                mut norm_y,
+                            }) => {
+                                // Coalesce consecutive absolute moves so TCP never queues stale
+                                // pointer positions behind transient LAN/Wi-Fi jitter.
+                                while let Ok(next) = ctrl_rx.try_recv() {
+                                    match next {
+                                        ControlMessage::Input(InputEvent::MouseMoveAbs {
+                                            norm_x: nx,
+                                            norm_y: ny,
+                                        }) => {
+                                            norm_x = nx;
+                                            norm_y = ny;
+                                        }
+                                        other => {
+                                            pending = Some(other);
+                                            break;
+                                        }
+                                    }
+                                }
+                                ControlMessage::Input(InputEvent::MouseMoveAbs { norm_x, norm_y })
                             }
                             other => other,
                         };
@@ -2363,6 +2563,43 @@ impl KvmEngine {
     ) {
         tracing::trace!(target: "crosslink_count", input_captured = 1u64);
         match evt {
+            CapturedEvent::ScreenChanged => {
+                let fresh = get_screen_info();
+                let changed = {
+                    let mut g = self.inner.write();
+                    if g.local_screen != fresh {
+                        g.local_screen = fresh.clone();
+                        g.topology.update_host_screen(fresh);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.sync_connected_edges();
+                }
+            }
+            CapturedEvent::ElevatedForegroundBlocked => {
+                let active_local = {
+                    let g = self.inner.read();
+                    !g.paused
+                        && matches!(g.active_target, ActiveTarget::Local)
+                        && !g.peers.is_empty()
+                };
+                if active_local {
+                    self.push_log(
+                        "focus.uipi_blocked",
+                        "warn",
+                        "Windows 安全机制（UIPI）拦截：当前前台窗口以管理员权限运行，普通权限无法跨屏。请切换至普通窗口或以管理员身份运行 CrossLink。",
+                    );
+                    self.emit_overlay(OverlayEffectEvent::HandoffToast {
+                        from_device: "管理员窗口保护".to_string(),
+                        kind: "Windows UIPI 拦截".to_string(),
+                        preview: "前台应用为管理员权限，请以管理员身份运行 CrossLink 以全程跨屏"
+                            .to_string(),
+                    });
+                }
+            }
             CapturedEvent::HotkeyTriggered(hk) => {
                 tracing::info!(target: "crosslink_audit", event = "hotkey.trigger", action = ?hk);
                 let eng = self.clone();
@@ -2522,6 +2759,7 @@ impl KvmEngine {
                             let ctrl_tx = peer.control_tx.clone();
                             let bulk_tx = peer.bulk_tx.clone();
                             let udp_peer = peer.udp_peer.clone();
+                            let udp_abs = peer.udp_mouse_abs_capable;
                             let (cx, cy) =
                                 edge_entry_coords(&peer_screen, edge.opposite(), normalized_pos);
                             let key_mode = g.config.cross_os_key_mode;
@@ -2557,6 +2795,7 @@ impl KvmEngine {
                                 ctrl_tx,
                                 bulk_tx,
                                 udp_peer,
+                                udp_abs,
                                 host_screen,
                                 key_mode,
                                 profile,
@@ -2579,6 +2818,7 @@ impl KvmEngine {
                     ctrl_tx,
                     bulk_tx,
                     udp_peer,
+                    udp_abs,
                     host_screen,
                     key_mode,
                     profile,
@@ -2617,6 +2857,9 @@ impl KvmEngine {
                     profile,
                     control_tx: ctrl_tx.clone(),
                     udp_peer,
+                    udp_mouse_abs_capable: udp_abs,
+                    headless_native_rect: None,
+                    last_abs_sent_udp: None,
                     key_mode,
                 });
                 *edge_dwell = None;
@@ -2931,6 +3174,7 @@ impl KvmEngine {
                         let peer_os = peer.identity.os;
                         let tx = peer.control_tx.clone();
                         let udp_peer = peer.udp_peer.clone();
+                        let udp_abs = peer.udp_mouse_abs_capable;
                         let key_mode = g.config.cross_os_key_mode;
                         let profile = g.config.profile_for(&target_id, peer_os);
                         let (cx, cy) = edge_entry_coords(&peer_screen, edge.opposite(), norm_pos);
@@ -2953,6 +3197,7 @@ impl KvmEngine {
                             cy,
                             tx,
                             udp_peer,
+                            udp_abs,
                             key_mode,
                             profile,
                         ))
@@ -2983,7 +3228,10 @@ impl KvmEngine {
                     return;
                 };
 
-                tracing::info!(target: "crosslink_audit", event = "focus.switch", peer = audit::id(&target.0), edge = ?edge, mode = ?target.8);
+                tracing::info!(target: "crosslink_audit", event = "focus.switch", peer = audit::id(&target.0), edge = ?edge, mode = ?target.9);
+                let is_headless_active = self.desktop_viewer_active.load(Ordering::Acquire);
+                let native_rect_opt = is_headless_active
+                    .then(|| compute_headless_content_rect(&host_screen, &target.3));
                 let ver = self.hot_state_version.fetch_add(1, Ordering::AcqRel) + 1;
                 *hot_remote = Some(HotRemoteState {
                     version: ver,
@@ -2995,10 +3243,13 @@ impl KvmEngine {
                     cursor_y: target.5,
                     rem_x: 0.0,
                     rem_y: 0.0,
-                    profile: target.9,
+                    profile: target.10,
                     control_tx: target.6.clone(),
                     udp_peer: target.7,
-                    key_mode: target.8,
+                    udp_mouse_abs_capable: target.8,
+                    headless_native_rect: None,
+                    last_abs_sent_udp: None,
+                    key_mode: target.9,
                 });
 
                 *edge_dwell = None;
@@ -3008,6 +3259,8 @@ impl KvmEngine {
 
                 let anchor_x = host_screen.virtual_x + host_screen.virtual_width / 2;
                 let anchor_y = host_screen.virtual_y + host_screen.virtual_height / 2;
+                let mut activated_native_rect: Option<(i32, i32, i32, i32)> = None;
+                let mut native_entry_norm: Option<(f32, f32)> = None;
                 {
                     let mut g = self.inner.write();
                     if !matches!(&g.active_target, ActiveTarget::Remote { device_id, .. }
@@ -3025,12 +3278,42 @@ impl KvmEngine {
                         *hot_remote = None;
                         return;
                     }
-                    capture.enter_remote_mode(anchor_x, anchor_y);
+                    if let Some(rect) = native_rect_opt {
+                        let (ex, ey) = headless_native_entry_coords(rect, edge.opposite(), norm_pos);
+                        if capture.enter_headless_native_cursor(ex, ey, rect) {
+                            activated_native_rect = Some(rect);
+                            native_entry_norm = Some(rect_norm_coords(rect, ex, ey));
+                        } else {
+                            capture.enter_remote_mode(anchor_x, anchor_y);
+                        }
+                    } else {
+                        capture.enter_remote_mode(anchor_x, anchor_y);
+                    }
                 }
-                if let Some(hr) = hot_remote.as_ref() {
-                    let (norm_x, norm_y) =
-                        screen_norm_coords(&hr.screen, hr.cursor_x, hr.cursor_y);
-                    self.update_desktop_cursor(norm_x, norm_y);
+                if let (Some(rect), Some((nx, ny))) = (activated_native_rect, native_entry_norm) {
+                    self.desktop_native_cursor.store(true, Ordering::Release);
+                    self.update_desktop_cursor(nx, ny);
+                    self.desktop_cursor_notify.notify_waiters();
+                    if let Some(hr) = hot_remote.as_mut() {
+                        hr.headless_native_rect = Some(rect);
+                        hr.cursor_x = hr.screen.virtual_x
+                            + ((hr.screen.virtual_width - 1).max(1) as f32 * nx).round() as i32;
+                        hr.cursor_y = hr.screen.virtual_y
+                            + ((hr.screen.virtual_height - 1).max(1) as f32 * ny).round() as i32;
+                        let _ = hr.control_tx.try_send(ControlMessage::Input(
+                            InputEvent::MouseMoveAbs {
+                                norm_x: nx,
+                                norm_y: ny,
+                            },
+                        ));
+                    }
+                } else {
+                    self.desktop_native_cursor.store(false, Ordering::Release);
+                    if let Some(hr) = hot_remote.as_ref() {
+                        let (norm_x, norm_y) =
+                            screen_norm_coords(&hr.screen, hr.cursor_x, hr.cursor_y);
+                        self.update_desktop_cursor(norm_x, norm_y);
+                    }
                 }
                 self.emit_overlay(OverlayEffectEvent::EdgePortal {
                     edge,
@@ -3047,6 +3330,271 @@ impl KvmEngine {
                         eng.emit_snapshot().await;
                     }
                 });
+            }
+            CapturedEvent::HeadlessNativeMove {
+                x,
+                y,
+                push_x,
+                push_y,
+            } => {
+                if self.paused_atomic.load(Ordering::Relaxed)
+                    || !self.desktop_native_cursor.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                let want_exit = push_x.abs() >= HEADLESS_NATIVE_EXIT_PUSH_PX
+                    || push_y.abs() >= HEADLESS_NATIVE_EXIT_PUSH_PX;
+
+                // Fast zero-lock path for interior hardware cursor motion.
+                let cur_ver = self.hot_state_version.load(Ordering::Acquire);
+                if !want_exit {
+                    if let Some(hr) = hot_remote.as_mut() {
+                        if hr.version == cur_ver {
+                            if let Some(rect) = hr.headless_native_rect {
+                                let (norm_x, norm_y) = rect_norm_coords(rect, x, y);
+                                hr.cursor_x = hr.screen.virtual_x
+                                    + ((hr.screen.virtual_width - 1).max(1) as f32 * norm_x)
+                                        .round() as i32;
+                                hr.cursor_y = hr.screen.virtual_y
+                                    + ((hr.screen.virtual_height - 1).max(1) as f32 * norm_y)
+                                        .round() as i32;
+                                send_headless_abs(hr, norm_x, norm_y);
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // Slow path: refresh state or evaluate boundary exit push.
+                let mut switch_action: Option<(
+                    mpsc::Sender<ControlMessage>,
+                    Option<(mpsc::Sender<ControlMessage>, Edge, f32, (i32, i32))>,
+                    Option<(i32, i32, Edge, f32, String)>,
+                )> = None;
+                let mut refreshed_hot: Option<HotRemoteState> = None;
+                let mut send_norm: Option<(f32, f32)> = None;
+                {
+                    let mut g = self.inner.write();
+                    if g.paused {
+                        return;
+                    }
+                    let dead_zone = g.config.corner_dead_zone_px;
+                    let key_mode = g.config.cross_os_key_mode;
+                    let host_screen = g.local_screen.clone();
+                    let ActiveTarget::Remote {
+                        device_id,
+                        device_name,
+                        os,
+                        screen,
+                        ..
+                    } = g.active_target.clone()
+                    else {
+                        *hot_remote = None;
+                        return;
+                    };
+                    let rect = compute_headless_content_rect(&host_screen, &screen);
+                    let (l, t, r, b) = rect;
+                    let (norm_x, norm_y) = rect_norm_coords(rect, x, y);
+                    let remote_x = screen.virtual_x
+                        + ((screen.virtual_width - 1).max(1) as f32 * norm_x).round() as i32;
+                    let remote_y = screen.virtual_y
+                        + ((screen.virtual_height - 1).max(1) as f32 * norm_y).round() as i32;
+                    let profile = g.config.profile_for(&device_id, os);
+                    let Some((cur_tx, cur_udp, cur_udp_abs)) = g
+                        .peers
+                        .get(&device_id)
+                        .map(|p| (p.control_tx.clone(), p.udp_peer.clone(), p.udp_mouse_abs_capable))
+                    else {
+                        *hot_remote = None;
+                        return;
+                    };
+
+                    let crossed = if push_x <= -HEADLESS_NATIVE_EXIT_PUSH_PX
+                        && y >= t + dead_zone
+                        && y <= b - 1 - dead_zone
+                    {
+                        Some((Edge::Left, norm_y))
+                    } else if push_x >= HEADLESS_NATIVE_EXIT_PUSH_PX
+                        && y >= t + dead_zone
+                        && y <= b - 1 - dead_zone
+                    {
+                        Some((Edge::Right, norm_y))
+                    } else if push_y <= -HEADLESS_NATIVE_EXIT_PUSH_PX
+                        && x >= l + dead_zone
+                        && x <= r - 1 - dead_zone
+                    {
+                        Some((Edge::Top, norm_x))
+                    } else if push_y >= HEADLESS_NATIVE_EXIT_PUSH_PX
+                        && x >= l + dead_zone
+                        && x <= r - 1 - dead_zone
+                    {
+                        Some((Edge::Bottom, norm_x))
+                    } else {
+                        None
+                    };
+
+                    if let Some((out_edge, norm_pos)) = crossed {
+                        if let Some(neighbor) = g.topology.neighbor_of(&device_id, out_edge) {
+                            let holding_drag = self.remote_left_down.load(Ordering::Acquire)
+                                || self.carrying_pin_active.load(Ordering::Acquire);
+                            let in_switch_cooldown = now_epoch_ms()
+                                .saturating_sub(self.last_switch_ms.load(Ordering::Relaxed))
+                                < 180;
+                            if !holding_drag && !in_switch_cooldown {
+                                let next_id = neighbor.device_id.clone();
+                                if next_id == HOST_NODE_ID {
+                                    let (rx, ry) =
+                                        reentry_coords(&host_screen, out_edge.opposite(), norm_pos);
+                                    let local_name = g.config.device_name.clone();
+                                    g.close_view();
+                                    g.active_target = ActiveTarget::Local;
+                                    Self::sync_udp_focus_locked(&g);
+                                    switch_action = Some((
+                                        cur_tx.clone(),
+                                        None,
+                                        Some((rx, ry, out_edge.opposite(), norm_pos, local_name)),
+                                    ));
+                                } else if let Some(next_peer) = g
+                                    .peers
+                                    .get(&next_id)
+                                    .filter(|p| p.inject_ready == Some(true) && !g.headless(&next_id))
+                                {
+                                    let next_screen = next_peer.screen.clone();
+                                    let next_name = next_peer.identity.device_name.clone();
+                                    let next_os = next_peer.identity.os;
+                                    let next_tx = next_peer.control_tx.clone();
+                                    let next_udp = next_peer.udp_peer.clone();
+                                    let next_udp_abs = next_peer.udp_mouse_abs_capable;
+                                    let next_profile = g.config.profile_for(&next_id, next_os);
+                                    let (ecx, ecy) = edge_entry_coords(
+                                        &next_screen,
+                                        out_edge.opposite(),
+                                        norm_pos,
+                                    );
+                                    let anchor = (
+                                        host_screen.virtual_x + host_screen.virtual_width / 2,
+                                        host_screen.virtual_y + host_screen.virtual_height / 2,
+                                    );
+                                    g.close_view();
+                                    g.active_target = ActiveTarget::Remote {
+                                        device_id: next_id.clone(),
+                                        device_name: next_name.clone(),
+                                        os: next_os,
+                                        screen: next_screen.clone(),
+                                        cursor_x: ecx,
+                                        cursor_y: ecy,
+                                    };
+                                    Self::sync_udp_focus_locked(&g);
+                                    refreshed_hot = Some(HotRemoteState {
+                                        version: 0,
+                                        device_id: next_id,
+                                        device_name: next_name,
+                                        os: next_os,
+                                        screen: next_screen,
+                                        cursor_x: ecx,
+                                        cursor_y: ecy,
+                                        rem_x: 0.0,
+                                        rem_y: 0.0,
+                                        profile: next_profile,
+                                        control_tx: next_tx.clone(),
+                                        udp_peer: next_udp,
+                                        udp_mouse_abs_capable: next_udp_abs,
+                                        headless_native_rect: None,
+                                        last_abs_sent_udp: None,
+                                        key_mode,
+                                    });
+                                    switch_action = Some((
+                                        cur_tx.clone(),
+                                        Some((next_tx, out_edge.opposite(), norm_pos, anchor)),
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    if switch_action.is_none() {
+                        if let ActiveTarget::Remote {
+                            cursor_x: cx,
+                            cursor_y: cy,
+                            ..
+                        } = &mut g.active_target
+                        {
+                            *cx = remote_x;
+                            *cy = remote_y;
+                        }
+                        refreshed_hot = Some(HotRemoteState {
+                            version: self.hot_state_version.load(Ordering::Acquire),
+                            device_id,
+                            device_name,
+                            os,
+                            screen,
+                            cursor_x: remote_x,
+                            cursor_y: remote_y,
+                            rem_x: 0.0,
+                            rem_y: 0.0,
+                            profile,
+                            control_tx: cur_tx,
+                            udp_peer: cur_udp,
+                            udp_mouse_abs_capable: cur_udp_abs,
+                            headless_native_rect: Some(rect),
+                            last_abs_sent_udp: None,
+                            key_mode,
+                        });
+                        send_norm = Some((norm_x, norm_y));
+                    }
+                }
+
+                if let Some((leave_tx, enter_next, return_local)) = switch_action {
+                    self.remote_left_down.store(false, Ordering::Release);
+                    let ver = self.hot_state_version.fetch_add(1, Ordering::AcqRel) + 1;
+                    if let Some(mut hr) = refreshed_hot {
+                        hr.version = ver;
+                        *hot_remote = Some(hr);
+                    } else {
+                        *hot_remote = None;
+                    }
+                    *last_switch_time = Instant::now();
+                    self.last_switch_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                    if leave_tx.try_send(ControlMessage::Leave).is_err() {
+                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    }
+                    if let Some((rx, ry, edge, norm_pos, local_name)) = return_local {
+                        capture.exit_remote_mode(rx, ry);
+                        self.emit_overlay(OverlayEffectEvent::EdgePortal {
+                            edge,
+                            normalized_pos: norm_pos,
+                            target_name: local_name,
+                            incoming: true,
+                        });
+                    }
+                    if let Some((next_tx, edge, norm_pos, (ax, ay))) = enter_next {
+                        capture.enter_remote_mode(ax, ay);
+                        if next_tx
+                            .try_send(ControlMessage::Enter {
+                                edge,
+                                normalized_pos: norm_pos,
+                            })
+                            .is_err()
+                        {
+                            tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                        }
+                    }
+                    self.broadcast_topology_sync();
+                    rt.spawn({
+                        let eng = self.clone();
+                        async move {
+                            eng.emit_snapshot().await;
+                        }
+                    });
+                } else {
+                    if let Some(hr) = refreshed_hot {
+                        *hot_remote = Some(hr);
+                    }
+                    if let (Some((nx, ny)), Some(hr)) = (send_norm, hot_remote.as_mut()) {
+                        send_headless_abs(hr, nx, ny);
+                    }
+                }
             }
             CapturedEvent::RemoteInput(input_ev) => {
                 if self.paused_atomic.load(Ordering::Relaxed) {
@@ -3087,21 +3635,10 @@ impl KvmEngine {
                                         let (norm_x, norm_y) =
                                             screen_norm_coords(&hr.screen, nx, ny);
                                         self.update_desktop_cursor(norm_x, norm_y);
-                                        // In headless desktop mode, send ordered absolute coordinates
-                                        // over TCP_NODELAY so the Host SVG cursor and Windows cursor
-                                        // stay 100% locked together with zero UDP drift or bounce.
-                                        if hr
-                                            .control_tx
-                                            .try_send(ControlMessage::Input(
-                                                InputEvent::MouseMoveAbs { norm_x, norm_y },
-                                            ))
-                                            .is_err()
-                                        {
-                                            tracing::trace!(
-                                                target: "crosslink_count",
-                                                queue_full = 1u64
-                                            );
-                                        }
+                                        // Send normalized absolute coordinates over UDP Fast-Lane (with
+                                        // monotonic seq drop) or coalesced TCP so cursor stays locked
+                                        // with zero drift and zero TCP queueing lag.
+                                        send_headless_abs(hr, norm_x, norm_y);
                                         return;
                                     }
                                     let sent_udp = hr
@@ -3120,6 +3657,7 @@ impl KvmEngine {
                                 }
                             }
                             InputEvent::MouseWheel { dx, dy } => {
+                                flush_udp_abs_before_tcp_action(hr);
                                 let out_dx = if hr.profile.invert_scroll_x { -dx } else { dx };
                                 let out_dy = if hr.profile.invert_scroll_y { -dy } else { dy };
                                 if hr.control_tx.try_send(ControlMessage::Input(
@@ -3204,6 +3742,9 @@ impl KvmEngine {
                                 return;
                             }
                             other => {
+                                if matches!(other, InputEvent::MouseButton { .. }) {
+                                    flush_udp_abs_before_tcp_action(hr);
+                                }
                                 if let InputEvent::MouseButton {
                                     button: MouseButton::Left,
                                     pressed,
@@ -3230,6 +3771,7 @@ impl KvmEngine {
                 let mut forward_packet: Option<(
                     mpsc::Sender<ControlMessage>,
                     Option<Arc<UdpPeerHandle>>,
+                    bool,
                     InputEvent,
                 )> = None;
                 let mut refreshed_hot: Option<HotRemoteState> = None;
@@ -3274,14 +3816,18 @@ impl KvmEngine {
 
                     let profile = g.config.profile_for(&device_id, os);
 
-                    let Some((cur_tx, cur_udp)) = g
+                    let Some((cur_tx, cur_udp, cur_udp_abs)) = g
                         .peers
                         .get(&device_id)
-                        .map(|p| (p.control_tx.clone(), p.udp_peer.clone()))
+                        .map(|p| (p.control_tx.clone(), p.udp_peer.clone(), p.udp_mouse_abs_capable))
                     else {
                         *hot_remote = None;
                         return;
                     };
+                    let native_rect = self
+                        .desktop_native_cursor
+                        .load(Ordering::Acquire)
+                        .then(|| compute_headless_content_rect(&host_screen, &screen));
 
                     match input_ev {
                         InputEvent::MouseMoveRel { dx, dy } => {
@@ -3380,6 +3926,7 @@ impl KvmEngine {
                                             let next_os = next_peer.identity.os;
                                             let next_tx = next_peer.control_tx.clone();
                                             let next_udp = next_peer.udp_peer.clone();
+                                            let next_udp_abs = next_peer.udp_mouse_abs_capable;
                                             let next_profile = g.config.profile_for(&next_id, next_os);
                                             let (ecx, ecy) = edge_entry_coords(
                                                 &next_screen,
@@ -3409,6 +3956,9 @@ impl KvmEngine {
                                                 profile: next_profile,
                                                 control_tx: next_tx.clone(),
                                                 udp_peer: next_udp,
+                                                udp_mouse_abs_capable: next_udp_abs,
+                                                headless_native_rect: None,
+                                                last_abs_sent_udp: None,
                                                 key_mode,
                                             });
                                             switch_action = Some((
@@ -3454,18 +4004,23 @@ impl KvmEngine {
                                     profile,
                                     control_tx: cur_tx.clone(),
                                     udp_peer: cur_udp.clone(),
+                                    udp_mouse_abs_capable: cur_udp_abs,
+                                    headless_native_rect: native_rect,
+                                    last_abs_sent_udp: None,
                                     key_mode,
                                 });
                                 forward_packet = Some(if headless_active {
                                     (
                                         cur_tx,
-                                        None,
+                                        cur_udp,
+                                        cur_udp_abs,
                                         InputEvent::MouseMoveAbs { norm_x, norm_y },
                                     )
                                 } else {
                                     (
                                         cur_tx,
                                         cur_udp,
+                                        false,
                                         InputEvent::MouseMoveRel { dx: sdx, dy: sdy },
                                     )
                                 });
@@ -3487,11 +4042,15 @@ impl KvmEngine {
                                 profile,
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
+                                udp_mouse_abs_capable: cur_udp_abs,
+                                headless_native_rect: native_rect,
+                                last_abs_sent_udp: None,
                                 key_mode,
                             });
                             forward_packet = Some((
                                 cur_tx,
                                 None,
+                                false,
                                 InputEvent::MouseWheel {
                                     dx: out_dx,
                                     dy: out_dy,
@@ -3514,11 +4073,15 @@ impl KvmEngine {
                                 profile,
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
+                                udp_mouse_abs_capable: cur_udp_abs,
+                                headless_native_rect: native_rect,
+                                last_abs_sent_udp: None,
                                 key_mode,
                             });
                             forward_packet = Some((
                                 cur_tx,
                                 None,
+                                false,
                                 InputEvent::Key {
                                     code: final_code,
                                     pressed,
@@ -3562,9 +4125,12 @@ impl KvmEngine {
                                 profile,
                                 control_tx: cur_tx.clone(),
                                 udp_peer: cur_udp,
+                                udp_mouse_abs_capable: cur_udp_abs,
+                                headless_native_rect: native_rect,
+                                last_abs_sent_udp: None,
                                 key_mode,
                             });
-                            forward_packet = Some((cur_tx, None, other));
+                            forward_packet = Some((cur_tx, None, false, other));
                         }
                     }
                 }
@@ -3626,20 +4192,37 @@ impl KvmEngine {
                     if let Some(hr) = refreshed_hot {
                         *hot_remote = Some(hr);
                     }
-                    if let Some((tx, udp_opt, ev)) = forward_packet {
-                        if let InputEvent::MouseMoveRel { dx, dy } = ev {
-                            let sent_udp = udp_opt
-                                .as_ref()
-                                .map(|u| u.send_mouse_rel(dx, dy))
-                                .unwrap_or(false);
-                            if !sent_udp {
-                                if tx.try_send(ControlMessage::Input(ev)).is_err() {
-                                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                    if let Some((tx, udp_opt, udp_abs, ev)) = forward_packet {
+                        match ev {
+                            InputEvent::MouseMoveRel { dx, dy } => {
+                                let sent_udp = udp_opt
+                                    .as_ref()
+                                    .map(|u| u.send_mouse_rel(dx, dy))
+                                    .unwrap_or(false);
+                                if !sent_udp {
+                                    if tx.try_send(ControlMessage::Input(ev)).is_err() {
+                                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                    }
                                 }
                             }
-                        } else {
-                            if tx.try_send(ControlMessage::Input(ev)).is_err() {
-                                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                            InputEvent::MouseMoveAbs { norm_x, norm_y } => {
+                                let sent_udp = udp_abs
+                                    && udp_opt
+                                        .as_ref()
+                                        .map(|u| u.send_mouse_abs(norm_x, norm_y))
+                                        .unwrap_or(false);
+                                if !sent_udp {
+                                    if tx.try_send(ControlMessage::Input(ev)).is_err() {
+                                        tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                    }
+                                } else if let Some(hr) = hot_remote.as_mut() {
+                                    hr.last_abs_sent_udp = Some((norm_x, norm_y));
+                                }
+                            }
+                            other => {
+                                if tx.try_send(ControlMessage::Input(other)).is_err() {
+                                    tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+                                }
                             }
                         }
                     }
@@ -3724,7 +4307,9 @@ impl KvmEngine {
 
                         // Launch zero-hop encrypted UDP Fast-Lane receiver on its own OS thread.
                         let udp_inj = injector_arc.clone();
+                        let udp_inj_abs = injector_arc.clone();
                         let udp_paused = eng.paused_atomic.clone();
+                        let udp_paused_abs = eng.paused_atomic.clone();
                         let udp_eng_ready = eng.clone();
                         let udp_stop = conn_stop_rx.clone();
                         let udp_rt = tokio::runtime::Handle::current();
@@ -3734,6 +4319,16 @@ impl KvmEngine {
                             move |dx, dy| {
                                 if !udp_paused.load(Ordering::Relaxed) {
                                     if udp_inj.inject(InputEvent::MouseMoveRel { dx, dy }, false).is_err() {
+                                        tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
+                                    }
+                                }
+                            },
+                            move |norm_x, norm_y| {
+                                if !udp_paused_abs.load(Ordering::Relaxed) {
+                                    if udp_inj_abs
+                                        .inject(InputEvent::MouseMoveAbs { norm_x, norm_y }, false)
+                                        .is_err()
+                                    {
                                         tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
                                     }
                                 }
