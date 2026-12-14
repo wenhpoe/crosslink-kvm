@@ -409,12 +409,14 @@ export function DesktopWindow() {
         while (!cancelled) {
           let buf: ArrayBuffer;
           const askKf = requestKeyframeNext;
+          const confirmSeq = rendered;
           requestKeyframeNext = false;
+          rendered = 0;
           try {
             buf = await invoke<ArrayBuffer>("desktop_frame", {
               id: sessionId,
               after,
-              rendered,
+              rendered: confirmSeq,
               requestKeyframe: askKf,
               displayIndex,
             });
@@ -469,8 +471,8 @@ export function DesktopWindow() {
 
             const activeDec = decState.decoder;
             if (activeDec && activeDec.state === "configured") {
-              // If the GPU decoder queue briefly spikes, request a clean IDR rather than building latency.
-              if (activeDec.decodeQueueSize > 5 && !isKeyOrStill) {
+              // If the GPU decoder queue severely backs up, request a clean IDR rather than building latency.
+              if (activeDec.decodeQueueSize > 10 && !isKeyOrStill) {
                 closeDecoder();
                 requestKeyframeNext = true;
                 after = seq;

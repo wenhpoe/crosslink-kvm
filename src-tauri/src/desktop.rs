@@ -105,6 +105,35 @@ fn build_reusable_desktop_window(
         .build()
 }
 
+fn hide_desktop_window(window: &tauri::WebviewWindow) {
+    if window.hide().is_err() {
+        tracing::warn!("无屏窗口隐藏失败 ({})", window.label());
+    }
+    #[cfg(windows)]
+    {
+        // Belt-and-suspenders: if Tao's cached WindowFlags::VISIBLE ever disagreed with Win32,
+        // ensure the HWND is never left topmost and visible over the Host desktop.
+        if window.is_visible().unwrap_or(false) {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            if let Ok(hwnd) = window.hwnd() {
+                unsafe {
+                    ShowWindow(hwnd.0 as HWND, SW_HIDE);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hide_all_reusable_desktop_windows(app: &AppHandle) {
+    for idx in 0..MAX_DESKTOP_WINDOWS {
+        if let Some(w) = app.get_webview_window(&reusable_label(idx)) {
+            hide_desktop_window(&w);
+        }
+    }
+}
+
 fn position_and_show_desktop_window(
     window: &tauri::WebviewWindow,
     monitor: &MonitorRect,
@@ -120,16 +149,19 @@ fn position_and_show_desktop_window(
         let _ = single_display;
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         };
-        // Move to the target monitor first while hidden so any mixed-DPI `WM_DPICHANGED` settles,
-        // then re-apply exact physical dimensions and commit borderless HWND_TOPMOST over taskbars.
+        // Move to the target monitor while hidden so any mixed-DPI `WM_DPICHANGED` settles first.
         let _ = window.set_position(PhysicalPosition::new(monitor.x, monitor.y));
         let _ = window.set_size(PhysicalSize::new(w, h));
+        // CRITICAL: Always show via Tauri's `window.show()` (never raw `SWP_SHOWWINDOW` beforehand!)
+        // so Tao updates `WindowFlags::VISIBLE = true`. Otherwise `window.set_focus()` and
+        // `window.hide()` become silent no-ops in Tao's flag-diff logic!
+        if window.show().is_err() {
+            return false;
+        }
         if let Ok(hwnd) = window.hwnd() {
-            let flags = SWP_SHOWWINDOW
-                | SWP_FRAMECHANGED
-                | if focus { 0 } else { SWP_NOACTIVATE };
+            let flags = SWP_FRAMECHANGED | if focus { 0 } else { SWP_NOACTIVATE };
             unsafe {
                 SetWindowPos(
                     hwnd.0 as HWND,
@@ -141,11 +173,6 @@ fn position_and_show_desktop_window(
                     flags,
                 );
             }
-        } else if window.show().is_err() {
-            return false;
-        }
-        if !window.is_visible().unwrap_or(false) && window.show().is_err() {
-            return false;
         }
         if focus {
             // Foreground display 0 so WebView2 applies hardware cursor shape changes
@@ -509,6 +536,10 @@ pub(super) async fn present(
 ) {
     if monitors.is_empty() || engine.viewer_active(&id).is_none() {
         engine.dismiss_view(&id);
+        #[cfg(not(target_os = "macos"))]
+        if engine.current_viewer_id().is_none() {
+            hide_all_reusable_desktop_windows(&app);
+        }
         return;
     }
     let count = monitors.len().min(MAX_DESKTOP_WINDOWS);
@@ -527,6 +558,9 @@ pub(super) async fn present(
                 Ok(Ok(w)) => out.push((reusable_label(idx), w, mon)),
                 _ => {
                     engine.dismiss_view(&id);
+                    if engine.current_viewer_id().is_none() {
+                        hide_all_reusable_desktop_windows(&app);
+                    }
                     return;
                 }
             }
@@ -614,13 +648,7 @@ pub(super) async fn present(
         // Keep all WebView2 instances warm & hidden for instant next entry, unless a newer
         // session has already claimed the reusable desktop windows.
         if engine.current_viewer_id().is_none() {
-            for (lbl, _, _) in &windows {
-                if let Some(w) = app.get_webview_window(lbl) {
-                    if w.hide().is_err() {
-                        tracing::warn!("无屏窗口隐藏失败 ({lbl})");
-                    }
-                }
-            }
+            hide_all_reusable_desktop_windows(&app);
         }
     }
 

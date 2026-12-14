@@ -1,8 +1,15 @@
 # CrossLink KVM 版本变更日志（Changelog）
 
-本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.12` 的功能演进、底层重构与稳定性修复。
+本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.13` 的功能演进、底层重构与稳定性修复。
 
 ---
+
+## [v0.3.13] — 2026-12-14
+### 紧急修复无屏模式切入瞬间黑屏与切回主屏黑屏残留
+- **修复切回主屏后无屏窗口残留黑屏**：修复 `v0.3.12` 中 Windows 无屏窗口先调用 `SetWindowPos(..., SWP_SHOWWINDOW)` 绕过 `window.show()` 导致 Tao 内部 `WindowFlags::VISIBLE` 保持 `false`、致使 `set_focus()` 与退出时 `hide()` 静默失效的问题；改为统一经由 `window.show()` 同步状态后再置顶定位，并增加 Win32 `ShowWindow(SW_HIDE)` 双重兜底与早退路径全量隐藏。
+- **修复切入无屏 ~500ms 后画面瞬间刷黑**：修复前端在解码队列抖动/关键帧恢复 `continue` 分支后重复上报已确认 `rendered` 序号、导致引擎 `confirm_frame_for` 误判会话失效并退出渲染循环调用 `clearStage()` 刷黑的缺陷；同时提高 GPU 解码队列容忍阈值（`5 → 10`）并新增关键帧恢复单测保护。
+
+[查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.13/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
 
 ## [v0.3.12] — 2026-12-14
 ### 双/多扩展屏无屏模式（Desktop v5）与重启自动授权

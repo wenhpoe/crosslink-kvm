@@ -1457,3 +1457,79 @@ async fn desktop_auto_allow_persists_per_trusted_host_survives_restart_and_updat
         .config
         .is_desktop_auto_allowed("trusted-host-id"));
 }
+
+#[tokio::test]
+async fn repeated_rendered_seq_during_keyframe_recovery_never_kills_live_session() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let dir = TempDir::new().unwrap();
+        let engine = isolated_engine(&dir);
+        let _rx = configure(&engine);
+        let (id, _key) = request(&engine);
+
+        let (fb_tx, mut fb_rx) = mpsc::channel(8);
+        {
+            let mut g = engine.inner.write();
+            let v = g.viewer.as_mut().unwrap();
+            v.displays[0].feedback_tx = Some(fb_tx);
+            v.displays[0].push_v2_packet(DesktopPacket::H264 {
+                seq: 1,
+                width: 1920,
+                height: 1080,
+                timestamp_us: 0,
+                is_keyframe: true,
+                cursor: None,
+                data: vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x65, 0x88],
+            });
+            v.displays[0].push_v2_packet(DesktopPacket::H264 {
+                seq: 2,
+                width: 1920,
+                height: 1080,
+                timestamp_us: 16_666,
+                is_keyframe: false,
+                cursor: None,
+                data: vec![0, 0, 0, 1, 0x41, 0x9a],
+            });
+        }
+
+        // Pull frame 1, then pull frame 2 confirming rendered=1.
+        let p1 = engine.wait_desktop_packet(&id, 0, 0, false).await.unwrap();
+        assert_eq!(p1.seq, 1);
+        let p2 = engine.wait_desktop_packet(&id, 1, 1, false).await.unwrap();
+        assert_eq!(p2.seq, 2);
+
+        // Simulate WebView skipping frame 2 (e.g., decoder queue spike) and requesting an IDR while
+        // re-sending rendered=1 (already confirmed!) -> must NOT terminate the stream!
+        let eng_c = engine.clone();
+        let id_c = id.clone();
+        let waiter = tokio::spawn(async move {
+            eng_c.wait_desktop_packet(&id_c, 2, 1, true).await
+        });
+        assert_eq!(fb_rx.recv().await, Some(DesktopFeedback::RequestKeyFrame));
+
+        {
+            let mut g = engine.inner.write();
+            let v = g.viewer.as_mut().unwrap();
+            v.displays[0].push_v2_packet(DesktopPacket::H264 {
+                seq: 3,
+                width: 1920,
+                height: 1080,
+                timestamp_us: 33_333,
+                is_keyframe: true,
+                cursor: None,
+                data: vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x65, 0x88],
+            });
+            v.displays[0].frame_notify.notify_waiters();
+        }
+        let p3 = waiter.await.unwrap().unwrap();
+        assert_eq!(p3.seq, 3);
+        assert!(matches!(
+            p3.kind,
+            ViewerPacketKind::H264 {
+                is_keyframe: true,
+                ..
+            }
+        ));
+    })
+    .await
+    .unwrap();
+}

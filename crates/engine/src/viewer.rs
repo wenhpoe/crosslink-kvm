@@ -701,8 +701,28 @@ impl KvmEngine {
                 return Err(());
             }
         }
-        if rendered > 0 && !self.confirm_frame_for(id, display_index, rendered) {
-            return Err(());
+        if rendered > 0 {
+            let already_confirmed = {
+                let mut g = self.inner.write();
+                let Some(v) = g.viewer.as_mut().filter(|v| v.id == id && !v.expired()) else {
+                    return Err(());
+                };
+                let Some(disp) = v.displays.get_mut(display_index) else {
+                    return Err(());
+                };
+                if rendered == disp.rendered {
+                    if request_keyframe {
+                        // Keep the watchdog alive while the decoder recovers on a fresh IDR.
+                        disp.refreshed = Instant::now();
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !already_confirmed && !self.confirm_frame_for(id, display_index, rendered) {
+                return Err(());
+            }
         }
         loop {
             let notify = {
