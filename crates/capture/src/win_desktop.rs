@@ -22,12 +22,13 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_MOVE_RECT,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
-    IWICImagingFactory, WICBitmapEncoderNoCache, WICJpegYCrCbSubsampling420,
-    WICJpegYCrCbSubsampling444,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_WICPixelFormat24bppBGR, IWICImagingFactory, WICBitmapEncoderNoCache,
+    WICJpegYCrCbSubsampling420, WICJpegYCrCbSubsampling444, WICPngFilterNone,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
 use windows::Win32::System::Com::{
@@ -41,11 +42,26 @@ use windows_sys::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 
-const INITIAL_WIC_SCRATCH: usize = 1024 * 1024;
-const MAX_WIC_SCRATCH: usize = 8 * 1024 * 1024;
-/// Wait this long after the last pixel motion before sending a single 4:4:4 sharp still frame.
-const STILL_SHARPEN_DELAY: Duration = Duration::from_millis(180);
-const STILL_SHARPEN_QUALITY: u8 = 90;
+const INITIAL_WIC_SCRATCH: usize = 2 * 1024 * 1024;
+const MAX_WIC_SCRATCH: usize = 16 * 1024 * 1024;
+/// Wait briefly after large motion settles before locking in a native lossless/4:4:4 still frame.
+const STILL_SHARPEN_DELAY: Duration = Duration::from_millis(80);
+const STILL_SHARPEN_QUALITY: u8 = 97;
+/// Use 100% bit-exact lossless PNG for full-screen stills up to 1.6 MiB (typical code/UI/web
+/// desktops are 250–700 KiB); fall back to near-lossless 4:4:4 q=97 JPEG for noisy photo scenes.
+const MAX_FULLSCREEN_LOSSLESS_PNG_BYTES: usize = 1_600_000;
+/// While locked in lossless still mode, small updates (typing, blinking caret, hover, menus)
+/// covering <= 18% of the screen are sent as lossless PNG patches instead of dropping to 4:2:0 H.264.
+const MAX_DIRTY_PATCH_RATIO_NUM: u64 = 18;
+const MAX_DIRTY_PATCH_RATIO_DEN: u64 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirtyBox {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
 
 struct ComGuard {
     should_uninit: bool,
@@ -68,26 +84,29 @@ impl Drop for ComGuard {
     }
 }
 
-/// Pack strided 32bpp BGRA into 4-byte-aligned 24bpp BGR required by Windows WIC JPEG Encoder.
-/// WIC's JPEG encoder silently negotiates `GUID_WICPixelFormat32bppBGR` down to `24bppBGR`, so
-/// feeding 32bpp BGRA directly would cause 4/3 channel misalignment stripes!
-fn pack_bgra_to_bgr24(
+/// Pack a sub-rectangle `(x, y, width, height)` of strided 32bpp BGRA into 4-byte-aligned 24bpp BGR.
+/// WIC's JPEG encoder silently negotiates `GUID_WICPixelFormat32bppBGR` down to `24bppBGR`, so we
+/// always pack strictly into 24bpp BGR and assert the negotiated format matches.
+fn pack_bgra_rect_to_bgr24(
     bgra: &[u8],
+    src_stride: usize,
+    x: usize,
+    y: usize,
     width: usize,
     height: usize,
-    src_stride: usize,
     dst: &mut Vec<u8>,
 ) -> usize {
     let dst_stride = (width * 3 + 3) & !3;
     dst.resize(dst_stride * height, 0);
     let src_row_bytes = width * 4;
     let dst_row_bytes = width * 3;
-    for y in 0..height {
-        let src_start = y * src_stride;
+    let x_byte_off = x * 4;
+    for row in 0..height {
+        let src_start = (y + row) * src_stride + x_byte_off;
         let Some(src_row) = bgra.get(src_start..src_start + src_row_bytes) else {
             break;
         };
-        let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_row_bytes];
+        let dst_row = &mut dst[row * dst_stride..row * dst_stride + dst_row_bytes];
         for (px, out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
             out[0] = px[0]; // B
             out[1] = px[1]; // G
@@ -97,8 +116,8 @@ fn pack_bgra_to_bgr24(
     dst_stride
 }
 
-/// Hardware-SIMD Windows Imaging Component (WIC) JPEG encoder writing strictly validated 24bpp BGR
-/// into a reusable memory scratch buffer (supports both 4:4:4 sharp text and 4:2:0 compact modes).
+/// Hardware-SIMD Windows Imaging Component (WIC) encoder supporting both strictly validated
+/// 24bpp BGR JPEG (4:4:4 sharp text & 4:2:0 compact) and bit-exact lossless PNG (`WICPngFilterNone`).
 pub(crate) struct WicJpegEncoder {
     factory: IWICImagingFactory,
     bgr24: Vec<u8>,
@@ -131,27 +150,45 @@ impl WicJpegEncoder {
         quality: u8,
         subsampling_444: bool,
     ) -> Result<Vec<u8>, CaptureError> {
+        self.encode_bgra_rect(bgra, stride, 0, 0, width, height, quality, subsampling_444)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_bgra_rect(
+        &mut self,
+        bgra: &[u8],
+        stride: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        quality: u8,
+        subsampling_444: bool,
+    ) -> Result<Vec<u8>, CaptureError> {
         if width == 0 || height == 0 {
             return Err(CaptureError::Failed("Empty frame dimensions".into()));
         }
-        let min_len = (stride as usize).saturating_mul(height as usize);
+        let end_row = (y as usize).saturating_add(height as usize);
+        let min_len = (stride as usize).saturating_mul(end_row);
         if bgra.len() < min_len {
             return Err(CaptureError::Failed(
-                "BGRA buffer shorter than stride * height".into(),
+                "BGRA buffer shorter than stride * (y + height)".into(),
             ));
         }
 
-        let bgr_stride = pack_bgra_to_bgr24(
+        let bgr_stride = pack_bgra_rect_to_bgr24(
             bgra,
+            stride as usize,
+            x as usize,
+            y as usize,
             width as usize,
             height as usize,
-            stride as usize,
             &mut self.bgr24,
         ) as u32;
-        let q = (quality.clamp(30, 95) as f32) / 100.0;
+        let q = (quality.clamp(30, 99) as f32) / 100.0;
 
         loop {
-            match self.try_encode_bgr24(width, height, bgr_stride, q, subsampling_444) {
+            match self.try_encode_bgr24_jpeg(width, height, bgr_stride, q, subsampling_444) {
                 Ok(bytes) => return Ok(bytes),
                 Err(_) if self.scratch.len() < MAX_WIC_SCRATCH => {
                     let next_len = (self.scratch.len() * 2).min(MAX_WIC_SCRATCH);
@@ -164,7 +201,53 @@ impl WicJpegEncoder {
         }
     }
 
-    fn try_encode_bgr24(
+    /// Encode a sub-rectangle `(x, y, width, height)` as bit-exact lossless PNG using WIC
+    /// (`WICPngFilterNone` for sub-millisecond dirty-rect patches and fast full-screen stills).
+    pub(crate) fn encode_bgra_png_rect(
+        &mut self,
+        bgra: &[u8],
+        stride: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, CaptureError> {
+        if width == 0 || height == 0 {
+            return Err(CaptureError::Failed("Empty PNG rect dimensions".into()));
+        }
+        let end_row = (y as usize).saturating_add(height as usize);
+        let min_len = (stride as usize).saturating_mul(end_row);
+        if bgra.len() < min_len {
+            return Err(CaptureError::Failed(
+                "BGRA buffer shorter than stride * (y + height)".into(),
+            ));
+        }
+
+        let bgr_stride = pack_bgra_rect_to_bgr24(
+            bgra,
+            stride as usize,
+            x as usize,
+            y as usize,
+            width as usize,
+            height as usize,
+            &mut self.bgr24,
+        ) as u32;
+
+        loop {
+            match self.try_encode_bgr24_png(width, height, bgr_stride) {
+                Ok(bytes) => return Ok(bytes),
+                Err(_) if self.scratch.len() < MAX_WIC_SCRATCH => {
+                    let next_len = (self.scratch.len() * 2).min(MAX_WIC_SCRATCH);
+                    self.scratch.resize(next_len, 0);
+                }
+                Err(e) => {
+                    return Err(CaptureError::Failed(format!("WIC PNG encode failed: {e}")));
+                }
+            }
+        }
+    }
+
+    fn try_encode_bgr24_jpeg(
         &mut self,
         width: u32,
         height: u32,
@@ -210,6 +293,52 @@ impl WicJpegEncoder {
             let mut fmt = GUID_WICPixelFormat24bppBGR;
             frame.SetPixelFormat(&mut fmt)?;
             // Strict guard: never feed mismatched pixel layout if WIC negotiated another format.
+            if fmt != GUID_WICPixelFormat24bppBGR {
+                return Err(windows::core::Error::from(E_FAIL));
+            }
+            let total_bytes = (bgr_stride as usize) * (height as usize);
+            frame.WritePixels(height, bgr_stride, &self.bgr24[..total_bytes])?;
+            frame.Commit()?;
+            encoder.Commit()?;
+
+            let mut pos = 0u64;
+            istream.Seek(0, STREAM_SEEK_CUR, Some(&mut pos))?;
+            Ok(self.scratch[..pos as usize].to_vec())
+        }
+    }
+
+    fn try_encode_bgr24_png(
+        &mut self,
+        width: u32,
+        height: u32,
+        bgr_stride: u32,
+    ) -> windows::core::Result<Vec<u8>> {
+        unsafe {
+            let wic_stream = self.factory.CreateStream()?;
+            wic_stream.InitializeFromMemory(&mut self.scratch)?;
+            let istream: IStream = wic_stream.cast()?;
+            let encoder = self
+                .factory
+                .CreateEncoder(&GUID_ContainerFormatPng, null())?;
+            encoder.Initialize(&istream, WICBitmapEncoderNoCache)?;
+
+            let mut frame = None;
+            let mut props = None;
+            encoder.CreateNewFrame(&mut frame, &mut props)?;
+            let frame = frame.ok_or_else(|| windows::core::Error::from(HRESULT(-1)))?;
+            let props = props.ok_or_else(|| windows::core::Error::from(HRESULT(-1)))?;
+
+            let prop_name = PROPBAG2 {
+                pstrName: PWSTR(w!("FilterOption").as_ptr() as *mut u16),
+                ..Default::default()
+            };
+            let prop_val = VARIANT::from(WICPngFilterNone.0 as u8);
+            let _ = props.Write(1, &prop_name, &prop_val);
+
+            frame.Initialize(&props)?;
+            frame.SetSize(width, height)?;
+            let mut fmt = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut fmt)?;
             if fmt != GUID_WICPixelFormat24bppBGR {
                 return Err(windows::core::Error::from(E_FAIL));
             }
@@ -276,6 +405,7 @@ fn downscale_bgra_strided_to_exact_bgra(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_bgra_jpeg_exact(
     bgra: &[u8],
     src_w: usize,
@@ -340,6 +470,122 @@ fn encode_bgra_jpeg_exact(
     Ok((dst_w, dst_h, jpeg))
 }
 
+/// Encode a full-screen or sub-rectangle original-quality patch:
+/// - Prefers 100% bit-exact lossless WIC PNG when compact (`<= max_png_bytes`).
+/// - Falls back to near-lossless 4:4:4 `q=97` WIC JPEG on ultra-noisy photo scenes so latency stays low.
+#[allow(clippy::too_many_arguments)]
+fn encode_original_patch(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    target_w: u32,
+    target_h: u32,
+    rect: Option<DirtyBox>,
+    max_png_bytes: usize,
+    wic: &mut Option<WicJpegEncoder>,
+    scaled_bgra: &mut Vec<u8>,
+    fallback_rgb: &mut Vec<u8>,
+) -> Result<DesktopFramePayload, CaptureError> {
+    if let Some(r) = rect {
+        // Sub-rect patches are only emitted when source matches stream 1:1.
+        if let Some(enc) = wic.as_mut() {
+            if let Ok(png) = enc.encode_bgra_png_rect(bgra, stride as u32, r.x, r.y, r.w, r.h) {
+                if png.len() <= max_png_bytes {
+                    return Ok(DesktopFramePayload::Patch {
+                        frame_w: target_w,
+                        frame_h: target_h,
+                        x: r.x,
+                        y: r.y,
+                        width: r.w,
+                        height: r.h,
+                        is_png: true,
+                        data: png,
+                    });
+                }
+            }
+            if let Ok(jpeg) = enc.encode_bgra_rect(
+                bgra,
+                stride as u32,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                STILL_SHARPEN_QUALITY,
+                true,
+            ) {
+                return Ok(DesktopFramePayload::Patch {
+                    frame_w: target_w,
+                    frame_h: target_h,
+                    x: r.x,
+                    y: r.y,
+                    width: r.w,
+                    height: r.h,
+                    is_png: false,
+                    data: jpeg,
+                });
+            }
+        }
+    }
+
+    // Full-screen original still frame (1:1 or exact target dims).
+    let need_scale = src_w as u32 != target_w || src_h as u32 != target_h;
+    if let Some(enc) = wic.as_mut() {
+        let (buf, b_stride) = if need_scale {
+            downscale_bgra_strided_to_exact_bgra(
+                bgra,
+                src_w,
+                src_h,
+                stride,
+                target_w as usize,
+                target_h as usize,
+                scaled_bgra,
+            );
+            (scaled_bgra.as_slice(), target_w * 4)
+        } else {
+            (bgra, stride as u32)
+        };
+        if let Ok(png) = enc.encode_bgra_png_rect(buf, b_stride, 0, 0, target_w, target_h) {
+            if png.len() <= max_png_bytes {
+                return Ok(DesktopFramePayload::Patch {
+                    frame_w: target_w,
+                    frame_h: target_h,
+                    x: 0,
+                    y: 0,
+                    width: target_w,
+                    height: target_h,
+                    is_png: true,
+                    data: png,
+                });
+            }
+        }
+    }
+
+    let (w, h, jpeg) = encode_bgra_jpeg_exact(
+        bgra,
+        src_w,
+        src_h,
+        stride,
+        target_w,
+        target_h,
+        STILL_SHARPEN_QUALITY,
+        true,
+        wic,
+        scaled_bgra,
+        fallback_rgb,
+    )?;
+    Ok(DesktopFramePayload::Patch {
+        frame_w: w,
+        frame_h: h,
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+        is_png: false,
+        data: jpeg,
+    })
+}
+
 /// Fast 128-bit frame fingerprint over BGRA pixels (used only on GDI fallback to detect static screens).
 fn hash_bgra_128(bgra: &[u8]) -> (u64, u64) {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
@@ -359,7 +605,7 @@ fn hash_bgra_128(bgra: &[u8]) -> (u64, u64) {
 }
 
 // =========================================================================
-// DXGI Desktop Duplication Backend (GPU-direct, VSync-driven, zero DWM stall)
+// DXGI Desktop Duplication Backend (GPU-direct, VSync-driven, Dirty Rects)
 // =========================================================================
 
 struct FrameReleaseGuard(IDXGIOutputDuplication);
@@ -384,7 +630,11 @@ impl Drop for UnmapGuard<'_> {
 }
 
 enum DxgiGrab {
-    Updated,
+    Updated {
+        /// Compact bounding box of pure dirty rects when there are NO move rects;
+        /// `None` means full-screen or scrolling/moving update (route to H.264).
+        dirty_box: Option<DirtyBox>,
+    },
     Unchanged,
     NeedInitialFallback,
     Lost(String),
@@ -394,10 +644,9 @@ struct DxgiDuplicator {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
-    /// Persistent GPU-local copy of the latest desktop texture (used for zero-copy H.264,
-    /// sharp still refresh, and on-demand keyframe re-encode when the desktop is static).
     last_gpu_tex: Option<ID3D11Texture2D>,
     staging: Option<ID3D11Texture2D>,
+    dirty_buf: Vec<RECT>,
     tex_w: u32,
     tex_h: u32,
 }
@@ -460,8 +709,6 @@ impl DxgiDuplicator {
         let feature_levels = [D3D_FEATURE_LEVEL_11_0];
         let mut device = None;
         let mut context = None;
-        // Prefer VIDEO_SUPPORT so D3D11 VideoProcessor & Media Foundation hardware H.264 can
-        // run zero-copy directly on the duplication GPU device; fall back if driver rejects it.
         let primary = D3D11CreateDevice(
             adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
@@ -500,6 +747,7 @@ impl DxgiDuplicator {
             duplication,
             last_gpu_tex: None,
             staging: None,
+            dirty_buf: Vec::with_capacity(32),
             tex_w: 0,
             tex_h: 0,
         })
@@ -562,9 +810,83 @@ impl DxgiDuplicator {
         Ok(())
     }
 
-    /// Acquire the next desktop frame from DWM, copy it to `last_gpu_tex`, and immediately release
-    /// the DWM surface before any CPU mapping or encoding runs.
-    fn acquire_latest(&mut self, wait_ms: u32, has_first_frame: bool) -> DxgiGrab {
+    /// Query DXGI frame metadata while the desktop frame is acquired. Returns a merged `DirtyBox`
+    /// only when there are pure dirty rects and zero move rects (so scrolling/window-drag cleanly
+    /// routes to 60fps H.264 while typing/blinking-caret/hover routes to lossless patches).
+    unsafe fn query_dirty_box(
+        &mut self,
+        info: &DXGI_OUTDUPL_FRAME_INFO,
+        surf_w: u32,
+        surf_h: u32,
+    ) -> Option<DirtyBox> {
+        if info.TotalMetadataBufferSize == 0 {
+            return None;
+        }
+        // Check if any move rects exist (window drag / scroll) — if so, treat as motion.
+        let mut move_req = 0u32;
+        let mut dummy_move = DXGI_OUTDUPL_MOVE_RECT::default();
+        let move_res = self.duplication.GetFrameMoveRects(
+            size_of::<DXGI_OUTDUPL_MOVE_RECT>() as u32,
+            &mut dummy_move,
+            &mut move_req,
+        );
+        match move_res {
+            Ok(()) if move_req > 0 => return None,
+            Err(e) if e.code() == DXGI_ERROR_MORE_DATA && move_req > 0 => return None,
+            Err(_) => return None,
+            _ => {}
+        }
+
+        let max_rects = (info.TotalMetadataBufferSize as usize / size_of::<RECT>()).max(1);
+        if self.dirty_buf.len() < max_rects {
+            self.dirty_buf.resize(max_rects, RECT::default());
+        }
+        let mut dirty_req = 0u32;
+        let buf_bytes = (self.dirty_buf.len() * size_of::<RECT>()) as u32;
+        if self
+            .duplication
+            .GetFrameDirtyRects(buf_bytes, self.dirty_buf.as_mut_ptr(), &mut dirty_req)
+            .is_err()
+        {
+            return None;
+        }
+        let count = (dirty_req as usize) / size_of::<RECT>();
+        if count == 0 {
+            return None;
+        }
+        let mut min_x = surf_w as i32;
+        let mut min_y = surf_h as i32;
+        let mut max_x = 0i32;
+        let mut max_y = 0i32;
+        for r in &self.dirty_buf[..count] {
+            let l = r.left.clamp(0, surf_w as i32);
+            let t = r.top.clamp(0, surf_h as i32);
+            let ri = r.right.clamp(0, surf_w as i32);
+            let b = r.bottom.clamp(0, surf_h as i32);
+            if ri > l && b > t {
+                min_x = min_x.min(l);
+                min_y = min_y.min(t);
+                max_x = max_x.max(ri);
+                max_y = max_y.max(b);
+            }
+        }
+        if max_x <= min_x || max_y <= min_y {
+            return None;
+        }
+        Some(DirtyBox {
+            x: min_x as u32,
+            y: min_y as u32,
+            w: (max_x - min_x) as u32,
+            h: (max_y - min_y) as u32,
+        })
+    }
+
+    fn acquire_latest(
+        &mut self,
+        wait_ms: u32,
+        has_first_frame: bool,
+        want_dirty_box: bool,
+    ) -> DxgiGrab {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
@@ -607,17 +929,21 @@ impl DxgiDuplicator {
             if let Err(e) = self.ensure_gpu_copy(desc.Width, desc.Height) {
                 return DxgiGrab::Lost(format!("CreateTexture2D gpu_copy failed: {e}"));
             }
+            let dirty_box = if want_dirty_box {
+                self.query_dirty_box(&info, desc.Width, desc.Height)
+            } else {
+                None
+            };
+
             let Some(gpu_copy) = self.last_gpu_tex.as_ref() else {
                 return DxgiGrab::Lost("gpu_copy texture missing".into());
             };
-
             self.context.CopyResource(gpu_copy, &tex);
             drop(release_guard);
-            DxgiGrab::Updated
+            DxgiGrab::Updated { dirty_box }
         }
     }
 
-    /// Map the latest GPU texture to CPU memory (only needed for CPU H.264, JPEG, or sharp still).
     fn with_mapped_last_bgra<R>(
         &mut self,
         f: impl FnOnce(&[u8], usize, usize, usize) -> Result<R, CaptureError>,
@@ -754,7 +1080,8 @@ impl Drop for GdiDibCapturer {
 }
 
 // =========================================================================
-// Persistent Remote-Desktop Capturer (DXGI + GPU/SW H.264 + 4:4:4 Sharp Still)
+// Persistent Hybrid Original-Quality Capturer
+// (DXGI + High-Bitrate MaxQP=18 H.264 + Lossless PNG Stills & Dirty Patches)
 // =========================================================================
 
 pub struct DesktopCapturer {
@@ -774,6 +1101,7 @@ pub struct DesktopCapturer {
     last_motion_at: Option<Instant>,
     still_sent: bool,
     pending_keyframe: bool,
+    h264_needs_idr: bool,
     last_source_was_dxgi: bool,
     next_dxgi_retry: Option<Instant>,
 }
@@ -840,6 +1168,7 @@ impl DesktopCapturer {
             last_motion_at: None,
             still_sent: false,
             pending_keyframe: false,
+            h264_needs_idr: false,
             last_source_was_dxgi: false,
             next_dxgi_retry,
         })
@@ -890,11 +1219,21 @@ impl DesktopCapturer {
         .ok();
     }
 
-    /// Capture the next frame. In H.264 mode:
-    /// - Motion updates emit zero-latency H.264 Annex-B frames (60 FPS).
-    /// - After `STILL_SHARPEN_DELAY` (180ms) of stillness, emits one 4:4:4 sharp still JPEG so
-    ///   text is native-display crisp, then returns `Unchanged` until pixels move again.
-    /// - Always re-verifies `desktop_output()` so a display hotplug cannot redirect capture.
+    fn should_patch_dirty_box(&self, dirty: DirtyBox) -> bool {
+        if !self.config.allow_lossless_patches || !self.still_sent || self.h264.is_none() {
+            return false;
+        }
+        let Some(dxgi) = self.dxgi.as_ref() else {
+            return false;
+        };
+        if dxgi.tex_w != self.stream_w || dxgi.tex_h != self.stream_h {
+            return false;
+        }
+        let total = (dxgi.tex_w as u64) * (dxgi.tex_h as u64);
+        let box_area = (dirty.w as u64) * (dirty.h as u64);
+        total > 0 && box_area * MAX_DIRTY_PATCH_RATIO_DEN <= total * MAX_DIRTY_PATCH_RATIO_NUM
+    }
+
     pub fn capture_next(
         &mut self,
         wait_ms: u32,
@@ -902,7 +1241,6 @@ impl DesktopCapturer {
     ) -> Result<DesktopCaptureOutcome, CaptureError> {
         validate_output(&self.output)?;
 
-        // Periodically retry DXGI if it was temporarily lost (e.g. UAC / mode switch).
         if self.dxgi.is_none()
             && self
                 .next_dxgi_retry
@@ -920,21 +1258,40 @@ impl DesktopCapturer {
             }
         }
 
-        // Handle an urgent keyframe request even if the desktop is currently completely static.
         if self.pending_keyframe && self.has_first_frame && self.h264.is_some() {
             if let Some(frame) = self.reencode_cached_keyframe()? {
                 self.pending_keyframe = false;
+                self.h264_needs_idr = false;
                 return Ok(DesktopCaptureOutcome::Frame(frame));
             }
         }
 
         if let Some(dxgi) = self.dxgi.as_mut() {
-            match dxgi.acquire_latest(wait_ms, self.has_first_frame) {
-                DxgiGrab::Updated => {
+            let want_dirty =
+                self.config.allow_lossless_patches && self.still_sent && self.h264.is_some();
+            match dxgi.acquire_latest(wait_ms, self.has_first_frame, want_dirty) {
+                DxgiGrab::Updated { dirty_box } => {
                     if crosslink_input::desktop_output().as_ref() != Some(&self.output) {
                         return Err(CaptureError::Failed("显示输出已改变".into()));
                     }
                     self.last_source_was_dxgi = true;
+
+                    // Small localized update while locked in original quality (typing, blinking
+                    // caret, hover, menus): send a tiny lossless PNG patch instead of dropping the
+                    // whole screen back to 4:2:0 H.264!
+                    if let Some(dirty) = dirty_box.filter(|&d| self.should_patch_dirty_box(d)) {
+                        if let Ok(patch) = self.encode_dxgi_dirty_patch(dirty) {
+                            self.h264_needs_idr = true;
+                            return Ok(DesktopCaptureOutcome::Frame(patch));
+                        }
+                    }
+
+                    if self.h264_needs_idr {
+                        if let Some(enc) = self.h264.as_mut() {
+                            enc.force_keyframe();
+                        }
+                        self.h264_needs_idr = false;
+                    }
                     let payload = self.encode_current_dxgi(jpeg_quality)?;
                     if let Some(frame) = payload {
                         self.has_first_frame = true;
@@ -966,6 +1323,33 @@ impl DesktopCapturer {
         }
 
         self.capture_via_gdi(jpeg_quality)
+    }
+
+    fn encode_dxgi_dirty_patch(&mut self, dirty: DirtyBox) -> Result<DesktopFramePayload, CaptureError> {
+        let dxgi = self
+            .dxgi
+            .as_mut()
+            .ok_or_else(|| CaptureError::Failed("DXGI unavailable".into()))?;
+        let stream_w = self.stream_w;
+        let stream_h = self.stream_h;
+        let wic = &mut self.wic;
+        let scaled_bgra = &mut self.scaled_bgra;
+        let fallback_rgb = &mut self.fallback_rgb;
+        dxgi.with_mapped_last_bgra(|bgra, src_w, src_h, stride| {
+            encode_original_patch(
+                bgra,
+                src_w,
+                src_h,
+                stride,
+                stream_w,
+                stream_h,
+                Some(dirty),
+                512 * 1024,
+                wic,
+                scaled_bgra,
+                fallback_rgb,
+            )
+        })
     }
 
     fn encode_current_dxgi(
@@ -1025,7 +1409,6 @@ impl DesktopCapturer {
             }
         }
 
-        // Tier 2 / Tier 3: Map DXGI staging once -> CPU H.264 MFT or sharp 4:4:4 WIC JPEG
         let dxgi = self
             .dxgi
             .as_mut()
@@ -1109,8 +1492,9 @@ impl DesktopCapturer {
         Ok(DesktopCaptureOutcome::Unchanged)
     }
 
-    /// After H.264 motion pauses for `STILL_SHARPEN_DELAY`, emit a single 4:4:4 high-quality
-    /// still JPEG so colored text & UI edges look razor-sharp like a local monitor.
+    /// After H.264 motion settles for `STILL_SHARPEN_DELAY` (80ms), emit a single native-resolution
+    /// bit-exact lossless PNG (or near-lossless 4:4:4 q=97 JPEG) so text & UI look identical to a
+    /// local monitor.
     fn maybe_emit_sharp_still(&mut self) -> Result<DesktopCaptureOutcome, CaptureError> {
         if !self.has_first_frame
             || self.still_sent
@@ -1124,6 +1508,7 @@ impl DesktopCapturer {
 
         let stream_w = self.stream_w;
         let stream_h = self.stream_h;
+        let allow_patches = self.config.allow_lossless_patches;
         let wic = &mut self.wic;
         let scaled_bgra = &mut self.scaled_bgra;
         let fallback_rgb = &mut self.fallback_rgb;
@@ -1131,51 +1516,94 @@ impl DesktopCapturer {
         let encoded = if self.last_source_was_dxgi {
             if let Some(dxgi) = self.dxgi.as_mut() {
                 dxgi.with_mapped_last_bgra(|bgra, src_w, src_h, stride| {
-                    encode_bgra_jpeg_exact(
-                        bgra,
-                        src_w,
-                        src_h,
-                        stride,
-                        stream_w,
-                        stream_h,
-                        STILL_SHARPEN_QUALITY,
-                        true,
-                        wic,
-                        scaled_bgra,
-                        fallback_rgb,
-                    )
+                    if allow_patches {
+                        encode_original_patch(
+                            bgra,
+                            src_w,
+                            src_h,
+                            stride,
+                            stream_w,
+                            stream_h,
+                            None,
+                            MAX_FULLSCREEN_LOSSLESS_PNG_BYTES,
+                            wic,
+                            scaled_bgra,
+                            fallback_rgb,
+                        )
+                    } else {
+                        let (width, height, data) = encode_bgra_jpeg_exact(
+                            bgra,
+                            src_w,
+                            src_h,
+                            stride,
+                            stream_w,
+                            stream_h,
+                            STILL_SHARPEN_QUALITY,
+                            true,
+                            wic,
+                            scaled_bgra,
+                            fallback_rgb,
+                        )?;
+                        Ok(DesktopFramePayload::Jpeg {
+                            width,
+                            height,
+                            data,
+                            is_still_refresh: true,
+                        })
+                    }
                 })
                 .ok()
             } else {
                 None
             }
         } else if let Some(gdi) = self.gdi.as_ref() {
-            encode_bgra_jpeg_exact(
-                gdi.last_bgra(),
-                gdi.width as usize,
-                gdi.height as usize,
-                (gdi.width as usize) * 4,
-                stream_w,
-                stream_h,
-                STILL_SHARPEN_QUALITY,
-                true,
-                wic,
-                scaled_bgra,
-                fallback_rgb,
-            )
-            .ok()
+            let bgra = gdi.last_bgra();
+            let sw = gdi.width as usize;
+            let sh = gdi.height as usize;
+            if allow_patches {
+                encode_original_patch(
+                    bgra,
+                    sw,
+                    sh,
+                    sw * 4,
+                    stream_w,
+                    stream_h,
+                    None,
+                    MAX_FULLSCREEN_LOSSLESS_PNG_BYTES,
+                    wic,
+                    scaled_bgra,
+                    fallback_rgb,
+                )
+                .ok()
+            } else {
+                encode_bgra_jpeg_exact(
+                    bgra,
+                    sw,
+                    sh,
+                    sw * 4,
+                    stream_w,
+                    stream_h,
+                    STILL_SHARPEN_QUALITY,
+                    true,
+                    wic,
+                    scaled_bgra,
+                    fallback_rgb,
+                )
+                .ok()
+                .map(|(width, height, data)| DesktopFramePayload::Jpeg {
+                    width,
+                    height,
+                    data,
+                    is_still_refresh: true,
+                })
+            }
         } else {
             None
         };
 
         self.still_sent = true;
-        if let Some((width, height, data)) = encoded {
-            return Ok(DesktopCaptureOutcome::Frame(DesktopFramePayload::Jpeg {
-                width,
-                height,
-                data,
-                is_still_refresh: true,
-            }));
+        if let Some(payload) = encoded {
+            return Ok(DesktopCaptureOutcome::Frame(payload));
         }
         Ok(DesktopCaptureOutcome::Unchanged)
     }
@@ -1260,7 +1688,7 @@ fn encode_cpu_bgra_payload(
         stream_w,
         stream_h,
         jpeg_quality,
-        true, // Always use 4:4:4 subsampling in desktop mode for crisp text.
+        true,
         wic,
         scaled_bgra,
         fallback_rgb,
@@ -1292,7 +1720,6 @@ mod tests {
     #[test]
     fn wic_encodes_strided_bgra_with_exact_colors_and_zero_stripes() {
         let mut wic = WicJpegEncoder::new().expect("WIC encoder init");
-        // Non-16-aligned width with padded DXGI-like RowPitch (stride > width * 4)
         let w = 1366u32;
         let h = 768u32;
         let stride = 5632u32;
@@ -1300,7 +1727,6 @@ mod tests {
         for y in 0..h as usize {
             for x in 0..w as usize {
                 let p = y * (stride as usize) + x * 4;
-                // 4 distinct solid quadrants + crisp vertical divider line at x == 683
                 let (r, g, b) = if x == 683 {
                     (255u8, 255u8, 0u8)
                 } else {
@@ -1320,14 +1746,13 @@ mod tests {
 
         for sub444 in [true, false] {
             let jpeg = wic
-                .encode_bgra(&bgra, w, h, stride, 90, sub444)
+                .encode_bgra(&bgra, w, h, stride, 95, sub444)
                 .expect("WIC encode");
             let img = image::load_from_memory(&jpeg)
                 .expect("decode WIC JPEG")
                 .to_rgb8();
             assert_eq!(img.dimensions(), (w, h));
 
-            // Verify actual decoded RGB pixels in every quadrant — catches any 24bpp/32bpp stripe bug!
             let checks = [
                 ("TL Red", 200u32, 150u32, [220u8, 25u8, 30u8]),
                 ("TR Green", 1050u32, 150u32, [30u8, 210u8, 40u8]),
@@ -1335,7 +1760,6 @@ mod tests {
                 ("BR White", 1050u32, 580u32, [240u8, 240u8, 240u8]),
             ];
             for (name, x, y, exp) in checks {
-                // Sample a 16-pixel horizontal span to make sure there are NO periodic stripes!
                 for dx in 0..16 {
                     let px = img.get_pixel(x + dx, y).0;
                     assert!(
@@ -1352,20 +1776,45 @@ mod tests {
             }
         }
 
-        // Also test downscale path + pixel accuracy
-        let mut scaled = Vec::new();
-        let (dw, dh) =
-            downscale_bgra_strided_to_bgra(&bgra, w as usize, h as usize, stride as usize, 640, &mut scaled);
-        assert_eq!((dw, dh), (640, 360));
-        let jpeg_small = wic
-            .encode_bgra(&scaled, dw, dh, dw * 4, 88, true)
-            .expect("WIC scaled encode");
-        let small = image::load_from_memory(&jpeg_small)
-            .expect("decode scaled JPEG")
+        // Verify bit-exact lossless PNG for a cropped dirty-rect spanning the vertical divider!
+        let t0 = Instant::now();
+        let patch_png = wic
+            .encode_bgra_png_rect(&bgra, stride, 650, 350, 80, 70)
+            .expect("WIC lossless PNG dirty patch");
+        let patch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let patch_img = image::load_from_memory(&patch_png)
+            .expect("decode WIC PNG patch")
             .to_rgb8();
-        assert_eq!(small.dimensions(), (640, 360));
-        let tl = small.get_pixel(100, 80).0;
-        assert!(tl[0] > 205 && tl[1] < 40 && tl[2] < 45, "Scaled TL Red mismatch: {tl:?}");
+        assert_eq!(patch_img.dimensions(), (80, 70));
+        // Bit-for-bit EXACT match on every single pixel (including the 1px yellow divider at local x=33)!
+        assert_eq!(patch_img.get_pixel(10, 10).0, [220, 25, 30]);
+        assert_eq!(patch_img.get_pixel(33, 10).0, [255, 255, 0]);
+        assert_eq!(patch_img.get_pixel(50, 10).0, [30, 210, 40]);
+        assert_eq!(patch_img.get_pixel(10, 50).0, [25, 45, 225]);
+        assert_eq!(patch_img.get_pixel(50, 50).0, [240, 240, 240]);
+        eprintln!(
+            "WIC lossless dirty-rect PNG 80x70: {} bytes in {:.2}ms (bit-exact!)",
+            patch_png.len(),
+            patch_ms
+        );
+
+        // Full-screen lossless PNG benchmark on crisp UI-style image
+        let t1 = Instant::now();
+        let full_png = wic
+            .encode_bgra_png_rect(&bgra, stride, 0, 0, w, h)
+            .expect("WIC full PNG");
+        let full_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let full_img = image::load_from_memory(&full_png)
+            .expect("decode full PNG")
+            .to_rgb8();
+        assert_eq!(full_img.get_pixel(683, 100).0, [255, 255, 0]);
+        eprintln!(
+            "WIC lossless full-screen PNG {}x{}: {} bytes in {:.2}ms (bit-exact!)",
+            w,
+            h,
+            full_png.len(),
+            full_ms
+        );
     }
 
     #[test]

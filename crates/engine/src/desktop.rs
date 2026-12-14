@@ -322,6 +322,7 @@ impl KvmEngine {
             max_width: stream_cfg.max_width.clamp(640, 3840),
             max_height: stream_cfg.max_height.clamp(480, 2160),
             prefer_h264: stream_cfg.supports_h264,
+            allow_lossless_patches: conn.desktop_v3_capable,
             target_fps,
         };
         let (req_tx, mut res_rx) = spawn_capture_worker(output.clone(), cap_cfg)?;
@@ -480,6 +481,36 @@ impl KvmEngine {
                         data,
                     })
                 }
+                DesktopCaptureOutcome::Frame(DesktopFramePayload::Patch {
+                    frame_w,
+                    frame_h,
+                    x,
+                    y,
+                    width,
+                    height,
+                    is_png,
+                    data,
+                }) => {
+                    tracing::trace!(
+                        target: "crosslink_count",
+                        frames_encoded = 1u64,
+                        encode_us = cycle_start.elapsed().as_micros() as u64
+                    );
+                    sent_seq += 1;
+                    has_sent_visual = true;
+                    Some(DesktopPacket::Patch {
+                        seq: sent_seq,
+                        frame_w,
+                        frame_h,
+                        x,
+                        y,
+                        width,
+                        height,
+                        is_png,
+                        cursor,
+                        data,
+                    })
+                }
                 DesktopCaptureOutcome::Unchanged => {
                     if has_sent_visual {
                         let cursor_moved = cursor != last_cursor;
@@ -545,6 +576,7 @@ impl KvmEngine {
             max_width: 1920,
             max_height: 1080,
             prefer_h264: false,
+            allow_lossless_patches: false,
             target_fps: 60,
         };
         let (req_tx, mut res_rx) = spawn_capture_worker(output.clone(), cap_cfg)?;
@@ -599,7 +631,8 @@ impl KvmEngine {
                     cached = Some((width, height, data));
                     should_send = true;
                 }
-                DesktopCaptureOutcome::Frame(DesktopFramePayload::H264 { .. }) => {}
+                DesktopCaptureOutcome::Frame(DesktopFramePayload::H264 { .. })
+                | DesktopCaptureOutcome::Frame(DesktopFramePayload::Patch { .. }) => {}
                 DesktopCaptureOutcome::Unchanged => {
                     if cached.is_some() {
                         let cursor_moved = cursor != last_cursor;
@@ -730,7 +763,8 @@ impl KvmEngine {
             let wire_seq = match &packet {
                 DesktopPacket::H264 { seq, .. }
                 | DesktopPacket::Jpeg { seq, .. }
-                | DesktopPacket::Heartbeat { seq, .. } => *seq,
+                | DesktopPacket::Heartbeat { seq, .. }
+                | DesktopPacket::Patch { seq, .. } => *seq,
             };
             let _ = fb_tx.try_send(DesktopFeedback::Ack { seq: wire_seq });
             let notify = {
@@ -775,8 +809,8 @@ fn sample_cursor(output: &DesktopOutput) -> Option<(f32, f32)> {
     let (x, y) = get_cursor_position();
     let m = &output.monitor;
     let cursor = (
-        x.saturating_sub(m.x) as f32 / m.width as f32,
-        y.saturating_sub(m.y) as f32 / m.height as f32,
+        x.saturating_sub(m.x) as f32 / (m.width - 1).max(1) as f32,
+        y.saturating_sub(m.y) as f32 / (m.height - 1).max(1) as f32,
     );
     Some(cursor).filter(in_bounds)
 }
@@ -786,24 +820,24 @@ fn default_v2_bitrate(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> u32 {
     let h = src_h.min(max_h);
     let pixels = (w as u64) * (h as u64);
     if pixels >= 3840 * 2000 {
-        40_000_000
+        80_000_000
     } else if pixels >= 2560 * 1400 {
-        28_000_000
+        60_000_000
     } else if pixels >= 1920 * 1000 {
-        20_000_000
+        45_000_000
     } else {
-        12_000_000
+        28_000_000
     }
 }
 
 fn adapt_bitrate(current: u32, max_bps: u32, ewma_send_ms: f64, in_flight: u64) -> u32 {
-    let min_bps = 4_000_000u32.min(max_bps);
-    if in_flight >= 3 || ewma_send_ms > 22.0 {
-        ((current as f64) * 0.80).round().max(min_bps as f64) as u32
-    } else if in_flight >= 2 || ewma_send_ms > 12.0 {
+    let min_bps = 10_000_000u32.min(max_bps);
+    if in_flight >= 3 || ewma_send_ms > 24.0 {
+        ((current as f64) * 0.82).round().max(min_bps as f64) as u32
+    } else if in_flight >= 2 || ewma_send_ms > 14.0 {
         ((current as f64) * 0.92).round().max(min_bps as f64) as u32
-    } else if in_flight <= 1 && ewma_send_ms < 6.0 {
-        (current + 1_500_000).min(max_bps)
+    } else if in_flight <= 1 && ewma_send_ms < 7.0 {
+        (current + 3_000_000).min(max_bps)
     } else {
         current
     }
@@ -870,6 +904,41 @@ pub(super) fn valid_packet(pkt: &DesktopPacket) -> bool {
         DesktopPacket::Heartbeat { cursor, .. } => {
             !cursor.as_ref().is_some_and(|xy| !in_bounds(xy))
         }
+        DesktopPacket::Patch {
+            frame_w,
+            frame_h,
+            x,
+            y,
+            width,
+            height,
+            is_png,
+            cursor,
+            data,
+            ..
+        } => {
+            if !(2..=3840).contains(frame_w)
+                || !(2..=2160).contains(frame_h)
+                || (*frame_w as u64) * (*frame_h as u64) > 8_388_608
+                || *width == 0
+                || *height == 0
+                || x.checked_add(*width).is_none_or(|end| end > *frame_w)
+                || y.checked_add(*height).is_none_or(|end| end > *frame_h)
+                || data.is_empty()
+                || data.len() > 8 * 1024 * 1024
+                || cursor.as_ref().is_some_and(|xy| !in_bounds(xy))
+            {
+                return false;
+            }
+            let fmt = if *is_png {
+                image::ImageFormat::Png
+            } else {
+                image::ImageFormat::Jpeg
+            };
+            image::ImageReader::with_format(std::io::Cursor::new(data), fmt)
+                .into_dimensions()
+                .ok()
+                == Some((*width, *height))
+        }
     }
 }
 
@@ -932,12 +1001,12 @@ mod tests {
 
     #[test]
     fn adaptive_bitrate_backs_off_and_recovers() {
-        let max_bps = 28_000_000;
+        let max_bps = 60_000_000;
         let mut br = max_bps;
-        for _ in 0..15 {
-            br = adapt_bitrate(br, max_bps, 25.0, 3);
+        for _ in 0..20 {
+            br = adapt_bitrate(br, max_bps, 28.0, 3);
         }
-        assert_eq!(br, 4_000_000);
+        assert_eq!(br, 10_000_000);
         for _ in 0..30 {
             br = adapt_bitrate(br, max_bps, 3.0, 0);
         }

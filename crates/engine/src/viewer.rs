@@ -25,6 +25,16 @@ pub enum ViewerPacketKind {
         is_still_refresh: bool,
         data: Arc<[u8]>,
     },
+    Patch {
+        frame_w: u32,
+        frame_h: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        is_png: bool,
+        data: Arc<[u8]>,
+    },
     Heartbeat,
 }
 
@@ -265,6 +275,47 @@ impl Viewer {
                         kind: ViewerPacketKind::Heartbeat,
                     });
                 }
+            }
+            DesktopPacket::Patch {
+                frame_w,
+                frame_h,
+                x,
+                y,
+                width,
+                height,
+                is_png,
+                cursor,
+                data,
+                ..
+            } => {
+                self.has_visual_frame = true;
+                let is_fullscreen = x == 0 && y == 0 && width == frame_w && height == frame_h;
+                if is_fullscreen {
+                    // Full-screen original frame supersedes any earlier queued patches/frames.
+                    self.queue.clear();
+                } else if self.queue.len() >= MAX_VIEWER_QUEUE {
+                    // Never drop partial dirty rects out of order; ask sender for a fresh keyframe.
+                    self.queue.clear();
+                    self.awaiting_keyframe = true;
+                    if let Some(tx) = self.feedback_tx.as_ref() {
+                        let _ = tx.try_send(DesktopFeedback::RequestKeyFrame);
+                    }
+                    return;
+                }
+                self.queue.push_back(ViewerPacket {
+                    seq: self.seq,
+                    cursor,
+                    kind: ViewerPacketKind::Patch {
+                        frame_w,
+                        frame_h,
+                        x,
+                        y,
+                        width,
+                        height,
+                        is_png,
+                        data: Arc::from(data),
+                    },
+                });
             }
         }
     }
@@ -534,12 +585,12 @@ impl KvmEngine {
     }
 
     fn effective_cursor_opt(&self, fallback: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        // Once active remote control starts, the Host's absolute cursor position is the single
+        // source of truth (matching the exact `MouseMoveAbs` sent to Windows). Never bounce back
+        // to delayed video-frame cursor samples.
         if self.desktop_viewer_active.load(Ordering::Acquire) {
-            let last_ms = self.desktop_cursor_ms.load(Ordering::Acquire);
-            if last_ms != 0 && now_epoch_ms().saturating_sub(last_ms) < 80 {
-                if let Some(live) = unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire)) {
-                    return Some(live);
-                }
+            if let Some(live) = unpack_cursor(self.desktop_cursor_packed.load(Ordering::Acquire)) {
+                return Some(live);
             }
         }
         fallback

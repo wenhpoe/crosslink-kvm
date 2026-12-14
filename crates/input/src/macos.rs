@@ -158,6 +158,9 @@ extern "C" {
         display_count: *mut u32,
     ) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+    fn CGDisplayModeRelease(mode: *const c_void);
     fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
     fn CGDisplayHideCursor(display: u32) -> i32;
@@ -425,12 +428,26 @@ pub fn get_screen_info() -> ScreenInfo {
             min_y = min_y.min(y);
             max_x = max_x.max(x + w);
             max_y = max_y.max(y + h);
+            let scale_factor = {
+                let mode = CGDisplayCopyDisplayMode(id);
+                if !mode.is_null() {
+                    let px_w = CGDisplayModeGetPixelWidth(mode) as f32;
+                    CGDisplayModeRelease(mode);
+                    if w > 0 && px_w > 0.0 {
+                        (px_w / w as f32).clamp(1.0, 4.0)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                }
+            };
             monitors.push(MonitorRect {
                 x,
                 y,
                 width: w.max(1),
                 height: h.max(1),
-                scale_factor: 1.0,
+                scale_factor,
                 is_primary: id == main_id,
             });
         }

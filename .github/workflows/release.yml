@@ -69,14 +69,16 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 无屏模式升级为硬件 H.264 远程桌面引擎并修复花屏竖线
+            ## CrossLink KVM v__VERSION__ — 无屏模式原画级清晰度引擎与鼠标定位修复
 
-            - **修复 v0.3.8 整屏竖线问题**：修正 Windows WIC JPEG 编码器 24bpp BGR 像素格式协商与对齐，全面补充编解码逐像素色彩校验。
-            - **硬件 H.264 远程桌面流（原生最高 4K 60fps）**：Windows 工作机新增 DXGI → D3D11 VideoProcessor（GPU NV12）→ Media Foundation 硬件 H.264 零拷贝编码（自动优先 NVENC / QuickSync / AMF，无硬编自动回退微软内置软编），按主控物理分辨率 1:1 原生传输，告别 1080p 强制压缩模糊。
-            - **动态 60fps + 静态 4:4:4 文字锐化**：拖动窗口、滚动页面与播放视频走全双工滑动窗口 H.264 视频流（主控端 WebCodecs `VideoDecoder` 硬件解码）；画面静止 180ms 后自动补发一帧 4:4:4 原生高清静态帧，让小号文字接近本地显示器清晰度；静止期仅发极小心跳包，带宽占用接近零。
-            - 建议主控与工作机两端同步升级至 `v__VERSION__` 以启用 H.264 硬件流媒体通道（单端升级仍自动兼容旧版协议）。
+            - **彻底修复鼠标定位偏移与左右跳动**：无屏模式改用有序 TCP 控制流直接发送精准绝对坐标 `MouseMoveAbs`，并锁定主控本地坐标为唯一权威光源，彻底消除 UDP 相对位移漂移及延迟帧回拉导致的左右横跳。
+            - **1:1 原生分辨率原画 + 无损 PNG 脏矩形补丁**：
+              - 强制保持 Windows 工作机 1:1 原生分辨率（最高 4K `3840×2160`），修复 macOS Retina 缩放因子识别，不再把 2K/4K 工作机压缩到 1080p。
+              - H.264 动态流拉满局域网原画参数（45–80 Mbps、`MaxQP = 18`、High Profile CABAC），停顿 **80ms** 立刻补发 **Bit-for-Bit 真无损 PNG 原画定格**（超大高熵照片自动切换 4:4:4 `q=97` 超清帧）。
+              - 新增 DXGI `GetFrameDirtyRects` 局部脏矩形原画保真：打字、闪烁光标、悬停高亮、弹出菜单等小区域更新（≤ 18% 屏面积）直接发送几 KB 的无损 PNG 局部补丁，不再退回 4:2:0 把整屏文字变糊。
+            - 建议主控与工作机两端同步升级至 `v__VERSION__` 体验原画与零漂移鼠标（单端升级仍自动兼容旧版）。
 
-            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.9/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
+            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.10/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

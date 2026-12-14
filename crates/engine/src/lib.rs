@@ -68,6 +68,16 @@ use uuid::Uuid;
 const CLIPBOARD_IMAGE_BULK_THRESHOLD: usize = 64 * 1024;
 const MOUSE_COALESCE_WINDOW: Duration = Duration::from_millis(4);
 
+#[inline]
+fn screen_norm_coords(screen: &ScreenInfo, x: i32, y: i32) -> (f32, f32) {
+    let max_dx = (screen.virtual_width - 1).max(1) as f32;
+    let max_dy = (screen.virtual_height - 1).max(1) as f32;
+    (
+        ((x - screen.virtual_x) as f32 / max_dx).clamp(0.0, 1.0),
+        ((y - screen.virtual_y) as f32 / max_dy).clamp(0.0, 1.0),
+    )
+}
+
 #[cfg(target_os = "windows")]
 #[link(name = "winmm")]
 extern "system" {
@@ -369,33 +379,13 @@ impl KvmEngine {
         let clipboard = Arc::new(ClipboardManager::new(cb_opts));
         let (events_tx, _) = broadcast::channel(256);
 
-        let default_viewer_caps = {
-            let primary = local_screen
-                .monitors
-                .iter()
-                .find(|m| m.is_primary)
-                .or_else(|| local_screen.monitors.first());
-            let (mw, mh) = primary
-                .map(|m| {
-                    let scale = if m.scale_factor.is_finite() && m.scale_factor > 0.5 {
-                        m.scale_factor as f64
-                    } else {
-                        1.0
-                    };
-                    // On Windows/Linux `m.width` is already physical px; on macOS it is logical points.
-                    let mult = if cfg!(target_os = "macos") { scale } else { 1.0 };
-                    (
-                        ((m.width as f64 * mult).round() as u32).clamp(1920, 3840),
-                        ((m.height as f64 * mult).round() as u32).clamp(1080, 2160),
-                    )
-                })
-                .unwrap_or((1920, 1080));
-            DesktopStreamConfig {
-                supports_h264: cfg!(any(windows, target_os = "macos")),
-                max_width: mw,
-                max_height: mh,
-                target_fps: 60,
-            }
+        let default_viewer_caps = DesktopStreamConfig {
+            supports_h264: cfg!(any(windows, target_os = "macos")),
+            // Preserve the Windows workstation's native resolution 1:1 (up to 4K 3840x2160)
+            // so Retina / 2K / 4K screens never get downscaled to 1080p before display.
+            max_width: 3840,
+            max_height: 2160,
+            target_fps: 60,
         };
 
         let inner = Arc::new(RwLock::new(RuntimeInner {
@@ -3038,12 +3028,9 @@ impl KvmEngine {
                     capture.enter_remote_mode(anchor_x, anchor_y);
                 }
                 if let Some(hr) = hot_remote.as_ref() {
-                    let vw = hr.screen.virtual_width.max(1) as f32;
-                    let vh = hr.screen.virtual_height.max(1) as f32;
-                    self.update_desktop_cursor(
-                        (hr.cursor_x - hr.screen.virtual_x) as f32 / vw,
-                        (hr.cursor_y - hr.screen.virtual_y) as f32 / vh,
-                    );
+                    let (norm_x, norm_y) =
+                        screen_norm_coords(&hr.screen, hr.cursor_x, hr.cursor_y);
+                    self.update_desktop_cursor(norm_x, norm_y);
                 }
                 self.emit_overlay(OverlayEffectEvent::EdgePortal {
                     edge,
@@ -3097,12 +3084,25 @@ impl KvmEngine {
                                     hr.cursor_x = nx;
                                     hr.cursor_y = ny;
                                     if self.desktop_viewer_active.load(Ordering::Relaxed) {
-                                        let vw = hr.screen.virtual_width.max(1) as f32;
-                                        let vh = hr.screen.virtual_height.max(1) as f32;
-                                        self.update_desktop_cursor(
-                                            (nx - min_x) as f32 / vw,
-                                            (ny - min_y) as f32 / vh,
-                                        );
+                                        let (norm_x, norm_y) =
+                                            screen_norm_coords(&hr.screen, nx, ny);
+                                        self.update_desktop_cursor(norm_x, norm_y);
+                                        // In headless desktop mode, send ordered absolute coordinates
+                                        // over TCP_NODELAY so the Host SVG cursor and Windows cursor
+                                        // stay 100% locked together with zero UDP drift or bounce.
+                                        if hr
+                                            .control_tx
+                                            .try_send(ControlMessage::Input(
+                                                InputEvent::MouseMoveAbs { norm_x, norm_y },
+                                            ))
+                                            .is_err()
+                                        {
+                                            tracing::trace!(
+                                                target: "crosslink_count",
+                                                queue_full = 1u64
+                                            );
+                                        }
+                                        return;
                                     }
                                     let sent_udp = hr
                                         .udp_peer
@@ -3434,6 +3434,13 @@ impl KvmEngine {
                                     *cx = clamped_x;
                                     *cy = clamped_y;
                                 }
+                                let headless_active =
+                                    self.desktop_viewer_active.load(Ordering::Relaxed);
+                                let (norm_x, norm_y) =
+                                    screen_norm_coords(&screen, clamped_x, clamped_y);
+                                if headless_active {
+                                    self.update_desktop_cursor(norm_x, norm_y);
+                                }
                                 refreshed_hot = Some(HotRemoteState {
                                     version: self.hot_state_version.load(Ordering::Acquire),
                                     device_id,
@@ -3449,11 +3456,19 @@ impl KvmEngine {
                                     udp_peer: cur_udp.clone(),
                                     key_mode,
                                 });
-                                forward_packet = Some((
-                                    cur_tx,
-                                    cur_udp,
-                                    InputEvent::MouseMoveRel { dx: sdx, dy: sdy },
-                                ));
+                                forward_packet = Some(if headless_active {
+                                    (
+                                        cur_tx,
+                                        None,
+                                        InputEvent::MouseMoveAbs { norm_x, norm_y },
+                                    )
+                                } else {
+                                    (
+                                        cur_tx,
+                                        cur_udp,
+                                        InputEvent::MouseMoveRel { dx: sdx, dy: sdy },
+                                    )
+                                });
                             }
                         }
                         InputEvent::MouseWheel { dx, dy } => {

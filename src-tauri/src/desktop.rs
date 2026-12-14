@@ -155,37 +155,64 @@ pub(super) async fn desktop_frame(
         .map_err(|_| "会话已结束".to_string())?;
     tracing::trace!(target: "crosslink_count", frame_received = 1u64);
 
-    let (kind_byte, extra_flag, width, height, ts_us, payload): (u8, u8, u32, u32, u64, &[u8]) =
-        match &pkt.kind {
-            crosslink_engine::ViewerPacketKind::H264 {
-                width,
-                height,
-                timestamp_us,
-                is_keyframe,
-                data,
-            } => (
-                1u8,
-                if *is_keyframe { 2u8 } else { 0u8 },
-                *width,
-                *height,
-                *timestamp_us,
-                data.as_ref(),
-            ),
-            crosslink_engine::ViewerPacketKind::Jpeg {
-                width,
-                height,
-                is_still_refresh,
-                data,
-            } => (
-                2u8,
-                if *is_still_refresh { 2u8 } else { 0u8 },
-                *width,
-                *height,
-                0u64,
-                data.as_ref(),
-            ),
-            crosslink_engine::ViewerPacketKind::Heartbeat => (3u8, 0u8, 0, 0, 0, &[]),
-        };
+    let (kind_byte, extra_flag, width, height, ts_us, rect_hdr, payload): (
+        u8,
+        u8,
+        u32,
+        u32,
+        u64,
+        Option<[u32; 4]>,
+        &[u8],
+    ) = match &pkt.kind {
+        crosslink_engine::ViewerPacketKind::H264 {
+            width,
+            height,
+            timestamp_us,
+            is_keyframe,
+            data,
+        } => (
+            1u8,
+            if *is_keyframe { 2u8 } else { 0u8 },
+            *width,
+            *height,
+            *timestamp_us,
+            None,
+            data.as_ref(),
+        ),
+        crosslink_engine::ViewerPacketKind::Jpeg {
+            width,
+            height,
+            is_still_refresh,
+            data,
+        } => (
+            2u8,
+            if *is_still_refresh { 2u8 } else { 0u8 },
+            *width,
+            *height,
+            0u64,
+            None,
+            data.as_ref(),
+        ),
+        crosslink_engine::ViewerPacketKind::Heartbeat => (3u8, 0u8, 0, 0, 0, None, &[]),
+        crosslink_engine::ViewerPacketKind::Patch {
+            frame_w,
+            frame_h,
+            x,
+            y,
+            width,
+            height,
+            is_png,
+            data,
+        } => (
+            4u8,
+            if *is_png { 2u8 } else { 0u8 },
+            *frame_w,
+            *frame_h,
+            0u64,
+            Some([*x, *y, *width, *height]),
+            data.as_ref(),
+        ),
+    };
 
     let (cur_flag, cx, cy) = match pkt.cursor {
         Some((x, y)) => (1u8, x, y),
@@ -193,7 +220,8 @@ pub(super) async fn desktop_frame(
     };
     let flags = cur_flag | extra_flag;
 
-    let mut out = Vec::with_capacity(36 + payload.len());
+    let extra_len = if rect_hdr.is_some() { 16 } else { 0 };
+    let mut out = Vec::with_capacity(36 + extra_len + payload.len());
     out.extend_from_slice(&pkt.seq.to_le_bytes());
     out.push(kind_byte);
     out.push(flags);
@@ -203,6 +231,12 @@ pub(super) async fn desktop_frame(
     out.extend_from_slice(&ts_us.to_le_bytes());
     out.extend_from_slice(&cx.to_le_bytes());
     out.extend_from_slice(&cy.to_le_bytes());
+    if let Some([rx, ry, rw, rh]) = rect_hdr {
+        out.extend_from_slice(&rx.to_le_bytes());
+        out.extend_from_slice(&ry.to_le_bytes());
+        out.extend_from_slice(&rw.to_le_bytes());
+        out.extend_from_slice(&rh.to_le_bytes());
+    }
     out.extend_from_slice(payload);
     Ok(IpcResponse::new(out))
 }

@@ -39,18 +39,22 @@ pub struct DesktopCaptureConfig {
     /// Viewer's physical pixel budget (up to 3840x2160). Native resolution is kept 1:1 when it fits.
     pub max_width: u32,
     pub max_height: u32,
-    /// When true, prefer hardware/software H.264 video streaming + 4:4:4 sharp still refresh.
+    /// When true, prefer hardware/software H.264 video streaming + sharp still refresh.
     /// When false (legacy v1 peer or no WebCodecs), emit sharp 4:4:4 JPEG frames.
     pub prefer_h264: bool,
+    /// When true (Desktop v3), emit lossless PNG still frames and dirty-rect lossless patches
+    /// so text and UI stay pixel-identical to a native monitor during typing/hovering.
+    pub allow_lossless_patches: bool,
     pub target_fps: u8,
 }
 
 impl Default for DesktopCaptureConfig {
     fn default() -> Self {
         Self {
-            max_width: 1920,
-            max_height: 1080,
+            max_width: 3840,
+            max_height: 2160,
             prefer_h264: false,
+            allow_lossless_patches: false,
             target_fps: 60,
         }
     }
@@ -72,6 +76,17 @@ pub enum DesktopFramePayload {
         data: Vec<u8>,
         /// True when this is a sharp 4:4:4 still-frame refresh emitted after H.264 motion settles.
         is_still_refresh: bool,
+    },
+    /// Lossless PNG or 4:4:4 near-lossless image patch (full-screen or dirty-rect region).
+    Patch {
+        frame_w: u32,
+        frame_h: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        is_png: bool,
+        data: Vec<u8>,
     },
 }
 

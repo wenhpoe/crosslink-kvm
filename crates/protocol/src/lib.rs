@@ -463,6 +463,20 @@ pub enum DesktopPacket {
         seq: u64,
         cursor: Option<(f32, f32)>,
     },
+    /// Lossless PNG or near-lossless 4:4:4 image patch (full-screen or dirty-rect region)
+    /// drawn directly onto `(x, y, width, height)` of a `frame_w x frame_h` canvas (Desktop v3).
+    Patch {
+        seq: u64,
+        frame_w: u32,
+        frame_h: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        is_png: bool,
+        cursor: Option<(f32, f32)>,
+        data: Vec<u8>,
+    },
 }
 
 /// Host -> Client full-duplex upstream feedback on Desktop Stream v2.

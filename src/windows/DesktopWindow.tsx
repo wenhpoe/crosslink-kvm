@@ -3,12 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import "../components/desktop-mode.css";
 
 const PACKET_HEADER_BYTES = 36;
+const PATCH_RECT_BYTES = 16;
 const KIND_H264 = 1;
 const KIND_JPEG = 2;
 const KIND_HEARTBEAT = 3;
+const KIND_PATCH = 4;
 const FLAG_HAS_CURSOR = 1;
 const FLAG_KEY_OR_STILL = 2;
-const CURSOR_RECONCILE_IDLE_MS = 80;
 
 function computeContentRect(frameW: number, frameH: number) {
   const vw = window.innerWidth;
@@ -104,13 +105,9 @@ async function detectH264DecoderSupport(): Promise<boolean> {
 }
 
 function measurePhysicalBudget(): { maxWidth: number; maxHeight: number } {
-  const dpr = Math.max(1, window.devicePixelRatio || 1);
-  const screenW = Math.round((window.screen?.width || window.innerWidth || 1920) * dpr);
-  const screenH = Math.round((window.screen?.height || window.innerHeight || 1080) * dpr);
-  return {
-    maxWidth: Math.min(3840, Math.max(1920, screenW)),
-    maxHeight: Math.min(2160, Math.max(1080, screenH)),
-  };
+  // Always request native workstation resolution (up to 4K 3840x2160) so 2K/4K/Retina
+  // desktops are streamed 1:1 original quality without pre-downscaling blur.
+  return { maxWidth: 3840, maxHeight: 2160 };
 }
 
 export function DesktopWindow() {
@@ -179,7 +176,7 @@ export function DesktopWindow() {
     async function runSession(sessionId: string) {
       let sessionEnded = false;
       let cursorStarted = false;
-      let lastLocalCursorAt = 0;
+      let hasLocalCursor = false;
       let after = 0;
       let rendered = 0;
       let firstVisualDrawn = false;
@@ -317,7 +314,7 @@ export function DesktopWindow() {
                 afterSeq = view.getUint32(0, true);
                 const nx = view.getFloat32(4, true);
                 const ny = view.getFloat32(8, true);
-                lastLocalCursorAt = performance.now();
+                hasLocalCursor = true;
                 setCursor(nx, ny);
               }
               await nextAnimationFrame();
@@ -455,17 +452,50 @@ export function DesktopWindow() {
               }
               return;
             }
+          } else if (kind === KIND_PATCH) {
+            if (payload.byteLength <= PATCH_RECT_BYTES) {
+              after = seq;
+              continue;
+            }
+            const patchX = view.getUint32(PACKET_HEADER_BYTES, true);
+            const patchY = view.getUint32(PACKET_HEADER_BYTES + 4, true);
+            const patchW = view.getUint32(PACKET_HEADER_BYTES + 8, true);
+            const patchH = view.getUint32(PACKET_HEADER_BYTES + 12, true);
+            const imgSlice = new Uint8Array(buf, PACKET_HEADER_BYTES + PATCH_RECT_BYTES);
+            const mime = isKeyOrStill ? "image/png" : "image/jpeg";
+            try {
+              const bitmap = await createImageBitmap(new Blob([imgSlice], { type: mime }));
+              try {
+                if (cancelled || !canvas || !ctx) {
+                  sessionEnded = true;
+                  return;
+                }
+                ensureCanvasSize(width, height);
+                ctx.drawImage(bitmap, patchX, patchY, patchW, patchH);
+                firstVisualDrawn = true;
+                if (lastH264SubmittedTs >= 0) {
+                  stillBarrierTs = lastH264SubmittedTs;
+                }
+              } finally {
+                bitmap.close();
+              }
+            } catch {
+              requestKeyframeNext = true;
+              after = seq;
+              continue;
+            }
           } else if (kind === KIND_HEARTBEAT) {
             // Keepalive / cursor-only packet; never confirms initial paint before a visual frame.
           }
 
-          const localIdle = performance.now() - lastLocalCursorAt >= CURSOR_RECONCILE_IDLE_MS;
-          if (hasCursor) {
-            if (localIdle || !cursorVisible) {
+          // Once the Host local absolute cursor stream is active, keep it as the single source
+          // of truth so delayed remote frame cursor samples never pull the cursor back and forth.
+          if (!hasLocalCursor) {
+            if (hasCursor) {
               setCursor(cx, cy);
+            } else {
+              hideCursor();
             }
-          } else if (localIdle) {
-            hideCursor();
           }
 
           after = seq;

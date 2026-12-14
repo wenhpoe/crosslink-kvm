@@ -1,6 +1,7 @@
 use super::*;
 use crate::recovery_tests::isolated_engine;
 use crosslink_net::crypto::{compute_auth_proof, verify_auth_proof};
+use image::ImageEncoder;
 use tempfile::TempDir;
 
 fn route(engine: &Arc<KvmEngine>, event: CapturedEvent) {
@@ -287,6 +288,7 @@ async fn encrypted_video_rejects_wrong_request_before_accepting_valid_frame() {
             let mut client = client.unwrap();
             assert!(server.desktop_capable && client.desktop_capable);
             assert!(server.desktop_v2_capable && client.desktop_v2_capable);
+            let server_v3 = server.desktop_v3_capable;
             let receiver = engine.clone();
             let task = tokio::spawn(async move { receiver.receive_desktop(server).await });
             let request_key = if valid { key } else { [0; 32] };
@@ -362,6 +364,44 @@ async fn encrypted_video_rejects_wrong_request_before_accepting_valid_frame() {
                         ..
                     }
                 ));
+
+                // 4. Send a Desktop v3 lossless PNG dirty-rect Patch and verify validation + delivery.
+                assert!(server_v3 && client.desktop_v3_capable);
+                let mut png_bytes = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png_bytes)
+                    .write_image(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120], 2, 2, image::ExtendedColorType::Rgb8)
+                    .unwrap();
+                let patch = DesktopPacket::Patch {
+                    seq: 3,
+                    frame_w: 2560,
+                    frame_h: 1440,
+                    x: 100,
+                    y: 200,
+                    width: 2,
+                    height: 2,
+                    is_png: true,
+                    cursor: Some((0.5, 0.25)),
+                    data: png_bytes,
+                };
+                client.writer.send(&patch).await.unwrap();
+                assert_eq!(
+                    client.reader.recv::<DesktopFeedback>().await.unwrap(),
+                    DesktopFeedback::Ack { seq: 3 }
+                );
+                let pkt3 = engine.wait_desktop_packet(&id, 2, 2, false).await.unwrap();
+                assert!(matches!(
+                    pkt3.kind,
+                    ViewerPacketKind::Patch {
+                        frame_w: 2560,
+                        frame_h: 1440,
+                        x: 100,
+                        y: 200,
+                        width: 2,
+                        height: 2,
+                        is_png: true,
+                        ..
+                    }
+                ));
             } else {
                 assert!(reply.is_err());
                 assert_eq!(engine.viewer_active(&id), Some(false));
@@ -411,6 +451,49 @@ async fn legacy_v1_peer_still_works_seamlessly_when_v2_not_advertised() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn headless_mouse_sends_absolute_coords_and_never_bounces_to_delayed_frame_cursor() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let mut rx = configure(&engine);
+    let _mac = configure_mac(&engine);
+    let left = || CapturedEvent::LocalMouseMove { x: 0, y: 270 };
+    route(&engine, left());
+    let id = engine.inner.read().viewer.as_ref().unwrap().id.clone();
+    render(&engine, &id);
+    route(&engine, left());
+    // Drain DesktopStream + Enter + TopologySync emitted on entry
+    while rx.try_recv().is_ok() {}
+
+    // Move cursor inside the headless desktop (left into screen: dx = -120, dy = 40)
+    route(
+        &engine,
+        CapturedEvent::RemoteInput(InputEvent::MouseMoveRel { dx: -120, dy: 40 }),
+    );
+    let sent = rx.try_recv().expect("headless mode must send MouseMoveAbs over TCP");
+    let (sent_nx, sent_ny) = match sent {
+        ControlMessage::Input(InputEvent::MouseMoveAbs { norm_x, norm_y }) => (norm_x, norm_y),
+        other => panic!("expected MouseMoveAbs, got {other:?}"),
+    };
+
+    // Even if a delayed video frame arrives much later carrying an outdated cursor (0.1, 0.1),
+    // the Host's authoritative absolute cursor must NOT bounce back to the stale value!
+    engine.desktop_cursor_ms.store(1, Ordering::Release); // simulate > 80ms idle
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        let mut stale = frame();
+        stale.cursor = Some((0.1, 0.1));
+        v.push_v1_frame(Arc::new(stale));
+    }
+    let pkt = engine.wait_desktop_packet(&id, 1, 0, false).await.unwrap();
+    let (cur_x, cur_y) = pkt.cursor.expect("cursor present");
+    assert!(
+        (cur_x - sent_nx).abs() < 1e-4 && (cur_y - sent_ny).abs() < 1e-4,
+        "cursor bounced to stale frame cursor ({cur_x},{cur_y}) instead of staying at ({sent_nx},{sent_ny})"
+    );
 }
 
 #[tokio::test]

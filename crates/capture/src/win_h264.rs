@@ -27,8 +27,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFMediaType_Video, MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFTEnumEx,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxQP,
+    CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -81,17 +83,17 @@ pub(crate) fn compute_stream_dims(src_w: u32, src_h: u32, max_w: u32, max_h: u32
     (even_w, even_h)
 }
 
-/// Choose a high-clarity LAN default bitrate based on stream pixel count.
+/// Choose an ultra-sharp LAN-native bitrate based on stream pixel count so motion stays crisp.
 pub(crate) fn default_lan_bitrate(width: u32, height: u32) -> u32 {
     let pixels = (width as u64) * (height as u64);
     if pixels >= 3840 * 2000 {
-        40_000_000
+        80_000_000
     } else if pixels >= 2560 * 1400 {
-        28_000_000
+        60_000_000
     } else if pixels >= 1920 * 1000 {
-        20_000_000
+        45_000_000
     } else {
-        12_000_000
+        28_000_000
     }
 }
 
@@ -671,8 +673,8 @@ impl MfH264Encoder {
     }
 
     pub(crate) fn set_bitrate(&mut self, bitrate: u32) {
-        let clamped = bitrate.clamp(2_000_000, 60_000_000);
-        if clamped.abs_diff(self.bitrate) < 1_000_000 {
+        let clamped = bitrate.clamp(10_000_000, 100_000_000);
+        if clamped.abs_diff(self.bitrate) < 2_000_000 {
             return;
         }
         self.bitrate = clamped;
@@ -680,7 +682,7 @@ impl MfH264Encoder {
             unsafe {
                 let v = VARIANT::from(clamped);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-                let max_v = VARIANT::from((clamped as u64 * 3 / 2).min(80_000_000) as u32);
+                let max_v = VARIANT::from((clamped as u64 * 3 / 2).min(120_000_000) as u32);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_v);
             }
         }
@@ -1207,9 +1209,10 @@ impl MfH264Encoder {
 
         let codec_api = transform.cast::<ICodecAPI>().ok();
         if let Some(api) = codec_api.as_ref() {
-            // Configure low-latency zero-B-frame encoding before setting media types (some IHVs require pre-config).
+            // Configure low-latency zero-B-frame near-original quality encoding before setting media types.
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+            let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
             let _ = api.SetValue(
                 &CODECAPI_AVEncCommonRateControlMode,
                 &VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
@@ -1217,9 +1220,12 @@ impl MfH264Encoder {
             let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate));
             let _ = api.SetValue(
                 &CODECAPI_AVEncCommonMaxBitRate,
-                &VARIANT::from((bitrate as u64 * 3 / 2).min(80_000_000) as u32),
+                &VARIANT::from((bitrate as u64 * 3 / 2).min(120_000_000) as u32),
             );
-            let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(88u32));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(98u32));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(70u32));
+            let _ = api.SetValue(&CODECAPI_AVEncVideoMinQP, &VARIANT::from(4u32));
+            let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(18u32));
             let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 2));
         }
 
@@ -1281,6 +1287,7 @@ impl MfH264Encoder {
         if let Some(api) = codec_api.as_ref() {
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+            let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
             if api
                 .SetValue(
                     &CODECAPI_AVEncCommonRateControlMode,
@@ -1296,9 +1303,12 @@ impl MfH264Encoder {
             let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate));
             let _ = api.SetValue(
                 &CODECAPI_AVEncCommonMaxBitRate,
-                &VARIANT::from((bitrate as u64 * 3 / 2).min(80_000_000) as u32),
+                &VARIANT::from((bitrate as u64 * 3 / 2).min(120_000_000) as u32),
             );
-            let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(92u32));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(98u32));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(70u32));
+            let _ = api.SetValue(&CODECAPI_AVEncVideoMinQP, &VARIANT::from(4u32));
+            let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(18u32));
             let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 2));
         }
 
