@@ -1,8 +1,17 @@
 # CrossLink KVM 版本变更日志（Changelog）
 
-本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.8` 的功能演进、底层重构与稳定性修复。
+本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.9` 的功能演进、底层重构与稳定性修复。
 
 ---
+
+## [v0.3.9] — 2026-12-14
+### 无屏模式硬件 H.264 远程桌面引擎与竖线修复
+- **彻底修复 `v0.3.8` 整屏竖线**：修正 Windows WIC JPEG 编码器 32bpp→24bpp BGR 格式协商错位，强制校验像素格式并新增逐像素 RGB 解码校验单测。
+- **GPU 零拷贝 H.264 视频流（最高 4K 60fps 原生清晰度）**：Windows 工作机基于 DXGI Desktop Duplication + D3D11 VideoProcessor (BGRA→NV12) + Media Foundation H.264 MFT（自动优先 NVENC / QuickSync / AMF 硬件编码，无硬编或异构显卡自动回退），按主控实际物理分辨率 1:1 原生传输，不再强压至 1080p。
+- **动态 60fps + 静态 180ms 4:4:4 锐化补帧**：运动期走全双工滑动窗口 H.264 视频流（消除每帧 Stop-and-Wait RTT 停等），静止 180ms 后自动补发 1 帧 4:4:4 原生高清静态帧提升文字锐利度，静止期仅发极小心跳包。
+- **主控端 WebCodecs 硬件解码**：`DesktopWindow.tsx` 接入 `VideoDecoder` Annex-B 硬件解码，支持动态 SPS codec 提取、断帧自动 IDR 自愈与不支持 WebCodecs 环境的自动回退，并保持对旧版 v1 协议完全向后兼容。
+
+[查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.9/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
 
 ## [v0.3.8] — 2026-12-14
 ### 无屏模式低延迟优化

@@ -101,8 +101,16 @@ pub(super) async fn desktop_wait_session(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     after_id: String,
+    supports_h264: Option<bool>,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
 ) -> Result<String, String> {
     let label = window.label();
+    if let (Some(h264), Some(mw), Some(mh)) = (supports_h264, max_width, max_height) {
+        if label == DESKTOP_WINDOW_LABEL || label.starts_with("desktop-") {
+            state.engine.set_desktop_viewer_caps(h264, mw, mh, 60);
+        }
+    }
     if let Some(bound) = label.strip_prefix("desktop-") {
         if after_id == bound || state.engine.viewer_active(bound).is_none() {
             return Err("会话已结束".into());
@@ -119,11 +127,17 @@ pub(super) async fn desktop_wait_session(
         .ok_or_else(|| "应用正在退出".into())
 }
 
-/// Binary long-poll frame delivery:
-/// - Confirms `rendered` (when > 0) in the same IPC call, eliminating the second roundtrip.
-/// - Wakes immediately via `tokio::sync::Notify` when a new frame arrives (zero 15ms polling).
-/// - Returns raw bytes `[seq: u64 LE][flags: u8][0; 3][cx: f32 LE][cy: f32 LE][jpeg...]` via
-///   `tauri::ipc::Response` (zero Base64, zero JSON serialization).
+/// Binary long-poll stream delivery (36-byte LE header + raw H.264 Annex-B or JPEG bytes):
+/// `[0..8] seq: u64 LE`
+/// `[8] kind: u8 (1 = H264, 2 = JPEG, 3 = Heartbeat)`
+/// `[9] flags: u8 (bit0 = has_cursor, bit1 = is_keyframe / is_still_refresh)`
+/// `[10..12] reserved: u16`
+/// `[12..16] width: u32 LE`
+/// `[16..20] height: u32 LE`
+/// `[20..28] timestamp_us: u64 LE`
+/// `[28..32] cx: f32 LE`
+/// `[32..36] cy: f32 LE`
+/// `[36..] raw payload`
 #[tauri::command]
 pub(super) async fn desktop_frame(
     window: tauri::WebviewWindow,
@@ -131,26 +145,65 @@ pub(super) async fn desktop_frame(
     id: String,
     after: u64,
     rendered: u64,
+    request_keyframe: Option<bool>,
 ) -> Result<IpcResponse, String> {
     validate_desktop_session_window(window.label(), &id)?;
-    let (seq, frame, cursor) = state
+    let pkt = state
         .engine
-        .wait_desktop_frame_raw(&id, after, rendered)
+        .wait_desktop_packet(&id, after, rendered, request_keyframe.unwrap_or(false))
         .await
         .map_err(|_| "会话已结束".to_string())?;
     tracing::trace!(target: "crosslink_count", frame_received = 1u64);
 
-    let mut out = Vec::with_capacity(20 + frame.jpeg.len());
-    out.extend_from_slice(&seq.to_le_bytes());
-    let (flags, cx, cy) = match cursor {
+    let (kind_byte, extra_flag, width, height, ts_us, payload): (u8, u8, u32, u32, u64, &[u8]) =
+        match &pkt.kind {
+            crosslink_engine::ViewerPacketKind::H264 {
+                width,
+                height,
+                timestamp_us,
+                is_keyframe,
+                data,
+            } => (
+                1u8,
+                if *is_keyframe { 2u8 } else { 0u8 },
+                *width,
+                *height,
+                *timestamp_us,
+                data.as_ref(),
+            ),
+            crosslink_engine::ViewerPacketKind::Jpeg {
+                width,
+                height,
+                is_still_refresh,
+                data,
+            } => (
+                2u8,
+                if *is_still_refresh { 2u8 } else { 0u8 },
+                *width,
+                *height,
+                0u64,
+                data.as_ref(),
+            ),
+            crosslink_engine::ViewerPacketKind::Heartbeat => (3u8, 0u8, 0, 0, 0, &[]),
+        };
+
+    let (cur_flag, cx, cy) = match pkt.cursor {
         Some((x, y)) => (1u8, x, y),
         None => (0u8, 0.0f32, 0.0f32),
     };
+    let flags = cur_flag | extra_flag;
+
+    let mut out = Vec::with_capacity(36 + payload.len());
+    out.extend_from_slice(&pkt.seq.to_le_bytes());
+    out.push(kind_byte);
     out.push(flags);
-    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&[0u8; 2]);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&ts_us.to_le_bytes());
     out.extend_from_slice(&cx.to_le_bytes());
     out.extend_from_slice(&cy.to_le_bytes());
-    out.extend_from_slice(&frame.jpeg);
+    out.extend_from_slice(payload);
     Ok(IpcResponse::new(out))
 }
 

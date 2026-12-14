@@ -2,9 +2,9 @@ pub mod audit;
 pub mod config;
 mod desktop;
 mod viewer;
-pub use viewer::ViewFrame;
+pub use viewer::{ViewFrame, ViewerPacket, ViewerPacketKind};
 use config::DisplayMode;
-use crosslink_protocol::DesktopStatus;
+use crosslink_protocol::{DesktopStatus, DesktopStreamConfig};
 mod permissions;
 mod session;
 #[cfg(test)]
@@ -332,6 +332,9 @@ pub struct KvmEngine {
     desktop_cursor_seq: AtomicU32,
     desktop_cursor_ms: AtomicU64,
     desktop_cursor_notify: Arc<tokio::sync::Notify>,
+    desktop_viewer_caps: RwLock<DesktopStreamConfig>,
+    desktop_caps_reported: AtomicBool,
+    desktop_caps_notify: Arc<tokio::sync::Notify>,
 }
 
 impl KvmEngine {
@@ -365,6 +368,35 @@ impl KvmEngine {
         };
         let clipboard = Arc::new(ClipboardManager::new(cb_opts));
         let (events_tx, _) = broadcast::channel(256);
+
+        let default_viewer_caps = {
+            let primary = local_screen
+                .monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| local_screen.monitors.first());
+            let (mw, mh) = primary
+                .map(|m| {
+                    let scale = if m.scale_factor.is_finite() && m.scale_factor > 0.5 {
+                        m.scale_factor as f64
+                    } else {
+                        1.0
+                    };
+                    // On Windows/Linux `m.width` is already physical px; on macOS it is logical points.
+                    let mult = if cfg!(target_os = "macos") { scale } else { 1.0 };
+                    (
+                        ((m.width as f64 * mult).round() as u32).clamp(1920, 3840),
+                        ((m.height as f64 * mult).round() as u32).clamp(1080, 2160),
+                    )
+                })
+                .unwrap_or((1920, 1080));
+            DesktopStreamConfig {
+                supports_h264: cfg!(any(windows, target_os = "macos")),
+                max_width: mw,
+                max_height: mh,
+                target_fps: 60,
+            }
+        };
 
         let inner = Arc::new(RwLock::new(RuntimeInner {
             role: DeviceRole::Stopped,
@@ -445,6 +477,9 @@ impl KvmEngine {
             desktop_cursor_seq: AtomicU32::new(0),
             desktop_cursor_ms: AtomicU64::new(0),
             desktop_cursor_notify: Arc::new(tokio::sync::Notify::new()),
+            desktop_viewer_caps: RwLock::new(default_viewer_caps),
+            desktop_caps_reported: AtomicBool::new(false),
+            desktop_caps_notify: Arc::new(tokio::sync::Notify::new()),
         });
 
         let diag = engine.cached_platform_diagnostics();

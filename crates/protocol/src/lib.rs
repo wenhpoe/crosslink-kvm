@@ -425,6 +425,53 @@ pub struct DesktopFrame {
     pub jpeg: Vec<u8>,
 }
 
+/// Host -> Client capability & resolution negotiation sent on `ChannelKind::Desktop` after v2 mutual proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopStreamConfig {
+    /// True when the Host viewer supports WebCodecs H.264 Annex-B decoding.
+    pub supports_h264: bool,
+    /// Host display physical pixel ceiling (up to 3840x2160) so native resolution is preserved when it fits.
+    pub max_width: u32,
+    pub max_height: u32,
+    pub target_fps: u8,
+}
+
+/// Client -> Host continuous video / sharp-still packets on Desktop Stream v2.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum DesktopPacket {
+    /// Zero-B-frame Annex-B H.264 access unit (IDR keyframes always carry SPS+PPS).
+    H264 {
+        seq: u64,
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        cursor: Option<(f32, f32)>,
+        data: Vec<u8>,
+    },
+    /// Native-resolution 4:4:4 sharp JPEG (post-motion text sharpening or non-H.264 fallback).
+    Jpeg {
+        seq: u64,
+        width: u32,
+        height: u32,
+        is_still_refresh: bool,
+        cursor: Option<(f32, f32)>,
+        data: Vec<u8>,
+    },
+    /// Lightweight keepalive & cursor update when the desktop is completely static.
+    Heartbeat {
+        seq: u64,
+        cursor: Option<(f32, f32)>,
+    },
+}
+
+/// Host -> Client full-duplex upstream feedback on Desktop Stream v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesktopFeedback {
+    Ack { seq: u64 },
+    RequestKeyFrame,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileDropBehavior {
     SaveOnly,

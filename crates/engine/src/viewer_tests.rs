@@ -271,6 +271,7 @@ async fn encrypted_video_rejects_wrong_request_before_accepting_valid_frame() {
         let dir = TempDir::new().unwrap();
         let engine = isolated_engine(&dir);
         let _rx = configure(&engine);
+        engine.set_desktop_viewer_caps(true, 2560, 1440, 60);
         let (id, key) = request(&engine);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -285,6 +286,7 @@ async fn encrypted_video_rejects_wrong_request_before_accepting_valid_frame() {
             let (server, client) = tokio::join!(accept, connect);
             let mut client = client.unwrap();
             assert!(server.desktop_capable && client.desktop_capable);
+            assert!(server.desktop_v2_capable && client.desktop_v2_capable);
             let receiver = engine.clone();
             let task = tokio::spawn(async move { receiver.receive_desktop(server).await });
             let request_key = if valid { key } else { [0; 32] };
@@ -294,10 +296,72 @@ async fn encrypted_video_rejects_wrong_request_before_accepting_valid_frame() {
             if valid {
                 let expected = compute_auth_proof(&key, &client.binding, "", b"desktop-receiver");
                 verify_auth_proof(&expected, &reply.unwrap()).unwrap();
-                client.writer.send(&frame()).await.unwrap();
-                client.reader.recv::<()>().await.unwrap();
-                assert!(engine.next_desktop_frame(&id, 0).is_some());
-                assert!(engine.next_desktop_frame(&id, 1).is_none());
+                // Host immediately sends negotiated stream caps on Desktop v2.
+                let cfg = client.reader.recv::<DesktopStreamConfig>().await.unwrap();
+                assert!(cfg.supports_h264);
+                assert_eq!((cfg.max_width, cfg.max_height, cfg.target_fps), (2560, 1440, 60));
+
+                // 1. Send an H.264 IDR keyframe and verify full-duplex Ack + viewer queue delivery.
+                let h264_key = DesktopPacket::H264 {
+                    seq: 1,
+                    width: 2560,
+                    height: 1440,
+                    timestamp_us: 0,
+                    is_keyframe: true,
+                    cursor: Some((0.5, 0.25)),
+                    data: vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x33, 0, 0, 0, 1, 0x65, 0x88],
+                };
+                client.writer.send(&h264_key).await.unwrap();
+                assert_eq!(
+                    client.reader.recv::<DesktopFeedback>().await.unwrap(),
+                    DesktopFeedback::Ack { seq: 1 }
+                );
+                let pkt1 = engine.wait_desktop_packet(&id, 0, 0, false).await.unwrap();
+                assert_eq!(pkt1.seq, 1);
+                assert!(matches!(
+                    pkt1.kind,
+                    ViewerPacketKind::H264 {
+                        width: 2560,
+                        height: 1440,
+                        is_keyframe: true,
+                        ..
+                    }
+                ));
+
+                // 2. Request a keyframe from the viewer -> Client receives RequestKeyFrame upstream!
+                let eng_c = engine.clone();
+                let id_c = id.clone();
+                let waiter = tokio::spawn(async move {
+                    eng_c.wait_desktop_packet(&id_c, 1, 1, true).await
+                });
+                assert_eq!(
+                    client.reader.recv::<DesktopFeedback>().await.unwrap(),
+                    DesktopFeedback::RequestKeyFrame
+                );
+
+                // 3. Send sharp 4:4:4 still refresh JPEG after confirming keyframe 1.
+                let f = frame();
+                let still = DesktopPacket::Jpeg {
+                    seq: 2,
+                    width: f.width,
+                    height: f.height,
+                    is_still_refresh: true,
+                    cursor: f.cursor,
+                    data: f.jpeg,
+                };
+                client.writer.send(&still).await.unwrap();
+                assert_eq!(
+                    client.reader.recv::<DesktopFeedback>().await.unwrap(),
+                    DesktopFeedback::Ack { seq: 2 }
+                );
+                let pkt2 = waiter.await.unwrap().unwrap();
+                assert!(matches!(
+                    pkt2.kind,
+                    ViewerPacketKind::Jpeg {
+                        is_still_refresh: true,
+                        ..
+                    }
+                ));
             } else {
                 assert!(reply.is_err());
                 assert_eq!(engine.viewer_active(&id), Some(false));
@@ -307,6 +371,46 @@ async fn encrypted_video_rejects_wrong_request_before_accepting_valid_frame() {
         }
         assert!(engine.inner.read().viewer.is_none());
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_v1_peer_still_works_seamlessly_when_v2_not_advertised() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = TempDir::new().unwrap();
+        let engine = isolated_engine(&dir);
+        let _rx = configure(&engine);
+        let (id, key) = request(&engine);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (local, screen, pin) = engine.local_identity();
+        let peer = engine.inner.read().peers["win"].identity.clone();
+
+        let accept = async {
+            let (stream, addr) = listener.accept().await.unwrap();
+            let mut conn = accept_handshake(stream, addr, local.clone(), screen.clone(), &pin)
+                .await
+                .unwrap();
+            conn.desktop_v2_capable = false;
+            conn
+        };
+        let connect = connect_handshake(&address, ChannelKind::Desktop, peer, screen.clone(), &pin);
+        let (server, client) = tokio::join!(accept, connect);
+        let mut client = client.unwrap();
+        let receiver = engine.clone();
+        let task = tokio::spawn(async move { receiver.receive_desktop(server).await });
+        let proof = compute_auth_proof(&key, &client.binding, "", b"desktop-sender");
+        client.writer.send(&proof).await.unwrap();
+        let reply = client.reader.recv::<[u8; 32]>().await.unwrap();
+        let expected = compute_auth_proof(&key, &client.binding, "", b"desktop-receiver");
+        verify_auth_proof(&expected, &reply).unwrap();
+        client.writer.send(&frame()).await.unwrap();
+        client.reader.recv::<()>().await.unwrap();
+        assert!(engine.next_desktop_frame(&id, 0).is_some());
+        drop(client);
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

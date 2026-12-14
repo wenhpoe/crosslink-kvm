@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod win_desktop;
+#[cfg(windows)]
+mod win_h264;
 
 use crosslink_input::{get_cursor_position, get_screen_info};
 use crosslink_protocol::{MonitorRect, StreamQuality};
@@ -31,10 +33,52 @@ pub struct CapturedFrame {
     pub jpeg_bytes: Vec<u8>,
 }
 
+/// Configuration for a persistent headless desktop capture session.
+#[derive(Debug, Clone, Copy)]
+pub struct DesktopCaptureConfig {
+    /// Viewer's physical pixel budget (up to 3840x2160). Native resolution is kept 1:1 when it fits.
+    pub max_width: u32,
+    pub max_height: u32,
+    /// When true, prefer hardware/software H.264 video streaming + 4:4:4 sharp still refresh.
+    /// When false (legacy v1 peer or no WebCodecs), emit sharp 4:4:4 JPEG frames.
+    pub prefer_h264: bool,
+    pub target_fps: u8,
+}
+
+impl Default for DesktopCaptureConfig {
+    fn default() -> Self {
+        Self {
+            max_width: 1920,
+            max_height: 1080,
+            prefer_h264: false,
+            target_fps: 60,
+        }
+    }
+}
+
+/// Encoded desktop frame emitted by `DesktopCapturer`.
+#[derive(Debug, Clone)]
+pub enum DesktopFramePayload {
+    H264 {
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        data: Vec<u8>,
+    },
+    Jpeg {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+        /// True when this is a sharp 4:4:4 still-frame refresh emitted after H.264 motion settles.
+        is_still_refresh: bool,
+    },
+}
+
 /// Outcome of a persistent headless desktop capture step.
 #[derive(Debug, Clone)]
 pub enum DesktopCaptureOutcome {
-    Frame(CapturedFrame),
+    Frame(DesktopFramePayload),
     /// Desktop pixels have not changed since the last encoded frame.
     Unchanged,
 }
@@ -47,13 +91,24 @@ pub struct DesktopCapturer;
 
 #[cfg(not(windows))]
 impl DesktopCapturer {
-    pub fn new(_output: crosslink_input::DesktopOutput) -> Result<Self, CaptureError> {
+    pub fn new(
+        _output: crosslink_input::DesktopOutput,
+        _config: DesktopCaptureConfig,
+    ) -> Result<Self, CaptureError> {
         Err(CaptureError::Failed("仅支持 Windows 被控机".into()))
     }
 
     pub fn is_dxgi_active(&self) -> bool {
         false
     }
+
+    pub fn is_h264_active(&self) -> bool {
+        false
+    }
+
+    pub fn request_keyframe(&mut self) {}
+
+    pub fn set_bitrate(&mut self, _bps: u32) {}
 
     pub fn capture_next(
         &mut self,
@@ -617,11 +672,18 @@ mod win_capture {
                         max_w,
                         &mut scratch.scaled_bgra,
                     );
-                    wic.encode_bgra(&scratch.scaled_bgra, dw, dh, dw * 4, jpeg_quality)
+                    wic.encode_bgra(&scratch.scaled_bgra, dw, dh, dw * 4, jpeg_quality, false)
                         .map(|jpeg_bytes| (dw, dh, jpeg_bytes))
                 } else {
-                    wic.encode_bgra(&scratch.bgra, w as u32, h as u32, (w as u32) * 4, jpeg_quality)
-                        .map(|jpeg_bytes| (w as u32, h as u32, jpeg_bytes))
+                    wic.encode_bgra(
+                        &scratch.bgra,
+                        w as u32,
+                        h as u32,
+                        (w as u32) * 4,
+                        jpeg_quality,
+                        false,
+                    )
+                    .map(|jpeg_bytes| (w as u32, h as u32, jpeg_bytes))
                 };
                 if let Ok((dst_w, dst_h, jpeg_bytes)) = encoded {
                     return Ok(CapturedFrame {

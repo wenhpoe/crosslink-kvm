@@ -1,5 +1,5 @@
 use super::*;
-use crosslink_protocol::DesktopFrame;
+use crosslink_protocol::{DesktopFeedback, DesktopFrame, DesktopPacket, DesktopStreamConfig};
 use serde::Serialize;
 use tokio::sync::Notify;
 
@@ -8,6 +8,32 @@ use tokio::sync::Notify;
 mod tests;
 
 const CURSOR_UNSET: u64 = u64::MAX;
+const MAX_VIEWER_QUEUE: usize = 12;
+
+#[derive(Clone)]
+pub enum ViewerPacketKind {
+    H264 {
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        data: Arc<[u8]>,
+    },
+    Jpeg {
+        width: u32,
+        height: u32,
+        is_still_refresh: bool,
+        data: Arc<[u8]>,
+    },
+    Heartbeat,
+}
+
+#[derive(Clone)]
+pub struct ViewerPacket {
+    pub seq: u64,
+    pub cursor: Option<(f32, f32)>,
+    pub kind: ViewerPacketKind,
+}
 
 #[inline]
 fn pack_cursor(x: f32, y: f32) -> u64 {
@@ -48,6 +74,10 @@ pub(super) struct Viewer {
     pub(super) key: [u8; 32],
     pub(super) connected: bool,
     pub(super) frame: Option<Arc<DesktopFrame>>,
+    pub(super) queue: VecDeque<ViewerPacket>,
+    pub(super) has_visual_frame: bool,
+    pub(super) awaiting_keyframe: bool,
+    pub(super) feedback_tx: Option<mpsc::Sender<DesktopFeedback>>,
     pub(super) received: Instant,
     pub(super) seq: u64,
     pub(super) frame_notify: Arc<Notify>,
@@ -91,6 +121,10 @@ impl Viewer {
             key: crosslink_net::crypto::random_nonce32(),
             connected: false,
             frame: None,
+            queue: VecDeque::with_capacity(MAX_VIEWER_QUEUE),
+            has_visual_frame: false,
+            awaiting_keyframe: false,
+            feedback_tx: None,
             received: Instant::now(),
             seq: 0,
             frame_notify: Arc::new(Notify::new()),
@@ -116,6 +150,131 @@ impl Viewer {
         }
         let limit = Duration::from_secs(2);
         self.received.elapsed() >= limit || self.refreshed.elapsed() >= limit
+    }
+
+    pub(super) fn push_v1_frame(&mut self, frame: Arc<DesktopFrame>) {
+        self.seq += 1;
+        self.received = Instant::now();
+        self.has_visual_frame = true;
+        let pkt = ViewerPacket {
+            seq: self.seq,
+            cursor: frame.cursor,
+            kind: ViewerPacketKind::Jpeg {
+                width: frame.width,
+                height: frame.height,
+                is_still_refresh: false,
+                data: Arc::from(frame.jpeg.as_slice()),
+            },
+        };
+        self.frame = Some(frame);
+        self.queue.clear();
+        self.queue.push_back(pkt);
+    }
+
+    pub(super) fn push_v2_packet(&mut self, pkt: DesktopPacket) {
+        self.seq += 1;
+        self.received = Instant::now();
+        match pkt {
+            DesktopPacket::H264 {
+                width,
+                height,
+                timestamp_us,
+                is_keyframe,
+                cursor,
+                data,
+                ..
+            } => {
+                self.has_visual_frame = true;
+                if is_keyframe {
+                    // A fresh IDR starts a clean dependency chain — drop stale backlog immediately.
+                    self.queue.clear();
+                    self.awaiting_keyframe = false;
+                } else if self.awaiting_keyframe {
+                    return;
+                } else if self.queue.len() >= MAX_VIEWER_QUEUE {
+                    // Viewer fell behind: drop backlog and request an immediate IDR so decoder never corrupts.
+                    self.queue.clear();
+                    self.awaiting_keyframe = true;
+                    if let Some(tx) = self.feedback_tx.as_ref() {
+                        let _ = tx.try_send(DesktopFeedback::RequestKeyFrame);
+                    }
+                    return;
+                }
+                self.queue.push_back(ViewerPacket {
+                    seq: self.seq,
+                    cursor,
+                    kind: ViewerPacketKind::H264 {
+                        width,
+                        height,
+                        timestamp_us,
+                        is_keyframe,
+                        data: Arc::from(data),
+                    },
+                });
+            }
+            DesktopPacket::Jpeg {
+                width,
+                height,
+                is_still_refresh,
+                cursor,
+                data,
+                ..
+            } => {
+                self.has_visual_frame = true;
+                if !is_still_refresh {
+                    self.frame = Some(Arc::new(DesktopFrame {
+                        width,
+                        height,
+                        cursor,
+                        jpeg: data.clone(),
+                    }));
+                    self.queue.retain(|p| !matches!(p.kind, ViewerPacketKind::Jpeg { is_still_refresh: false, .. }));
+                } else {
+                    self.queue.retain(|p| !matches!(p.kind, ViewerPacketKind::Jpeg { is_still_refresh: true, .. }));
+                }
+                if self.queue.len() >= MAX_VIEWER_QUEUE {
+                    if !is_still_refresh {
+                        self.queue.clear();
+                    } else {
+                        return;
+                    }
+                }
+                self.queue.push_back(ViewerPacket {
+                    seq: self.seq,
+                    cursor,
+                    kind: ViewerPacketKind::Jpeg {
+                        width,
+                        height,
+                        is_still_refresh,
+                        data: Arc::from(data),
+                    },
+                });
+            }
+            DesktopPacket::Heartbeat { cursor, .. } => {
+                if let Some(last) = self.queue.back_mut() {
+                    if matches!(last.kind, ViewerPacketKind::Heartbeat) {
+                        last.seq = self.seq;
+                        last.cursor = cursor;
+                        return;
+                    }
+                }
+                if self.queue.len() < MAX_VIEWER_QUEUE {
+                    self.queue.push_back(ViewerPacket {
+                        seq: self.seq,
+                        cursor,
+                        kind: ViewerPacketKind::Heartbeat,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn request_keyframe_locked(&mut self) {
+        self.queue.clear();
+        self.awaiting_keyframe = true;
+        if let Some(tx) = self.feedback_tx.as_ref() {
+            let _ = tx.try_send(DesktopFeedback::RequestKeyFrame);
+        }
     }
 }
 
@@ -220,6 +379,36 @@ impl KvmEngine {
         self.desktop_cursor_notify.notify_waiters();
     }
 
+    pub fn set_desktop_viewer_caps(
+        &self,
+        supports_h264: bool,
+        max_width: u32,
+        max_height: u32,
+        target_fps: u8,
+    ) {
+        let cfg = DesktopStreamConfig {
+            supports_h264,
+            max_width: max_width.clamp(640, 3840),
+            max_height: max_height.clamp(480, 2160),
+            target_fps: target_fps.clamp(15, 120),
+        };
+        *self.desktop_viewer_caps.write() = cfg;
+        self.desktop_caps_reported.store(true, Ordering::Release);
+        self.desktop_caps_notify.notify_waiters();
+    }
+
+    pub(super) async fn desktop_stream_config(&self) -> DesktopStreamConfig {
+        if !self.desktop_caps_reported.load(Ordering::Acquire) {
+            let notified = self.desktop_caps_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.desktop_caps_reported.load(Ordering::Acquire) {
+                let _ = tokio::time::timeout(Duration::from_millis(120), notified).await;
+            }
+        }
+        self.desktop_viewer_caps.read().clone()
+    }
+
     pub async fn wait_desktop_session(&self, after_id: &str) -> Option<String> {
         loop {
             if self.closing.load(Ordering::Acquire) {
@@ -244,28 +433,35 @@ impl KvmEngine {
         }
     }
 
-    /// Event-driven zero-polling wait for the next desktop frame (raw bytes, no Base64).
-    /// When `rendered > 0`, confirms the previous frame first in the same IPC roundtrip.
-    pub async fn wait_desktop_frame_raw(
+    /// Event-driven zero-polling wait for the next desktop stream packet (H.264 / sharp JPEG / Heartbeat).
+    /// Confirms `rendered` (when > 0) inline and optionally requests an immediate IDR keyframe.
+    pub async fn wait_desktop_packet(
         &self,
         id: &str,
         after: u64,
         rendered: u64,
-    ) -> Result<(u64, Arc<DesktopFrame>, Option<(f32, f32)>), ()> {
+        request_keyframe: bool,
+    ) -> Result<ViewerPacket, ()> {
+        if request_keyframe {
+            let mut g = self.inner.write();
+            if let Some(view) = g.viewer.as_mut().filter(|v| v.id == id && !v.expired()) {
+                view.request_keyframe_locked();
+            } else {
+                return Err(());
+            }
+        }
         if rendered > 0 && !self.confirm_frame(id, rendered) {
             return Err(());
         }
         loop {
             let notify = {
-                let g = self.inner.read();
-                let Some(view) = g.viewer.as_ref().filter(|v| v.id == id && !v.expired()) else {
+                let mut g = self.inner.write();
+                let Some(view) = g.viewer.as_mut().filter(|v| v.id == id && !v.expired()) else {
                     return Err(());
                 };
-                if view.seq > after {
-                    if let Some(frame) = view.frame.clone() {
-                        let cursor = self.effective_cursor(&frame);
-                        return Ok((view.seq, frame, cursor));
-                    }
+                if let Some(mut pkt) = Self::pop_next_packet_locked(view, after) {
+                    pkt.cursor = self.effective_cursor_opt(pkt.cursor);
+                    return Ok(pkt);
                 }
                 Arc::clone(&view.frame_notify)
             };
@@ -273,22 +469,71 @@ impl KvmEngine {
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let g = self.inner.read();
-                let Some(view) = g.viewer.as_ref().filter(|v| v.id == id && !v.expired()) else {
+                let mut g = self.inner.write();
+                let Some(view) = g.viewer.as_mut().filter(|v| v.id == id && !v.expired()) else {
                     return Err(());
                 };
-                if view.seq > after {
-                    if let Some(frame) = view.frame.clone() {
-                        let cursor = self.effective_cursor(&frame);
-                        return Ok((view.seq, frame, cursor));
-                    }
+                if let Some(mut pkt) = Self::pop_next_packet_locked(view, after) {
+                    pkt.cursor = self.effective_cursor_opt(pkt.cursor);
+                    return Ok(pkt);
                 }
             }
             let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
         }
     }
 
-    fn effective_cursor(&self, frame: &DesktopFrame) -> Option<(f32, f32)> {
+    fn pop_next_packet_locked(view: &mut Viewer, after: u64) -> Option<ViewerPacket> {
+        while let Some(front) = view.queue.front() {
+            if front.seq <= after {
+                view.queue.pop_front();
+            } else {
+                return view.queue.pop_front();
+            }
+        }
+        // Compatibility fallback if legacy tests populated `view.frame` directly without `push_*`.
+        if view.seq > after {
+            if let Some(frame) = view.frame.clone() {
+                return Some(ViewerPacket {
+                    seq: view.seq,
+                    cursor: frame.cursor,
+                    kind: ViewerPacketKind::Jpeg {
+                        width: frame.width,
+                        height: frame.height,
+                        is_still_refresh: false,
+                        data: Arc::from(frame.jpeg.as_slice()),
+                    },
+                });
+            }
+        }
+        None
+    }
+
+    /// Backwards-compatible wrapper used by existing tests.
+    pub async fn wait_desktop_frame_raw(
+        &self,
+        id: &str,
+        after: u64,
+        rendered: u64,
+    ) -> Result<(u64, Arc<DesktopFrame>, Option<(f32, f32)>), ()> {
+        let pkt = self.wait_desktop_packet(id, after, rendered, false).await?;
+        let frame = match pkt.kind {
+            ViewerPacketKind::Jpeg {
+                width,
+                height,
+                data,
+                ..
+            } => Arc::new(DesktopFrame {
+                width,
+                height,
+                cursor: pkt.cursor,
+                jpeg: data.to_vec(),
+            }),
+            _ => return Err(()),
+        };
+        Ok((pkt.seq, frame, pkt.cursor))
+    }
+
+    fn effective_cursor_opt(&self, fallback: Option<(f32, f32)>) -> Option<(f32, f32)> {
         if self.desktop_viewer_active.load(Ordering::Acquire) {
             let last_ms = self.desktop_cursor_ms.load(Ordering::Acquire);
             if last_ms != 0 && now_epoch_ms().saturating_sub(last_ms) < 80 {
@@ -297,7 +542,7 @@ impl KvmEngine {
                 }
             }
         }
-        frame.cursor
+        fallback
     }
 
     /// Event-driven live cursor stream for active headless desktop rendering (<4ms cursor feedback).
@@ -394,7 +639,7 @@ impl KvmEngine {
         let notify = {
             let mut g = self.inner.write();
             let Some(v) = g.viewer.as_mut().filter(|v| v.id == id) else { return false };
-            if seq <= v.rendered || seq > v.seq || v.frame.is_none() || v.expired() {
+            if seq <= v.rendered || seq > v.seq || (!v.has_visual_frame && v.frame.is_none()) || v.expired() {
                 return false;
             }
             let transitioned = v.phase == Phase::Waiting;
