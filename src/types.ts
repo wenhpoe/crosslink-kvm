@@ -153,6 +153,7 @@ export interface PlatformDiagnostics {
   display_server: string;
   capture_ready: boolean;
   inject_ready: boolean;
+  is_elevated?: boolean;
   warnings: string[];
 }
 

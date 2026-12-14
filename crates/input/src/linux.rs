@@ -112,6 +112,7 @@ pub fn check_diagnostics() -> PlatformDiagnostics {
         display_server,
         capture_ready: has_x11,
         inject_ready: has_uinput || has_x11,
+        is_elevated: false,
         warnings,
     }
 }

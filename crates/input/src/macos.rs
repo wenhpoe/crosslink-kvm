@@ -482,6 +482,7 @@ pub fn check_diagnostics() -> PlatformDiagnostics {
         display_server: "Quartz / CoreGraphics".to_string(),
         capture_ready: trusted,
         inject_ready: trusted,
+        is_elevated: false,
         warnings,
     }
 }

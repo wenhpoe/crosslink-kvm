@@ -202,6 +202,8 @@ export const OverlayWindow: React.FC = () => {
           setDragResult((cur) => (cur?.id === id ? null : cur));
         }, 4200);
       } else if (p.effect === "handoff_toast") {
+        const isWarning =
+          p.kind.includes("UIPI") || p.kind.includes("管理员") || p.kind.includes("连接中断");
         setToast({
           id,
           from_device: p.from_device,
@@ -210,7 +212,7 @@ export const OverlayWindow: React.FC = () => {
         });
         scheduleTimer(() => {
           setToast((cur) => (cur?.id === id ? null : cur));
-        }, 2300);
+        }, isWarning ? 5200 : 2300);
       }
     });
 
@@ -809,47 +811,98 @@ export const OverlayWindow: React.FC = () => {
         )}
       </AnimatePresence>
 
-      {/* Cross-OS Handoff Toast */}
+      {/* Cross-OS Handoff / Critical Warning Toast */}
       <AnimatePresence>
-        {toast && (
-          <motion.div
-            key={toast.id}
-            initial={{ opacity: 0, y: -22, x: "-50%" }}
-            animate={{ opacity: 1, y: 0, x: "-50%" }}
-            exit={{ opacity: 0, y: -22, x: "-50%" }}
-            style={{
-              position: "fixed",
-              top: 24,
-              left: "50%",
-              padding: "10px 18px",
-              borderRadius: 999,
-              background: "rgba(18,19,23,0.95)",
-              border: "1.5px solid rgba(34,197,94,0.7)",
-              boxShadow: "0 14px 34px rgba(0,0,0,0.45)",
-              color: "#fcfbf8",
-              display: "flex",
-              alignItems: "center",
-              gap: 10,
-              maxWidth: 520,
-            }}
-          >
-            <span style={{ color: "#22c55e", fontWeight: 800, fontSize: 12 }}>⚡ HANDOFF</span>
-            <span style={{ fontSize: 12.5, fontWeight: 600, whiteSpace: "nowrap" }}>
-              来自 {toast.from_device}
-            </span>
-            <span
+        {toast && (() => {
+          const isWarning =
+            toast.kind.includes("UIPI") ||
+            toast.kind.includes("管理员") ||
+            toast.kind.includes("连接中断");
+          if (isWarning) {
+            return (
+              <motion.div
+                key={toast.id}
+                initial={{ opacity: 0, y: -22, x: "-50%" }}
+                animate={{ opacity: 1, y: 0, x: "-50%" }}
+                exit={{ opacity: 0, y: -22, x: "-50%" }}
+                style={{
+                  position: "fixed",
+                  top: 24,
+                  left: "50%",
+                  padding: "12px 18px",
+                  borderRadius: 14,
+                  background: "rgba(18,19,23,0.96)",
+                  border: "1.5px solid rgba(245,158,11,0.85)",
+                  boxShadow: "0 16px 38px rgba(0,0,0,0.52), 0 0 22px rgba(245,158,11,0.18)",
+                  color: "#fcfbf8",
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 11,
+                  maxWidth: 640,
+                }}
+              >
+                <span
+                  style={{
+                    color: "#fbbf24",
+                    fontWeight: 900,
+                    fontSize: 15,
+                    lineHeight: 1.2,
+                    flexShrink: 0,
+                  }}
+                >
+                  ⚠
+                </span>
+                <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 750, color: "#fde68a" }}>
+                    {toast.kind} · {toast.from_device}
+                  </div>
+                  <div style={{ fontSize: 12, color: "#e4e4e7", lineHeight: 1.45 }}>
+                    {toast.preview}
+                  </div>
+                </div>
+              </motion.div>
+            );
+          }
+          return (
+            <motion.div
+              key={toast.id}
+              initial={{ opacity: 0, y: -22, x: "-50%" }}
+              animate={{ opacity: 1, y: 0, x: "-50%" }}
+              exit={{ opacity: 0, y: -22, x: "-50%" }}
               style={{
-                fontSize: 11.5,
-                color: "#a1a1aa",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
+                position: "fixed",
+                top: 24,
+                left: "50%",
+                padding: "10px 18px",
+                borderRadius: 999,
+                background: "rgba(18,19,23,0.95)",
+                border: "1.5px solid rgba(34,197,94,0.7)",
+                boxShadow: "0 14px 34px rgba(0,0,0,0.45)",
+                color: "#fcfbf8",
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+                maxWidth: 520,
               }}
             >
-              {toast.preview}
-            </span>
-          </motion.div>
-        )}
+              <span style={{ color: "#22c55e", fontWeight: 800, fontSize: 12 }}>⚡ HANDOFF</span>
+              <span style={{ fontSize: 12.5, fontWeight: 600, whiteSpace: "nowrap" }}>
+                来自 {toast.from_device}
+              </span>
+              <span
+                style={{
+                  fontSize: 11.5,
+                  color: "#a1a1aa",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {toast.preview}
+              </span>
+            </motion.div>
+          );
+        })()}
       </AnimatePresence>
     </div>
   );

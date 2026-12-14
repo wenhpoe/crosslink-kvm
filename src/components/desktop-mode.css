@@ -73,3 +73,50 @@
   transform: translate3d(-100px, -100px, 0);
   opacity: 0;
 }
+
+.remote-desktop-notice {
+  position: fixed;
+  top: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  pointer-events: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  max-width: min(680px, calc(100vw - 48px));
+  padding: 12px 18px;
+  border-radius: 14px;
+  background: rgba(16, 17, 22, 0.94);
+  border: 1.5px solid rgba(245, 158, 11, 0.88);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.62), 0 0 24px rgba(245, 158, 11, 0.18);
+  color: #fcfbf8;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.remote-desktop-notice-icon {
+  color: #fbbf24;
+  font-size: 16px;
+  font-weight: 900;
+  line-height: 1.25;
+  flex-shrink: 0;
+}
+
+.remote-desktop-notice-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.remote-desktop-notice-copy strong {
+  font-size: 13px;
+  font-weight: 750;
+  color: #fde68a;
+}
+
+.remote-desktop-notice-copy span {
+  font-size: 12px;
+  color: #e4e4e7;
+  line-height: 1.45;
+}

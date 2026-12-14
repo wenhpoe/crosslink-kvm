@@ -530,6 +530,48 @@ async fn repair_macos_accessibility(force_resign: bool) -> Result<String, String
     .map_err(|e| e.to_string())?
 }
 
+static RELAUNCHING_AS_ADMIN: AtomicBool = AtomicBool::new(false);
+
+async fn trigger_relaunch_as_admin(app: AppHandle, engine: Arc<KvmEngine>) -> Result<String, String> {
+    if crosslink_input::is_process_elevated() {
+        return Ok("当前已以管理员身份运行".into());
+    }
+    if RELAUNCHING_AS_ADMIN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("正在等待系统管理员授权确认，请先完成 UAC 弹窗".into());
+    }
+    let launched = tokio::task::spawn_blocking(crosslink_input::relaunch_as_admin)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|res| res.map_err(|e| e.to_string()));
+    if let Err(err) = launched {
+        RELAUNCHING_AS_ADMIN.store(false, Ordering::Release);
+        return Err(err);
+    }
+    tracing::info!(target: "crosslink_audit", event = "app.relaunch_admin");
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        engine.shutdown().await;
+        app.exit(0);
+    });
+    Ok("正在以管理员身份重启 CrossLink...".into())
+}
+
+#[tauri::command]
+#[tracing::instrument(target = "command", skip_all, err)]
+async fn relaunch_as_admin(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("只能在本机控制台执行管理员重启".into());
+    }
+    trigger_relaunch_as_admin(app, state.engine.clone()).await
+}
+
 #[tauri::command]
 async fn send_sidecar_input(
     state: State<'_, AppState>,
@@ -2121,6 +2163,10 @@ fn format_tray_tooltip(snap: &EngineSnapshot) -> String {
 pub fn run() {
     #[cfg(windows)]
     {
+        // When relaunched with UAC elevation (`--wait-pid <old_pid>`), wait for the previous
+        // non-elevated instance to finish shutting down before initializing audit markers,
+        // WebView2 user-data locks, or TCP/UDP 24800 listeners.
+        crosslink_input::wait_for_relaunch_parent_if_requested();
         // Opt out of Windows 11 EcoQoS CPU & timer throttling when minimized, and keep hidden
         // pre-warmed `#desktop` WebView2 decode responsive when `main` is minimized.
         crosslink_input::disable_background_throttling();
@@ -2179,24 +2225,38 @@ pub fn run() {
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 CrossLink", true, None::<&str>)?;
 
-            let tray_menu = Menu::with_items(
-                app,
-                &[
-                    &show_item,
-                    &snip_item,
-                    &close_pins_item,
-                    &vault_item,
-                    &handoff_item,
-                    &sonar_item,
-                    &lock_item,
-                    &sep1,
-                    &pause_item,
-                    &release_item,
-                    &stop_item,
-                    &sep2,
-                    &quit_item,
-                ],
-            )?;
+            let mut tray_items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![
+                &show_item,
+                &snip_item,
+                &close_pins_item,
+                &vault_item,
+                &handoff_item,
+                &sonar_item,
+                &lock_item,
+                &sep1,
+                &pause_item,
+                &release_item,
+                &stop_item,
+                &sep2,
+            ];
+            #[cfg(windows)]
+            let relaunch_admin_item = if !crosslink_input::is_process_elevated() {
+                Some(MenuItem::with_id(
+                    app,
+                    "relaunch_admin",
+                    "以管理员身份重启",
+                    true,
+                    None::<&str>,
+                )?)
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            if let Some(ref item) = relaunch_admin_item {
+                tray_items.push(item);
+            }
+            tray_items.push(&quit_item);
+            let tray_menu = Menu::with_items(app, &tray_items)?;
 
             let eng_menu = engine_setup.clone();
             let mut tray_builder = TrayIconBuilder::with_id("crosslink-tray")
@@ -2217,7 +2277,7 @@ pub fn run() {
                     let eng = eng_menu.clone();
                     let action = match event.id.as_ref() {
                         id @ ("show" | "snip" | "close_all_pins" | "vault" | "handoff" | "sonar" |
-                            "sync_lock" | "toggle_pause" | "release_focus" | "stop" | "quit") => id,
+                            "sync_lock" | "toggle_pause" | "release_focus" | "stop" | "relaunch_admin" | "quit") => id,
                         _ => "other",
                     };
                     tracing::info!(target: "crosslink_audit", event = "tray.action", action);
@@ -2275,6 +2335,14 @@ pub fn run() {
                             tauri::async_runtime::spawn(async move {
                                 if let Err(error) = eng.stop().await {
                                     tracing::warn!(target: "crosslink_audit", event = "session.stop_failed", error = %error);
+                                }
+                            });
+                        }
+                        "relaunch_admin" => {
+                            let app_admin = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(error) = trigger_relaunch_as_admin(app_admin, eng).await {
+                                    tracing::warn!(target: "crosslink_audit", event = "app.relaunch_admin_failed", error = %error);
                                 }
                             });
                         }
@@ -2496,7 +2564,44 @@ pub fn run() {
                                 OverlayEffectEvent::DragDropResult { .. } => {
                                     hide_delay_ms = 4800;
                                 }
+                                OverlayEffectEvent::HandoffToast { kind, .. }
+                                    if kind.contains("UIPI")
+                                        || kind.contains("管理员")
+                                        || kind.contains("连接中断") =>
+                                {
+                                    hide_delay_ms = 5600;
+                                }
                                 _ => {}
+                            }
+                            if let OverlayEffectEvent::HandoffToast {
+                                from_device,
+                                kind,
+                                preview,
+                            } = &effect
+                            {
+                                if kind.contains("UIPI")
+                                    || kind.contains("管理员")
+                                    || kind.contains("连接中断")
+                                {
+                                    if let Some(viewer_id) = eng_bg.current_viewer_id() {
+                                        #[cfg(target_os = "macos")]
+                                        let label = format!("desktop-{viewer_id}-0");
+                                        #[cfg(not(target_os = "macos"))]
+                                        let label = {
+                                            let _ = viewer_id;
+                                            "desktop".to_string()
+                                        };
+                                        let notice = serde_json::json!({
+                                            "title": format!("{kind} · {from_device}"),
+                                            "body": preview,
+                                        });
+                                        let _ = app_handle.emit_to(
+                                            &label,
+                                            "crosslink://desktop-notice",
+                                            notice,
+                                        );
+                                    }
+                                }
                             }
                             if should_show {
                                 if let Some(win) = ensure_overlay_window(&app_handle) {
@@ -2764,6 +2869,7 @@ pub fn run() {
             send_sidecar_input,
             open_accessibility_settings,
             repair_macos_accessibility,
+            relaunch_as_admin,
             trigger_snip,
             get_snip_session,
             close_snip_window,

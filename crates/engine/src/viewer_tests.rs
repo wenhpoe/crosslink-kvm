@@ -1533,3 +1533,86 @@ async fn repeated_rendered_seq_during_keyframe_recovery_never_kills_live_session
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn client_uipi_probe_gates_wire_message_by_capability_and_resets_after_clear() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let (tx, mut rx) = mpsc::channel(8);
+
+    // Older Host (uipi_notice_capable = false): never sends new ControlMessage variant,
+    // still logs locally so Client user sees the diagnostic warning.
+    engine.client_host_uipi_capable.store(false, Ordering::Release);
+    engine.handle_client_uipi_probe_result(&tx, true, 10_000);
+    assert!(rx.try_recv().is_err());
+
+    // Clear blocked state, enable capability -> next block sends InputBlockedByUipi immediately.
+    engine.handle_client_uipi_probe_result(&tx, false, 10_500);
+    engine.client_host_uipi_capable.store(true, Ordering::Release);
+    engine.handle_client_uipi_probe_result(&tx, true, 11_000);
+    assert_eq!(rx.try_recv().ok(), Some(ControlMessage::InputBlockedByUipi));
+
+    // Continuous block within 8s cooldown -> throttled.
+    engine.handle_client_uipi_probe_result(&tx, true, 15_000);
+    assert!(rx.try_recv().is_err());
+
+    // After 8s cooldown while still blocked -> notifies again.
+    engine.handle_client_uipi_probe_result(&tx, true, 19_500);
+    assert_eq!(rx.try_recv().ok(), Some(ControlMessage::InputBlockedByUipi));
+
+    // Focus leaves elevated app then re-enters -> alerts immediately without waiting 8s.
+    engine.handle_client_uipi_probe_result(&tx, false, 20_000);
+    engine.handle_client_uipi_probe_result(&tx, true, 20_500);
+    assert_eq!(rx.try_recv().ok(), Some(ControlMessage::InputBlockedByUipi));
+}
+
+#[tokio::test]
+async fn host_emits_alert_overlay_when_focused_peer_reports_uipi_block() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let _rx = configure(&engine);
+    let source = engine.inner.read().peers.get("win").unwrap().control_tx.clone();
+    // Even if decorative overlay_effects_enabled is false, critical UIPI alert must still fire!
+    engine.inner.write().config.overlay_effects_enabled = false;
+    let mut events = engine.subscribe();
+
+    // When focus is Local (not controlling "win"), ignore idle peer's UIPI notice.
+    engine.dispatch_host_incoming_control(
+        "win",
+        "WorkPC",
+        ControlMessage::InputBlockedByUipi,
+        &source,
+    );
+    assert!(events.try_recv().is_err());
+
+    // When Host focus is on "win", Host emits critical alert overlay toast.
+    engine.inner.write().active_target = ActiveTarget::Remote {
+        device_id: "win".into(),
+        device_name: "WorkPC".into(),
+        os: OsKind::Windows,
+        screen: ScreenInfo::default(),
+        cursor_x: 500,
+        cursor_y: 500,
+    };
+    engine.dispatch_host_incoming_control(
+        "win",
+        "WorkPC",
+        ControlMessage::InputBlockedByUipi,
+        &source,
+    );
+    let mut saw_remote_uipi = false;
+    while let Ok(ev) = events.try_recv() {
+        if let EngineEvent::OverlayEffect(OverlayEffectEvent::HandoffToast {
+            from_device,
+            kind,
+            preview,
+        }) = ev
+        {
+            if from_device == "WorkPC" && kind.contains("管理员") && preview.contains("以管理员身份重启")
+            {
+                saw_remote_uipi = true;
+            }
+        }
+    }
+    assert!(saw_remote_uipi);
+}

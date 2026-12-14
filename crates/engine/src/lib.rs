@@ -771,6 +771,11 @@ pub struct KvmEngine {
     desktop_viewer_caps: RwLock<HashMap<usize, DesktopStreamConfig>>,
     desktop_caps_reported: AtomicBool,
     desktop_caps_notify: Arc<tokio::sync::Notify>,
+    client_host_uipi_capable: AtomicBool,
+    client_uipi_last_check_ms: AtomicU64,
+    client_uipi_last_notice_ms: AtomicU64,
+    client_uipi_was_blocked: AtomicBool,
+    host_uipi_last_notice_ms: AtomicU64,
 }
 
 impl KvmEngine {
@@ -899,6 +904,11 @@ impl KvmEngine {
             desktop_viewer_caps: RwLock::new(HashMap::from([(0usize, default_viewer_caps)])),
             desktop_caps_reported: AtomicBool::new(false),
             desktop_caps_notify: Arc::new(tokio::sync::Notify::new()),
+            client_host_uipi_capable: AtomicBool::new(false),
+            client_uipi_last_check_ms: AtomicU64::new(0),
+            client_uipi_last_notice_ms: AtomicU64::new(0),
+            client_uipi_was_blocked: AtomicBool::new(false),
+            host_uipi_last_notice_ms: AtomicU64::new(0),
         });
 
         let diag = engine.cached_platform_diagnostics();
@@ -1437,6 +1447,11 @@ impl KvmEngine {
         if self.inner.read().config.overlay_effects_enabled {
             let _ = self.events_tx.send(EngineEvent::OverlayEffect(effect));
         }
+    }
+
+    /// Always deliver critical safety / Windows UIPI alerts even if decorative overlay effects are disabled.
+    fn emit_alert_overlay(&self, effect: OverlayEffectEvent) {
+        let _ = self.events_tx.send(EngineEvent::OverlayEffect(effect));
     }
 
     fn emit_ui_action(&self, action: UiActionEvent) {
@@ -2526,6 +2541,46 @@ impl KvmEngine {
             ControlMessage::PermissionStatus { inject_ready } => {
                 self.peer_permission_changed(peer_id, peer_name, inject_ready, source);
             }
+            ControlMessage::InputBlockedByUipi => {
+                let is_active_peer = {
+                    let g = self.inner.read();
+                    let valid_source = g
+                        .peers
+                        .get(peer_id)
+                        .is_some_and(|p| p.control_tx.same_channel(source));
+                    let focused = matches!(
+                        &g.active_target,
+                        ActiveTarget::Remote { device_id, .. } if device_id == peer_id
+                    );
+                    let viewing = g.viewer.as_ref().is_some_and(|v| v.peer == peer_id);
+                    valid_source && (focused || viewing)
+                };
+                if is_active_peer {
+                    let now = now_epoch_ms();
+                    let last = self.host_uipi_last_notice_ms.load(Ordering::Relaxed);
+                    if now.saturating_sub(last) >= 5_000
+                        && self
+                            .host_uipi_last_notice_ms
+                            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        self.push_log(
+                            "peer.uipi_blocked",
+                            "warn",
+                            format!(
+                                "被控机 {peer_name} 当前前台窗口以管理员权限运行（如任务管理器），普通权限无法注入键鼠。请在 {peer_name} 上点击「以管理员身份重启」CrossLink。"
+                            ),
+                        );
+                        self.emit_alert_overlay(OverlayEffectEvent::HandoffToast {
+                            from_device: peer_name.to_string(),
+                            kind: "远程管理员窗口保护".to_string(),
+                            preview: format!(
+                                "{peer_name} 前台为管理员窗口（如任务管理器），被控端普通权限无法注入键鼠；请在被控机点击「以管理员身份重启」，或按 Ctrl+Alt+Esc 返回"
+                            ),
+                        });
+                    }
+                }
+            }
             ControlMessage::FileDragTargetUpdate {
                 transfer_id,
                 target,
@@ -2928,10 +2983,10 @@ impl KvmEngine {
                         "warn",
                         "Windows 安全机制（UIPI）拦截：当前前台窗口以管理员权限运行，普通权限无法跨屏。请切换至普通窗口或以管理员身份运行 CrossLink。",
                     );
-                    self.emit_overlay(OverlayEffectEvent::HandoffToast {
+                    self.emit_alert_overlay(OverlayEffectEvent::HandoffToast {
                         from_device: "管理员窗口保护".to_string(),
                         kind: "Windows UIPI 拦截".to_string(),
-                        preview: "前台应用为管理员权限，请以管理员身份运行 CrossLink 以全程跨屏"
+                        preview: "前台应用为管理员权限，请点击「以管理员身份重启」以全程跨屏"
                             .to_string(),
                     });
                 }
@@ -4639,11 +4694,21 @@ impl KvmEngine {
                         let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
                         let (status_tx, mut status_rx) = watch::channel(DesktopStatus::Unsupported);
 
+                        eng.client_host_uipi_capable
+                            .store(conn.uipi_notice_capable, Ordering::Release);
+                        eng.client_uipi_was_blocked.store(false, Ordering::Release);
+                        eng.client_uipi_last_check_ms.store(0, Ordering::Relaxed);
+                        eng.client_uipi_last_notice_ms.store(0, Ordering::Relaxed);
+
                         // Launch zero-hop encrypted UDP Fast-Lane receiver on its own OS thread.
                         let udp_inj = injector_arc.clone();
                         let udp_inj_abs = injector_arc.clone();
                         let udp_paused = eng.paused_atomic.clone();
                         let udp_paused_abs = eng.paused_atomic.clone();
+                        let udp_eng_rel = eng.clone();
+                        let udp_eng_abs = eng.clone();
+                        let udp_ctrl_rel = ctrl_tx.clone();
+                        let udp_ctrl_abs = ctrl_tx.clone();
                         let udp_eng_ready = eng.clone();
                         let udp_stop = conn_stop_rx.clone();
                         let udp_rt = tokio::runtime::Handle::current();
@@ -4652,19 +4717,24 @@ impl KvmEngine {
                             udp_keys,
                             move |dx, dy| {
                                 if !udp_paused.load(Ordering::Relaxed) {
-                                    if udp_inj.inject(InputEvent::MouseMoveRel { dx, dy }, false).is_err() {
+                                    let failed = udp_inj
+                                        .inject(InputEvent::MouseMoveRel { dx, dy }, false)
+                                        .is_err();
+                                    if failed {
                                         tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
                                     }
+                                    udp_eng_rel.maybe_check_client_uipi(&udp_ctrl_rel, failed);
                                 }
                             },
                             move |norm_x, norm_y| {
                                 if !udp_paused_abs.load(Ordering::Relaxed) {
-                                    if udp_inj_abs
+                                    let failed = udp_inj_abs
                                         .inject(InputEvent::MouseMoveAbs { norm_x, norm_y }, false)
-                                        .is_err()
-                                    {
+                                        .is_err();
+                                    if failed {
                                         tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
                                     }
+                                    udp_eng_abs.maybe_check_client_uipi(&udp_ctrl_abs, failed);
                                 }
                             },
                             move || {
@@ -5192,6 +5262,8 @@ impl KvmEngine {
                             target_path: None,
                         });
                         let _ = conn_stop_tx.send(true);
+                        eng.client_host_uipi_capable.store(false, Ordering::Release);
+                        eng.client_uipi_was_blocked.store(false, Ordering::Release);
                         if injector_arc.release_all().is_err() {
                             tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
                         }
@@ -5248,6 +5320,66 @@ impl KvmEngine {
         Ok(())
     }
 
+    fn maybe_check_client_uipi(
+        self: &Arc<Self>,
+        reply_tx: &mpsc::Sender<ControlMessage>,
+        high_priority: bool,
+    ) {
+        if cfg!(not(windows)) || crosslink_input::is_process_elevated() {
+            return;
+        }
+        let now = now_epoch_ms();
+        let interval_ms = if high_priority { 350 } else { 750 };
+        let prev = self.client_uipi_last_check_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < interval_ms {
+            return;
+        }
+        if self
+            .client_uipi_last_check_ms
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let blocked = crosslink_input::is_foreground_elevated_blocked();
+        self.handle_client_uipi_probe_result(reply_tx, blocked, now);
+    }
+
+    pub(crate) fn handle_client_uipi_probe_result(
+        self: &Arc<Self>,
+        reply_tx: &mpsc::Sender<ControlMessage>,
+        blocked: bool,
+        now_ms: u64,
+    ) {
+        if !blocked {
+            self.client_uipi_was_blocked.store(false, Ordering::Release);
+            return;
+        }
+        let was_blocked = self.client_uipi_was_blocked.swap(true, Ordering::AcqRel);
+        let last_notice = self.client_uipi_last_notice_ms.load(Ordering::Relaxed);
+        if was_blocked && now_ms.saturating_sub(last_notice) < 8_000 {
+            return;
+        }
+        self.client_uipi_last_notice_ms
+            .store(now_ms, Ordering::Relaxed);
+        self.push_log(
+            "input.uipi_blocked",
+            "warn",
+            "Windows 安全机制（UIPI）拦截：当前前台窗口以管理员权限运行（如任务管理器），本机被控端普通权限无法注入键鼠。请点击「以管理员身份重启」。",
+        );
+        self.emit_alert_overlay(OverlayEffectEvent::HandoffToast {
+            from_device: "管理员窗口保护".to_string(),
+            kind: "Windows UIPI 拦截".to_string(),
+            preview: "当前前台为管理员窗口（如任务管理器），请在 CrossLink 点击「以管理员身份重启」"
+                .to_string(),
+        });
+        if self.client_host_uipi_capable.load(Ordering::Acquire) {
+            if reply_tx.try_send(ControlMessage::InputBlockedByUipi).is_err() {
+                tracing::trace!(target: "crosslink_count", queue_full = 1u64);
+            }
+        }
+    }
+
     /// Zero-HoL Client control dispatcher: Input, Enter, Leave, Ping, SonarPing execute inline
     /// with 0 `.await`s so clicks/keys/pings NEVER stall behind clipboard or file drag handling.
     fn dispatch_client_incoming_control(
@@ -5268,9 +5400,16 @@ impl KvmEngine {
                 if self.paused_atomic.load(Ordering::Relaxed) {
                     return;
                 }
-                if injector.inject(ev, false).is_err() {
+                let high_priority = matches!(
+                    ev,
+                    InputEvent::MouseButton { pressed: true, .. }
+                        | InputEvent::Key { pressed: true, .. }
+                );
+                let failed = injector.inject(ev, false).is_err();
+                if failed {
                     tracing::trace!(target: "crosslink_count", inject_failed = 1u64);
                 }
+                self.maybe_check_client_uipi(reply_tx, high_priority || failed);
             }
             ControlMessage::Ping { timestamp_ms } => {
                 if reply_tx.try_send(ControlMessage::Pong { timestamp_ms }).is_err() {

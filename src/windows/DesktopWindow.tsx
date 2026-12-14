@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "../components/desktop-mode.css";
 
 const PACKET_HEADER_BYTES = 36;
@@ -156,10 +157,44 @@ function parseDisplayIndex(): number {
   return Number.isFinite(n) && n >= 0 && n < 4 ? n : 0;
 }
 
+interface DesktopNotice {
+  id: number;
+  title: string;
+  body: string;
+}
+
 export function DesktopWindow() {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cursorRef = useRef<SVGSVGElement>(null);
+  const [notice, setNotice] = useState<DesktopNotice | null>(null);
+
+  useEffect(() => {
+    const displayIndex = parseDisplayIndex();
+    if (displayIndex !== 0) return;
+    let seq = 0;
+    let timer: number | null = null;
+    const unlisten = listen<{ title: string; body: string }>(
+      "crosslink://desktop-notice",
+      (ev) => {
+        const id = ++seq;
+        setNotice({ id, title: ev.payload.title, body: ev.payload.body });
+        if (timer !== null) {
+          window.clearTimeout(timer);
+        }
+        timer = window.setTimeout(() => {
+          setNotice((cur) => (cur?.id === id ? null : cur));
+          timer = null;
+        }, 5500);
+      },
+    );
+    return () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+      unlisten.then((fn) => fn());
+    };
+  }, []);
 
   useEffect(() => {
     const displayIndex = parseDisplayIndex();
@@ -226,6 +261,7 @@ export function DesktopWindow() {
     function clearStage() {
       hideCursor();
       applyStageCursor("default");
+      setNotice(null);
       if (canvas && ctx && canvas.width > 0 && canvas.height > 0) {
         ctx.fillStyle = "black";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -631,6 +667,15 @@ export function DesktopWindow() {
   return (
     <div ref={stageRef} className="remote-desktop-stage">
       <canvas ref={canvasRef} className="remote-desktop" aria-label="工作机桌面" />
+      {notice && (
+        <div className="remote-desktop-notice" role="alert">
+          <span className="remote-desktop-notice-icon" aria-hidden="true">⚠</span>
+          <div className="remote-desktop-notice-copy">
+            <strong>{notice.title}</strong>
+            <span>{notice.body}</span>
+          </div>
+        </div>
+      )}
       <svg
         ref={cursorRef}
         className="remote-desktop-cursor"

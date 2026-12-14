@@ -458,6 +458,8 @@ pub struct PlatformDiagnostics {
     pub display_server: String,
     pub capture_ready: bool,
     pub inject_ready: bool,
+    #[serde(default)]
+    pub is_elevated: bool,
     pub warnings: Vec<String>,
 }
 
@@ -753,6 +755,7 @@ pub fn check_platform_diagnostics() -> PlatformDiagnostics {
             display_server: "Unknown".into(),
             capture_ready: false,
             inject_ready: false,
+            is_elevated: false,
             warnings: vec!["Unsupported OS".into()],
         }
     }
@@ -1072,6 +1075,77 @@ pub fn disable_background_throttling() {
     }
 }
 
+/// Returns `true` when the current process runs with Windows Administrator elevation.
+/// Always `false` on non-Windows platforms.
+pub fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_process_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` on Windows when the current foreground window belongs to an elevated
+/// (Administrator) process while CrossLink itself is running non-elevated (UIPI blocks input).
+/// Always `false` on non-Windows platforms or when CrossLink is already elevated.
+pub fn is_foreground_elevated_blocked() -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_foreground_elevated_blocked()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Trigger the standard Windows UAC elevation prompt (`ShellExecuteW` with `"runas"`) to
+/// relaunch the current executable as Administrator, passing `--wait-pid <current_pid>` so the
+/// elevated instance waits cleanly for the non-elevated process to release sockets & hooks.
+pub fn relaunch_as_admin() -> Result<(), InputError> {
+    #[cfg(windows)]
+    {
+        windows::relaunch_as_admin()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(InputError::Unsupported(
+            "仅 Windows 支持以管理员身份重启".into(),
+        ))
+    }
+}
+
+/// Parse an optional `--wait-pid <pid>` CLI flag passed during an admin relaunch handoff.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_wait_pid<I, S>(args: I) -> Option<u32>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg.as_ref() == "--wait-pid" {
+            let next = iter.next()?;
+            return next.as_ref().trim().parse::<u32>().ok().filter(|&p| p > 0);
+        }
+    }
+    None
+}
+
+/// If launched with `--wait-pid <pid>` (during an elevated relaunch), wait up to 5 seconds
+/// for the previous non-elevated instance to shut down cleanly before acquiring ports/files.
+pub fn wait_for_relaunch_parent_if_requested() {
+    #[cfg(windows)]
+    {
+        if let Some(pid) = parse_wait_pid(std::env::args().skip(1)) {
+            windows::wait_for_process_exit(pid, 5000);
+        }
+    }
+}
+
 /// Immediately lock the local OS desktop/screen (used by Sync Lock).
 pub fn lock_workstation() -> Result<(), InputError> {
     #[cfg(windows)]
@@ -1291,5 +1365,18 @@ mod tests {
             false,
             KeyCode::KeyA
         ));
+    }
+
+    #[test]
+    fn parses_relaunch_wait_pid_flag() {
+        assert_eq!(parse_wait_pid(["--wait-pid", "4242"]), Some(4242));
+        assert_eq!(
+            parse_wait_pid(["--foo", "--wait-pid", "108", "--bar"]),
+            Some(108)
+        );
+        assert_eq!(parse_wait_pid(["--wait-pid", "0"]), None);
+        assert_eq!(parse_wait_pid(["--wait-pid", "not-a-pid"]), None);
+        assert_eq!(parse_wait_pid(["--wait-pid"]), None);
+        assert_eq!(parse_wait_pid(["--other"]), None);
     }
 }

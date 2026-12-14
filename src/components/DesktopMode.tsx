@@ -53,9 +53,16 @@ export function DesktopMode({ peer, profile, commit }: {
   );
 }
 
-export function DesktopConsent({ snapshot, run }: {
+export function DesktopConsent({
+  snapshot,
+  run,
+  elevatingAdmin,
+  onRelaunchAsAdmin,
+}: {
   snapshot: EngineSnapshot;
   run: (fn: () => Promise<unknown>) => Promise<void>;
+  elevatingAdmin?: boolean;
+  onRelaunchAsAdmin?: () => void;
 }) {
   const [pending, setPending] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -76,6 +83,7 @@ export function DesktopConsent({ snapshot, run }: {
   if (snapshot.role !== "client" || snapshot.local_os !== "windows" || !snapshot.client_connected_host) return null;
   const allowed = snapshot.desktop_allowed;
   const autoAllowed = snapshot.desktop_auto_allowed;
+  const isElevated = Boolean(snapshot.diagnostics?.is_elevated);
   async function change() {
     setPending(true);
     try {
@@ -112,12 +120,22 @@ export function DesktopConsent({ snapshot, run }: {
   const driver = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3";
   return (
     <section className="desktop-mode desktop-consent">
-      <strong>无屏模式 · {desktopLabel[status]}</strong>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <strong>无屏模式 · {desktopLabel[status]}</strong>
+        <span className={`tag-chip ${isElevated ? "ok" : "orange"}`}>
+          {isElevated ? "管理员权限" : "普通权限"}
+        </span>
+      </div>
       <p className="panel-desc">
         {status === "no_display" || status === "unsupported" || status === "paused"
           ? guidance[status]
           : consentHint}
       </p>
+      {!isElevated && (
+        <p className="panel-desc" style={{ color: "var(--signal-orange)" }}>
+          当前为普通权限：点击任务管理器等管理员窗口时 Windows UIPI 会拦截远程键鼠，建议以管理员身份重启。
+        </p>
+      )}
       <div className="desktop-actions">
         <button
           className="key-btn key-btn-sm"
@@ -135,6 +153,16 @@ export function DesktopConsent({ snapshot, run }: {
         >
           {autoAllowed ? "重启自动授权：已开" : "开启重启自动授权"}
         </button>
+        {!isElevated && onRelaunchAsAdmin && (
+          <button
+            className="key-btn key-btn-orange key-btn-sm"
+            disabled={elevatingAdmin}
+            onClick={onRelaunchAsAdmin}
+            title="通过系统 UAC 授权以管理员身份重启，重启后可操控任务管理器等高权限窗口"
+          >
+            {elevatingAdmin ? "等待 UAC 确认…" : "以管理员身份重启"}
+          </button>
+        )}
         <button className="key-btn key-btn-sm" onClick={() => run(() => openUrl(driver))}>
           下载管理器
         </button>

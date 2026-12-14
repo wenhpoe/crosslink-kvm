@@ -70,6 +70,7 @@ export const App: React.FC = () => {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [spinningRefresh, setSpinningRefresh] = useState(false);
   const [repairingPerms, setRepairingPerms] = useState(false);
+  const [elevatingAdmin, setElevatingAdmin] = useState(false);
   const [handoffBusy, setHandoffBusy] = useState(false);
   const bodyRef = useRef<HTMLElement | null>(null);
 
@@ -90,6 +91,20 @@ export const App: React.FC = () => {
       setErrorMsg(String(err));
     } finally {
       setRepairingPerms(false);
+    }
+  };
+
+  const handleRelaunchAsAdmin = async () => {
+    if (elevatingAdmin) return;
+    setErrorMsg(null);
+    setElevatingAdmin(true);
+    try {
+      const msg = await invoke<string>("relaunch_as_admin");
+      showToast(msg);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setElevatingAdmin(false);
     }
   };
 
@@ -867,7 +882,12 @@ export const App: React.FC = () => {
                         </button>
                       </div>
 
-                      <DesktopConsent snapshot={snapshot} run={runAction} />
+                      <DesktopConsent
+                        snapshot={snapshot}
+                        run={runAction}
+                        elevatingAdmin={elevatingAdmin}
+                        onRelaunchAsAdmin={handleRelaunchAsAdmin}
+                      />
                       <div style={{ marginTop: 15 }}>
                         <div
                           style={{
@@ -1216,7 +1236,9 @@ export const App: React.FC = () => {
                   theme={theme}
                   updater={updater}
                   repairingPerms={repairingPerms}
+                  elevatingAdmin={elevatingAdmin}
                   onRepairMacAccessibility={() => handleRepairMacAccessibility(true)}
+                  onRelaunchAsAdmin={handleRelaunchAsAdmin}
                   onRelaunchApp={() => relaunch().catch(() => {})}
                   onToggleTheme={handleToggleTheme}
                   onSaveConfig={(cfg: AppConfig) =>

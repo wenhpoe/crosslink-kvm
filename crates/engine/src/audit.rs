@@ -211,6 +211,7 @@ pub(crate) fn control(msg: &ControlMessage, direction: &'static str, remote: &st
         }
         SonarPing { .. } => "sonar",
         PermissionStatus { .. } => "permissions",
+        InputBlockedByUipi => "uipi_blocked",
         SnipStart => "snip",
         PinCarryDrop { pin_id } => {
             return tracing::info!(target:"crosslink_audit",event="pin.drop",peer=id(remote),phase=direction,pin_ref=id(pin_id))

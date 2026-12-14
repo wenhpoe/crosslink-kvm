@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::ffi::{c_void, OsString};
 use std::mem::size_of;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -48,9 +48,10 @@ use windows_sys::Win32::System::Ole::{
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess,
     OpenProcessToken, ProcessPowerThrottling, SetProcessInformation, SetThreadPriority,
-    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
+    WaitForSingleObject, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -471,11 +472,81 @@ pub fn get_screen_info() -> ScreenInfo {
     }
 }
 
+pub fn is_process_elevated() -> bool {
+    is_current_process_elevated()
+}
+
+pub fn is_foreground_elevated_blocked() -> bool {
+    is_foreground_window_elevated_blocked()
+}
+
+pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
+    unsafe {
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return;
+        }
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return;
+        }
+        let _ = WaitForSingleObject(handle, timeout_ms);
+        CloseHandle(handle);
+    }
+    // Brief grace window so Win32 releases sockets and WebView2 profile locks completely.
+    thread::sleep(Duration::from_millis(60));
+}
+
+pub fn relaunch_as_admin() -> Result<(), InputError> {
+    if is_current_process_elevated() {
+        return Ok(());
+    }
+    let exe_path = std::env::current_exe()
+        .map_err(|e| InputError::PermissionDenied(format!("无法定位当前程序路径: {e}")))?;
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let mut exe_w: Vec<u16> = exe_path.as_os_str().encode_wide().collect();
+    exe_w.push(0);
+    let params: Vec<u16> = format!("--wait-pid {}\0", unsafe { GetCurrentProcessId() })
+        .encode_utf16()
+        .collect();
+    let dir_w: Option<Vec<u16>> = exe_path.parent().map(|p| {
+        let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+        w.push(0);
+        w
+    });
+
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            exe_w.as_ptr(),
+            params.as_ptr(),
+            dir_w.as_ref().map_or(null(), |d| d.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+
+    if res > 32 {
+        Ok(())
+    } else {
+        let last_err = unsafe { GetLastError() };
+        const SE_ERR_ACCESSDENIED: isize = 5;
+        const ERROR_CANCELLED: u32 = 1223;
+        if res == SE_ERR_ACCESSDENIED || last_err == ERROR_CANCELLED {
+            Err(InputError::PermissionDenied("已取消管理员授权".into()))
+        } else {
+            Err(InputError::PermissionDenied(format!(
+                "请求管理员权限失败 (code={res}, err={last_err})"
+            )))
+        }
+    }
+}
+
 pub fn check_diagnostics() -> PlatformDiagnostics {
+    let elevated = is_current_process_elevated();
     let mut warnings = Vec::new();
-    if !is_current_process_elevated() {
+    if !elevated {
         warnings.push(
-            "提示：当前未以管理员身份运行。当管理员权限窗口（如任务管理器、管理员终端/IDE）位于前台或最小化后切到管理员窗口时，Windows UIPI 会拦截全局跨屏与输入；如需全程可用，请以管理员身份运行 CrossLink。"
+            "提示：当前未以管理员身份运行。当管理员权限窗口（如任务管理器、管理员终端/IDE）位于前台时，Windows UIPI 会拦截跨屏捕获或键鼠注入；点击「以管理员身份重启」即可全程无缝操控。"
                 .to_string(),
         );
     }
@@ -484,6 +555,7 @@ pub fn check_diagnostics() -> PlatformDiagnostics {
         display_server: "Win32 Desktop".to_string(),
         capture_ready: true,
         inject_ready: true,
+        is_elevated: elevated,
         warnings,
     }
 }

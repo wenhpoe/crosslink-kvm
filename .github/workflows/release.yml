@@ -69,17 +69,17 @@ jobs:
           tagName: v__VERSION__
           releaseName: "CrossLink KVM v__VERSION__"
           releaseBody: |
-            ## CrossLink KVM v__VERSION__ — 紧急修复无屏模式切入瞬间黑屏与切回主屏窗口残留
+            ## CrossLink KVM v__VERSION__ — Windows 一键管理员提权重启 & 远程 UIPI 实时拦截提醒
 
-            - **紧急修复无屏窗口切回主屏后黑屏残留无法隐藏**：
-              - 修复 `v0.3.12` 中 Windows 无屏窗口先调原生 `SetWindowPos(..., SWP_SHOWWINDOW)` 跳过 `window.show()` 导致 Tao 内部 `WindowFlags::VISIBLE` 停留在 `false`、进而使 `window.set_focus()` 与退出时 `window.hide()` 全部静默失效的严重缺陷。
-              - 改为始终经由 `window.show()` 同步可见状态后再锁定物理坐标与置顶层级，并在隐藏路径增加 Win32 `ShowWindow(SW_HIDE)` 双重兜底以及任意早退路径全量隐藏所有复用无屏窗，杜绝黑屏窗口残留。
-            - **彻底修复无屏切入 ~500ms 后画面瞬间变纯黑**：
-              - 修复 `DesktopWindow` 在触发关键帧恢复/解码队列抖动 `continue` 后重复提交已确认的 `rendered` 序号、导致 `confirm_frame_for` 误判失效并立刻终止视频流调用 `clearStage()` 刷黑的问题。
-              - 发送后立即清零待确认序号并在引擎侧对重复已确认序号幂等放行，同时放宽 GPU 解码队列抖动阈值（`5 → 10`）。
-            - 包含 `v0.3.12` 全部新特性：**双/多扩展屏无屏模式（Desktop v5）** 与 **无屏工作机重启/重连自动授权**。
+            - **Windows 进程权限状态与一键 UAC「以管理员身份重启」**：
+              - 在被控端无屏卡片、「精工调校 → 系统驱动与安全指纹」面板及 Windows 托盘菜单新增 `管理员权限 / 普通权限` 状态指示与一键「以管理员身份重启」入口。
+              - 通过标准 Windows UAC 提权重启，新管理员实例自动等待原进程优雅释放端口与钩子后再无缝接管，自动恢复连接与无屏自动授权，彻底解决操控任务管理器、设备管理器、管理员终端等高权限窗口时被系统拦截的问题。
+            - **被控端 Windows UIPI 拦截实时检测 & 主控/无屏顶栏清晰告警**：
+              - 普通权限 Windows 被控端在收到远程键鼠操作且前台为管理员窗口（如任务管理器）时，实时检测并通过向后兼容的加密控制信令通知主控端。
+              - 主控端普通跨屏浮层与无屏模式全屏画布顶部均立即弹出非阻塞琥珀色告警条（即使关闭装饰性边缘特效也会送达），明确告知原因与一键解决方式，不再出现"鼠标突然点不动"的静默困惑。
+            - 完整包含 `v0.3.13` 无屏窗口显示/隐藏与关键帧恢复修复，以及 `v0.3.12` 双/多扩展屏无屏模式与重启自动授权。
 
-            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.13/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
+            [查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.14/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

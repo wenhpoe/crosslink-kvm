@@ -410,6 +410,10 @@ pub enum ControlMessage {
         key: [u8; 32],
         count: u8,
     },
+    /// Client -> Host notification that Windows UIPI blocked input injection because the
+    /// remote foreground window (e.g. Task Manager) is running elevated while Client is not.
+    /// Only sent when peer advertises `uipi_notice_capable` in its handshake nonce.
+    InputBlockedByUipi,
 }
 
 /// Desktop video is negotiated separately from PiP and Sidecar.
@@ -765,5 +769,21 @@ mod tests {
         };
         let raw_bulk = encode_message(&bulk).unwrap();
         assert_eq!(decode_message::<BulkMessage>(&raw_bulk).unwrap(), bulk);
+    }
+
+    #[test]
+    fn uipi_blocked_control_message_appended_without_renumbering() {
+        let multi = ControlMessage::DesktopStreamMulti {
+            key: [7u8; 32],
+            count: 2,
+        };
+        let raw_multi = encode_message(&multi).unwrap();
+        assert_eq!(&raw_multi[..4], &30u32.to_le_bytes());
+        assert_eq!(decode_message::<ControlMessage>(&raw_multi).unwrap(), multi);
+
+        let uipi = ControlMessage::InputBlockedByUipi;
+        let raw_uipi = encode_message(&uipi).unwrap();
+        assert_eq!(raw_uipi, 31u32.to_le_bytes());
+        assert_eq!(decode_message::<ControlMessage>(&raw_uipi).unwrap(), uipi);
     }
 }

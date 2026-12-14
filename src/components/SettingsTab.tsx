@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Save,
   Scissors,
+  ShieldCheck,
   Sun,
   Wrench,
 } from "lucide-react";
@@ -22,7 +23,9 @@ interface Props {
   theme: "light" | "dark";
   updater: AutoUpdaterState;
   repairingPerms?: boolean;
+  elevatingAdmin?: boolean;
   onRepairMacAccessibility?: () => void;
+  onRelaunchAsAdmin?: () => void;
   onRelaunchApp?: () => void;
   onToggleTheme: () => void;
   onSaveConfig: (cfg: AppConfig) => void;
@@ -96,7 +99,9 @@ export const SettingsTab: React.FC<Props> = ({
   theme,
   updater,
   repairingPerms = false,
+  elevatingAdmin = false,
   onRepairMacAccessibility,
+  onRelaunchAsAdmin,
   onRelaunchApp,
   onToggleTheme,
   onSaveConfig,
@@ -554,13 +559,18 @@ export const SettingsTab: React.FC<Props> = ({
                 <div className="panel-eyebrow">DIAGNOSTICS // SECURITY</div>
                 <h2 className="panel-title">系统驱动与安全指纹</h2>
               </div>
-              <div style={{ display: "flex", gap: 5 }}>
+              <div style={{ display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
                 <span className={`tag-chip ${snapshot.diagnostics.capture_ready ? "ok" : ""}`}>
                   捕获:{snapshot.diagnostics.capture_ready ? "OK" : "NO"}
                 </span>
                 <span className={`tag-chip ${snapshot.diagnostics.inject_ready ? "ok" : ""}`}>
                   注入:{snapshot.diagnostics.inject_ready ? "OK" : "NO"}
                 </span>
+                {snapshot.local_os === "windows" && (
+                  <span className={`tag-chip ${snapshot.diagnostics.is_elevated ? "ok" : "orange"}`}>
+                    {snapshot.diagnostics.is_elevated ? "管理员权限" : "普通权限"}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -572,6 +582,24 @@ export const SettingsTab: React.FC<Props> = ({
                   {snapshot.diagnostics?.display_server ?? "Native"}
                 </span>
               </div>
+              {snapshot.local_os === "windows" && (
+                <div className="tactile-row">
+                  <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>进程权限级别</span>
+                  <span
+                    style={{
+                      fontWeight: 650,
+                      fontSize: 12,
+                      color: snapshot.diagnostics.is_elevated
+                        ? "var(--signal-green)"
+                        : "var(--signal-orange)",
+                    }}
+                  >
+                    {snapshot.diagnostics.is_elevated
+                      ? "管理员权限（可操控任务管理器等高权限窗口）"
+                      : "普通权限（任务管理器等窗口会被 UIPI 拦截）"}
+                  </span>
+                </div>
+              )}
               <div className="tactile-row">
                 <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>设备指纹</span>
                 <span className="mono" style={{ fontWeight: 650 }}>
@@ -617,6 +645,21 @@ export const SettingsTab: React.FC<Props> = ({
                 <CheckCircle2 size={15} /> 全部系统底层权限就绪
               </div>
             )}
+            {snapshot.local_os === "windows" &&
+              !snapshot.diagnostics.is_elevated &&
+              onRelaunchAsAdmin && (
+                <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+                  <button
+                    className="key-btn key-btn-orange key-btn-sm"
+                    style={{ flex: 1 }}
+                    disabled={elevatingAdmin}
+                    onClick={onRelaunchAsAdmin}
+                  >
+                    <ShieldCheck size={13} />
+                    {elevatingAdmin ? "等待系统 UAC 确认..." : "以管理员身份重启"}
+                  </button>
+                </div>
+              )}
             {snapshot.local_os === "macos" && onRepairMacAccessibility && (
               <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
                 <button
