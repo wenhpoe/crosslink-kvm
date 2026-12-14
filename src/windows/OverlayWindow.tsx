@@ -101,6 +101,17 @@ function targetMeta(kind: DropTargetKind | null | undefined): {
   }
 }
 
+function isWarningToastKind(kind: string): boolean {
+  return (
+    kind.includes("UIPI") ||
+    kind.includes("管理员") ||
+    kind.includes("连接中断") ||
+    kind.includes("显示输出") ||
+    kind.includes("工作机授权") ||
+    kind.includes("显示参数")
+  );
+}
+
 export const OverlayWindow: React.FC = () => {
   const [portal, setPortal] = useState<PortalPulse | null>(null);
   const [sonar, setSonar] = useState<SonarPulse | null>(null);
@@ -202,8 +213,7 @@ export const OverlayWindow: React.FC = () => {
           setDragResult((cur) => (cur?.id === id ? null : cur));
         }, 4200);
       } else if (p.effect === "handoff_toast") {
-        const isWarning =
-          p.kind.includes("UIPI") || p.kind.includes("管理员") || p.kind.includes("连接中断");
+        const isWarning = isWarningToastKind(p.kind);
         setToast({
           id,
           from_device: p.from_device,
@@ -814,10 +824,7 @@ export const OverlayWindow: React.FC = () => {
       {/* Cross-OS Handoff / Critical Warning Toast */}
       <AnimatePresence>
         {toast && (() => {
-          const isWarning =
-            toast.kind.includes("UIPI") ||
-            toast.kind.includes("管理员") ||
-            toast.kind.includes("连接中断");
+          const isWarning = isWarningToastKind(toast.kind);
           if (isWarning) {
             return (
               <motion.div

@@ -356,6 +356,91 @@ unsafe extern "system" fn monitor_ex_enum_proc(
     TRUE
 }
 
+fn utf16_z_slice(buf: &[u16]) -> &[u16] {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    &buf[..len]
+}
+
+fn utf16_z_string(buf: &[u16]) -> String {
+    String::from_utf16_lossy(utf16_z_slice(buf))
+}
+
+/// Resolve a stable non-empty display identity for an attached Windows display adapter.
+///
+/// Virtual Display Drivers (MTT VDD / IddCx / indirect display drivers) and multi-monitor
+/// setups can expose their active monitor at a non-zero `iDevNum` or omit a PnP device
+/// interface name under `EDD_GET_DEVICE_INTERFACE_NAME`. Probe active monitors first, then
+/// fall back to `dwFlags = 0` and finally a deterministic adapter key so valid extended or
+/// virtual displays are never discarded as `DesktopStatus::NoDisplay`.
+unsafe fn resolve_display_output_id(
+    adapter: &windows_sys::Win32::Graphics::Gdi::DISPLAY_DEVICEW,
+) -> String {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+    const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 0x0000_0001;
+
+    let mut fallback_iface: Option<String> = None;
+    for mon_idx in 0..16u32 {
+        let mut panel: DISPLAY_DEVICEW = std::mem::zeroed();
+        panel.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        if EnumDisplayDevicesW(
+            adapter.DeviceName.as_ptr(),
+            mon_idx,
+            &mut panel,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        ) == 0
+        {
+            break;
+        }
+        let id = utf16_z_string(&panel.DeviceID);
+        if !id.is_empty() {
+            if (panel.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 {
+                return id;
+            }
+            if fallback_iface.is_none() {
+                fallback_iface = Some(id);
+            }
+        }
+    }
+    if let Some(id) = fallback_iface {
+        return id;
+    }
+
+    let mut fallback_legacy: Option<String> = None;
+    for mon_idx in 0..16u32 {
+        let mut panel: DISPLAY_DEVICEW = std::mem::zeroed();
+        panel.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        if EnumDisplayDevicesW(adapter.DeviceName.as_ptr(), mon_idx, &mut panel, 0) == 0 {
+            break;
+        }
+        let dev_id = utf16_z_string(&panel.DeviceID);
+        let id = if !dev_id.is_empty() {
+            dev_id
+        } else {
+            utf16_z_string(&panel.DeviceKey)
+        };
+        if !id.is_empty() {
+            if (panel.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 {
+                return id;
+            }
+            if fallback_legacy.is_none() {
+                fallback_legacy = Some(id);
+            }
+        }
+    }
+    if let Some(id) = fallback_legacy {
+        return id;
+    }
+
+    let adapter_name = utf16_z_string(&adapter.DeviceName);
+    let adapter_id = utf16_z_string(&adapter.DeviceID);
+    if !adapter_id.is_empty() {
+        format!("{adapter_name}|{adapter_id}")
+    } else {
+        adapter_name
+    }
+}
+
 pub(super) fn desktop_outputs() -> Vec<super::DesktopOutput> {
     use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
     unsafe {
@@ -394,25 +479,21 @@ pub(super) fn desktop_outputs() -> Vec<super::DesktopOutput> {
             }
             let Some(adapter) = adapters
                 .iter()
-                .find(|a| a.DeviceName == entry.device_name)
+                .find(|a| utf16_z_slice(&a.DeviceName) == utf16_z_slice(&entry.device_name))
             else {
                 return Vec::new();
             };
-            let mut panel: DISPLAY_DEVICEW = std::mem::zeroed();
-            panel.cb = size_of::<DISPLAY_DEVICEW>() as u32;
-            if EnumDisplayDevicesW(adapter.DeviceName.as_ptr(), 0, &mut panel, 1) == 0 {
-                return Vec::new();
-            }
-            let id = String::from_utf16_lossy(&panel.DeviceID)
-                .trim_end_matches('\0')
-                .to_owned();
+            let id = resolve_display_output_id(adapter);
             if id.is_empty() {
                 return Vec::new();
             }
-            let hardware = String::from_utf16_lossy(&adapter.DeviceID).to_ascii_lowercase();
-            let name = String::from_utf16_lossy(&adapter.DeviceString);
+            let hardware = utf16_z_string(&adapter.DeviceID).to_ascii_lowercase();
+            let name_lower = utf16_z_string(&adapter.DeviceString).to_ascii_lowercase();
             let virtual_display = hardware.contains("mttvdd")
-                || name.trim_end_matches('\0') == "Virtual Display Driver";
+                || hardware.contains("vdd")
+                || hardware.contains("iddcx")
+                || name_lower.contains("virtual display")
+                || name_lower.contains("idd sample");
             outputs.push(super::DesktopOutput {
                 id,
                 virtual_display,
@@ -435,12 +516,7 @@ pub(super) fn desktop_output() -> Option<super::DesktopOutput> {
 
 pub fn get_screen_info() -> ScreenInfo {
     unsafe {
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-
-        let mut monitors = Vec::new();
+        let mut monitors: Vec<MonitorRect> = Vec::new();
         EnumDisplayMonitors(
             null_mut(),
             null(),
@@ -448,26 +524,56 @@ pub fn get_screen_info() -> ScreenInfo {
             (&mut monitors as *mut Vec<MonitorRect>) as LPARAM,
         );
 
+        if !monitors.is_empty() {
+            monitors.sort_by_key(|m| (m.x, m.y, !m.is_primary));
+            // Compute the virtual desktop bounding box directly from `EnumDisplayMonitors`
+            // so `ScreenInfo.virtual_*` stays 100% consistent with `monitors` even under
+            // mixed-DPI multi-monitor arrangements or mid-hotplug transitions where
+            // `GetSystemMetrics(SM_*VIRTUALSCREEN)` can transiently disagree.
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for m in &monitors {
+                min_x = min_x.min(m.x);
+                min_y = min_y.min(m.y);
+                max_x = max_x.max(m.x.saturating_add(m.width));
+                max_y = max_y.max(m.y.saturating_add(m.height));
+            }
+            let vw = max_x.saturating_sub(min_x);
+            let vh = max_y.saturating_sub(min_y);
+            if vw > 0 && vh > 0 {
+                return ScreenInfo {
+                    virtual_x: min_x,
+                    virtual_y: min_y,
+                    virtual_width: vw,
+                    virtual_height: vh,
+                    monitors,
+                };
+            }
+        }
+
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
         if vw <= 0 || vh <= 0 {
             return ScreenInfo::default();
         }
-        if monitors.is_empty() {
-            monitors.push(MonitorRect {
+        ScreenInfo {
+            virtual_x: vx,
+            virtual_y: vy,
+            virtual_width: vw,
+            virtual_height: vh,
+            monitors: vec![MonitorRect {
                 x: vx,
                 y: vy,
                 width: vw,
                 height: vh,
                 scale_factor: 1.0,
                 is_primary: true,
-            });
-        }
-
-        ScreenInfo {
-            virtual_x: vx,
-            virtual_y: vy,
-            virtual_width: vw,
-            virtual_height: vh,
-            monitors,
+            }],
         }
     }
 }
@@ -1256,6 +1362,7 @@ struct HookSharedState {
     vy: AtomicI32,
     vw: AtomicI32,
     vh: AtomicI32,
+    monitor_count: AtomicU32,
     tx: Mutex<Option<SyncSender<CapturedEvent>>>,
 }
 
@@ -1312,17 +1419,23 @@ fn shared_hook_state() -> &'static Arc<HookSharedState> {
             vy: AtomicI32::new(s.virtual_y),
             vw: AtomicI32::new(s.virtual_width),
             vh: AtomicI32::new(s.virtual_height),
+            monitor_count: AtomicU32::new(s.monitors.len() as u32),
             tx: Mutex::new(None),
         })
     })
 }
 
-fn refresh_hook_screen_bounds(state: &HookSharedState) {
+fn refresh_hook_screen_bounds(state: &HookSharedState) -> bool {
     let s = get_screen_info();
-    state.vx.store(s.virtual_x, Ordering::Relaxed);
-    state.vy.store(s.virtual_y, Ordering::Relaxed);
-    state.vw.store(s.virtual_width.max(1), Ordering::Relaxed);
-    state.vh.store(s.virtual_height.max(1), Ordering::Relaxed);
+    let vw = s.virtual_width.max(1);
+    let vh = s.virtual_height.max(1);
+    let mc = s.monitors.len() as u32;
+    let prev_vx = state.vx.swap(s.virtual_x, Ordering::Relaxed);
+    let prev_vy = state.vy.swap(s.virtual_y, Ordering::Relaxed);
+    let prev_vw = state.vw.swap(vw, Ordering::Relaxed);
+    let prev_vh = state.vh.swap(vh, Ordering::Relaxed);
+    let prev_mc = state.monitor_count.swap(mc, Ordering::Relaxed);
+    prev_vx != s.virtual_x || prev_vy != s.virtual_y || prev_vw != vw || prev_vh != vh || prev_mc != mc
 }
 
 fn emit_event(evt: CapturedEvent) {
@@ -1792,9 +1905,11 @@ unsafe extern "system" fn catcher_wnd_proc(
                 return 0;
             }
             let now = now_ms();
-            if now.saturating_sub(state.wd_last_bounds_ms.load(Ordering::Relaxed)) >= 3_000 {
+            if now.saturating_sub(state.wd_last_bounds_ms.load(Ordering::Relaxed)) >= 2_000 {
                 state.wd_last_bounds_ms.store(now, Ordering::Relaxed);
-                refresh_hook_screen_bounds(state);
+                if refresh_hook_screen_bounds(state) {
+                    emit_event(CapturedEvent::ScreenChanged);
+                }
             }
             let phys_left = is_left_button_down();
             if !phys_left && state.local_left_down.swap(false, Ordering::AcqRel) {

@@ -421,6 +421,76 @@ impl RuntimeInner {
 }
 
 impl KvmEngine {
+    pub(super) fn diagnose_headless_block(
+        g: &RuntimeInner,
+        peer: &str,
+    ) -> (&'static str, &'static str, Option<DesktopStatus>, usize, usize, bool) {
+        let host_monitors = g.local_screen.monitors.len();
+        let Some(p) = g.peers.get(peer) else {
+            return (
+                "设备未连接",
+                "目标工作机已断开连接，请确认两台设备已连接后重试",
+                None,
+                host_monitors,
+                0,
+                false,
+            );
+        };
+        let peer_monitors = p.screen.monitors.len();
+        let screen_ok = desktop::valid_screen(&p.screen);
+        let (kind, preview) = if !p.desktop_capable {
+            (
+                "版本需更新",
+                "工作机版本不支持无屏模式，请更新两台设备到最新版本",
+            )
+        } else if p.identity.os != OsKind::Windows {
+            (
+                "暂不支持",
+                "无屏桌面模式目前仅支持 Windows 被控工作机",
+            )
+        } else if p.inject_ready != Some(true) {
+            (
+                "缺少输入权限",
+                "工作机缺少输入控制权限，请先在工作机完成授权",
+            )
+        } else {
+            match p.desktop_status {
+                DesktopStatus::NoDisplay => (
+                    "未检测到显示输出",
+                    "无屏工作机当前无可用显示器，请在工作机启用 Virtual Display Driver 虚拟显示器（支持 1–4 块扩展屏）",
+                ),
+                DesktopStatus::NeedsConsent => (
+                    "等待工作机授权",
+                    "请在工作机点击「允许本次桌面共享」，或开启「重启自动授权」",
+                ),
+                DesktopStatus::Paused => (
+                    "工作机已暂停",
+                    "工作机当前已暂停共享，请在工作机恢复后再试",
+                ),
+                DesktopStatus::Unsupported => (
+                    "版本需更新",
+                    "工作机当前版本不支持无屏模式，请更新后重试",
+                ),
+                DesktopStatus::Ready if !screen_ok => (
+                    "显示参数异常",
+                    "工作机显示器布局参数异常，请重新连接或在工作机刷新显示设置",
+                ),
+                DesktopStatus::Ready => (
+                    "画面通道忙碌",
+                    "工作机控制通道繁忙，请稍候再次移入",
+                ),
+            }
+        };
+        (
+            kind,
+            preview,
+            Some(p.desktop_status),
+            host_monitors,
+            peer_monitors,
+            screen_ok,
+        )
+    }
+
     pub(super) fn prepare_view(&self, g: &mut RuntimeInner, peer: &str, edge: Edge) -> bool {
         if g.viewer.as_ref().is_some_and(|v| v.peer != peer || v.edge != edge) {
             g.close_view();
@@ -1051,12 +1121,18 @@ impl KvmEngine {
             if seq <= disp.rendered || seq > disp.seq || (!disp.has_visual_frame && disp.frame.is_none()) {
                 return false;
             }
+            let now = Instant::now();
             disp.rendered = seq;
-            disp.refreshed = Instant::now();
+            disp.refreshed = now;
             disp.painted = true;
             let all_painted = v.displays.iter().all(|d| d.painted);
             let transitioned = v.phase == Phase::Waiting && all_painted;
             if transitioned {
+                // Multi-monitor cold-boot safety: reset `refreshed` across all displays when the
+                // final display paints so an earlier display cannot expire before `window_ready`.
+                for d in &mut v.displays {
+                    d.refreshed = now;
+                }
                 v.phase = Phase::Painted;
             }
             transitioned.then(|| Arc::clone(&v.state_notify))
@@ -1077,6 +1153,10 @@ impl KvmEngine {
         let mut g = self.inner.write();
         let Some(v) = g.viewer.as_mut().filter(|v| v.id == id) else { return false };
         if v.phase != Phase::Painted || v.expired() { return false; }
+        let now = Instant::now();
+        for d in &mut v.displays {
+            d.refreshed = now;
+        }
         v.phase = Phase::Visible;
         true
     }

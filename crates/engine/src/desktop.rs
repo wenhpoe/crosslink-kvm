@@ -135,6 +135,134 @@ impl RuntimeInner {
     }
 }
 
+pub(super) fn screen_info_from_outputs(outputs: &[DesktopOutput]) -> Option<ScreenInfo> {
+    if outputs.is_empty() || outputs.len() > MAX_HEADLESS_DISPLAYS {
+        return None;
+    }
+    let mut monitors: Vec<MonitorRect> = outputs.iter().map(|o| o.monitor.clone()).collect();
+    monitors.sort_by_key(|m| (m.x, m.y, !m.is_primary));
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for m in &monitors {
+        min_x = min_x.min(m.x);
+        min_y = min_y.min(m.y);
+        max_x = max_x.max(m.x.checked_add(m.width)?);
+        max_y = max_y.max(m.y.checked_add(m.height)?);
+    }
+    let screen = ScreenInfo {
+        virtual_x: min_x,
+        virtual_y: min_y,
+        virtual_width: max_x.checked_sub(min_x)?,
+        virtual_height: max_y.checked_sub(min_y)?,
+        monitors,
+    };
+    valid_screen(&screen).then_some(screen)
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ClientDisplaySyncOutcome {
+    pub(super) changed: bool,
+    pub(super) screen_update: Option<(mpsc::Sender<ControlMessage>, ScreenInfo)>,
+    pub(super) auto_granted: bool,
+    pub(super) new_monitor_count: usize,
+    pub(super) prev_status: DesktopStatus,
+    pub(super) next_status: DesktopStatus,
+}
+
+/// Atomically reconcile a connected Windows Client's `local_screen`, `sender.outputs`, and
+/// `DesktopStatus` against a freshly sampled list of active desktop outputs.
+///
+/// Handles hot-plugging virtual/extended displays (0 -> 1, 1 -> 2, resolution/layout changes,
+/// and 1 -> 0) without losing an existing session grant or getting stuck in `NoDisplay`.
+pub(super) fn apply_client_desktop_outputs(
+    g: &mut RuntimeInner,
+    host_id: &str,
+    fresh_outputs: Vec<DesktopOutput>,
+    fallback_screen: Option<ScreenInfo>,
+) -> ClientDisplaySyncOutcome {
+    let prev_status = g.desktop_status();
+    if g.role != DeviceRole::Client
+        || !g.sender.capable
+        || g.client_host_device_id.as_deref() != Some(host_id)
+    {
+        return ClientDisplaySyncOutcome {
+            changed: false,
+            screen_update: None,
+            auto_granted: false,
+            new_monitor_count: g.sender.outputs.len(),
+            prev_status,
+            next_status: prev_status,
+        };
+    }
+
+    let (valid_outputs, next_screen) = match screen_info_from_outputs(&fresh_outputs) {
+        Some(screen) => (fresh_outputs, Some(screen)),
+        None => (Vec::new(), fallback_screen),
+    };
+
+    let outputs_changed = g.sender.outputs != valid_outputs;
+    let screen_changed = next_screen
+        .as_ref()
+        .is_some_and(|screen| *screen != g.local_screen);
+    let can_delayed_auto_grant = prev_status == DesktopStatus::NoDisplay
+        && !g.sender.allowed
+        && !valid_outputs.is_empty()
+        && g.config.is_desktop_auto_allowed(host_id);
+
+    if !outputs_changed && !screen_changed && !can_delayed_auto_grant {
+        return ClientDisplaySyncOutcome {
+            changed: false,
+            screen_update: None,
+            auto_granted: false,
+            new_monitor_count: g.sender.outputs.len(),
+            prev_status,
+            next_status: prev_status,
+        };
+    }
+
+    if outputs_changed {
+        g.sender.stop();
+        g.sender.outputs = valid_outputs;
+    }
+    let mut screen_update = None;
+    if screen_changed {
+        if let Some(screen) = next_screen {
+            g.local_screen = screen.clone();
+            if let Some(tx) = g.client_control_tx.clone() {
+                screen_update = Some((tx, screen));
+            }
+        }
+    }
+
+    let mut auto_granted = false;
+    if !g.desktop_outputs_ready() {
+        g.sender.stop();
+        g.sender.allowed = false;
+    } else if can_delayed_auto_grant {
+        g.sender.allowed = true;
+        auto_granted = true;
+    }
+
+    let next_status = g.desktop_status();
+    if next_status != prev_status {
+        if g.report_desktop().is_err() && auto_granted {
+            g.sender.allowed = false;
+            auto_granted = false;
+        }
+    }
+
+    ClientDisplaySyncOutcome {
+        changed: true,
+        screen_update,
+        auto_granted,
+        new_monitor_count: g.sender.outputs.len(),
+        prev_status,
+        next_status: g.desktop_status(),
+    }
+}
+
 pub(super) fn valid_screen(screen: &ScreenInfo) -> bool {
     let mons = screen.monitors.as_slice();
     if mons.is_empty() || mons.len() > MAX_HEADLESS_DISPLAYS {
@@ -224,15 +352,26 @@ impl KvmEngine {
         } else {
             Vec::new()
         };
-        let result = {
+        let (result, screen_update) = {
             let mut g = self.inner.write();
             if g.role != DeviceRole::Client || !g.sender.capable || generation != g.grant_id {
                 return Err("连接已变化，请重新核对主控".into());
             }
             g.sender.stop();
             g.sender.allowed = false;
+            let mut screen_update: Option<(mpsc::Sender<ControlMessage>, ScreenInfo)> = None;
             if allowed {
-                g.sender.outputs = outputs;
+                if let Some(screen) = screen_info_from_outputs(&outputs) {
+                    if g.local_screen != screen {
+                        g.local_screen = screen.clone();
+                        if let Some(tx) = g.client_control_tx.clone() {
+                            screen_update = Some((tx, screen));
+                        }
+                    }
+                    g.sender.outputs = outputs;
+                } else {
+                    g.sender.outputs.clear();
+                }
             }
             let invalid = allowed && g.desktop_status() != DesktopStatus::NeedsConsent;
             g.sender.allowed = allowed && !invalid;
@@ -240,12 +379,16 @@ impl KvmEngine {
             if sent.is_err() {
                 g.sender.allowed = false;
             }
-            if invalid {
-                Err("请确认工作机已启用 1–4 块有效显示器，并在更改显示设置后重新连接".into())
+            let res = if invalid {
+                Err("请确认工作机已启用 1–4 块有效显示器（无物理屏幕时请启用虚拟显示器）".into())
             } else {
                 sent
-            }
+            };
+            (res, screen_update)
         };
+        if let Some((tx, screen)) = screen_update {
+            let _ = tx.try_send(ControlMessage::ScreenUpdate(screen));
+        }
         if !allowed {
             self.release_desktop_input();
         }
@@ -288,22 +431,21 @@ impl KvmEngine {
             let mut auto_activated = false;
             let mut screen_update: Option<(mpsc::Sender<ControlMessage>, ScreenInfo)> = None;
             if enabled {
-                if !fresh_outputs.is_empty() {
-                    if let Some(screen) = fresh_screen {
-                        if valid_screen(&screen)
-                            && screen.monitors.len() == fresh_outputs.len()
-                            && fresh_outputs
-                                .iter()
-                                .all(|o| screen.monitors.contains(&o.monitor))
-                            && g.local_screen != screen
-                        {
-                            g.local_screen = screen.clone();
-                            if let Some(tx) = g.client_control_tx.clone() {
-                                screen_update = Some((tx, screen));
-                            }
+                if let Some(screen) = screen_info_from_outputs(&fresh_outputs) {
+                    if g.local_screen != screen {
+                        g.local_screen = screen.clone();
+                        if let Some(tx) = g.client_control_tx.clone() {
+                            screen_update = Some((tx, screen));
                         }
                     }
                     g.sender.outputs = fresh_outputs;
+                } else if let Some(screen) = fresh_screen {
+                    if g.local_screen != screen {
+                        g.local_screen = screen.clone();
+                        if let Some(tx) = g.client_control_tx.clone() {
+                            screen_update = Some((tx, screen));
+                        }
+                    }
                 }
                 if !g.sender.allowed && g.desktop_outputs_ready() {
                     g.sender.allowed = true;
@@ -430,23 +572,33 @@ impl KvmEngine {
             let expected_outputs = all_outputs.clone();
             g.sender.streams.push(tokio::spawn(async move {
                 if engine
-                    .send_desktop(addr_c, host_c, output, display_index, total_displays, key)
+                    .send_desktop(addr_c, host_c.clone(), output, display_index, total_displays, key)
                     .await
                     .is_err()
                 {
-                    let changed = crosslink_input::desktop_outputs() != expected_outputs;
-                    if changed {
-                        let mut g = engine.inner.write();
-                        if g.sender.generation == generation
-                            && g.client_control_tx
-                                .as_ref()
-                                .is_some_and(|s| s.same_channel(&tx))
-                        {
-                            g.sender.stop();
-                            g.sender.allowed = false;
-                            g.sender.outputs.clear();
-                            if g.report_desktop().is_err() {
-                                tracing::warn!("无法发送显示器变更状态");
+                    let fresh_outputs = crosslink_input::desktop_outputs();
+                    if fresh_outputs != expected_outputs {
+                        let fallback_screen = fresh_outputs.is_empty().then(get_screen_info);
+                        let outcome = {
+                            let mut g = engine.inner.write();
+                            if g.sender.generation == generation
+                                && g.client_control_tx
+                                    .as_ref()
+                                    .is_some_and(|s| s.same_channel(&tx))
+                            {
+                                Some(apply_client_desktop_outputs(
+                                    &mut g,
+                                    &host_c,
+                                    fresh_outputs,
+                                    fallback_screen,
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(outcome) = outcome {
+                            if let Some((ctrl_tx, screen)) = outcome.screen_update {
+                                let _ = ctrl_tx.try_send(ControlMessage::ScreenUpdate(screen));
                             }
                         }
                     }

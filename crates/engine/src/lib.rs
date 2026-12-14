@@ -2960,14 +2960,14 @@ impl KvmEngine {
                     self.sync_connected_edges();
                     if recovered_view {
                         *hot_remote = None;
-                        self.broadcast_topology_sync();
-                        rt.spawn({
-                            let eng = self.clone();
-                            async move {
-                                eng.emit_snapshot().await;
-                            }
-                        });
                     }
+                    self.broadcast_topology_sync();
+                    rt.spawn({
+                        let eng = self.clone();
+                        async move {
+                            eng.emit_snapshot().await;
+                        }
+                    });
                 }
             }
             CapturedEvent::ElevatedForegroundBlocked => {
@@ -3541,15 +3541,32 @@ impl KvmEngine {
                     if !self.prepare_view(&mut g, &target_id, edge) {
                         if g.viewer.is_none() {
                             g.blocked_edge = Some(edge);
+                            let (kind, preview, status, host_mons, peer_mons, screen_ok) =
+                                Self::diagnose_headless_block(&g, &target_id);
                             drop(g);
                             *edge_dwell = None;
                             *edge_push_px = 0;
                             if last_switch_time.elapsed() >= Duration::from_secs(3) {
                                 *last_switch_time = Instant::now();
-                                self.emit_overlay(OverlayEffectEvent::HandoffToast {
+                                tracing::warn!(
+                                    target: "crosslink_audit",
+                                    event = "desktop.prepare_blocked",
+                                    peer = audit::id(&target_id),
+                                    status = ?status,
+                                    host_monitors = host_mons,
+                                    peer_monitors = peer_mons,
+                                    valid_screen = screen_ok,
+                                    reason = kind
+                                );
+                                self.push_log(
+                                    "desktop.blocked",
+                                    "warn",
+                                    format!("无屏模式暂未就绪（{kind}）：{preview}"),
+                                );
+                                self.emit_alert_overlay(OverlayEffectEvent::HandoffToast {
                                     from_device: "无屏模式".into(),
-                                    kind: "尚未就绪".into(),
-                                    preview: "请在工作机确认显示输出和本次连接授权".into(),
+                                    kind: kind.into(),
+                                    preview: preview.into(),
                                 });
                             }
                         }
@@ -4758,7 +4775,12 @@ impl KvmEngine {
                         .map(Arc::new);
                         *eng.client_udp_handle.write() = udp_client.clone();
 
-                        let (local_mac, auto_granted) = {
+                        let initial_outputs = if conn.desktop_capable && cfg!(windows) {
+                            crosslink_input::desktop_outputs()
+                        } else {
+                            Vec::new()
+                        };
+                        let (local_mac, auto_granted, initial_screen_update) = {
                             let mut g = eng.inner.write();
                             g.client_connected_host = Some(host_name.clone());
                             g.client_host_device_id = Some(host_id.clone());
@@ -4767,9 +4789,18 @@ impl KvmEngine {
                             g.grant_id = Uuid::new_v4().to_string();
                             g.sender.capable = conn.desktop_capable && cfg!(windows);
                             let mut auto_granted = false;
+                            let mut initial_screen_update: Option<ScreenInfo> = None;
                             if g.sender.capable {
                                 g.sender.status = Some(status_tx.clone());
-                                g.sender.outputs = crosslink_input::desktop_outputs();
+                                if let Some(screen) = desktop::screen_info_from_outputs(&initial_outputs) {
+                                    if g.local_screen != screen {
+                                        g.local_screen = screen.clone();
+                                        initial_screen_update = Some(screen);
+                                    }
+                                    g.sender.outputs = initial_outputs;
+                                } else {
+                                    g.sender.outputs.clear();
+                                }
                                 if g.config.is_desktop_auto_allowed(&host_id)
                                     && g.desktop_outputs_ready()
                                 {
@@ -4785,8 +4816,11 @@ impl KvmEngine {
                                 .as_ref()
                                 .map(|u| u.is_active())
                                 .unwrap_or(false);
-                            (g.local_mac_address.clone(), auto_granted)
+                            (g.local_mac_address.clone(), auto_granted, initial_screen_update)
                         };
+                        if let Some(screen) = initial_screen_update {
+                            let _ = ctrl_tx.try_send(ControlMessage::ScreenUpdate(screen));
+                        }
                         if auto_granted {
                             tracing::info!(
                                 target: "crosslink_audit",
@@ -5152,7 +5186,7 @@ impl KvmEngine {
                         // Zero-HoL Control reader loop: latency-critical Input/Enter/Leave/Ping run inline,
                         // while heavy messages (Clipboard, FileDrag, Topology, Handoff) spawn.
                         let mut reader = conn.reader;
-                        let mut display_probe = tokio::time::interval(Duration::from_secs(3));
+                        let mut display_probe = tokio::time::interval(Duration::from_secs(2));
                         display_probe
                             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         display_probe.tick().await;
@@ -5162,58 +5196,64 @@ impl KvmEngine {
                                     if *shutdown_rx.borrow() { break; }
                                 }
                                 _ = display_probe.tick(), if conn.desktop_capable && cfg!(windows) => {
-                                    let need_probe = {
+                                    let should_probe = {
                                         let g = eng.inner.read();
-                                        g.role == DeviceRole::Client
-                                            && g.sender.capable
-                                            && !g.sender.allowed
-                                            && g.config.is_desktop_auto_allowed(&host_id)
-                                            && !g.desktop_outputs_ready()
+                                        g.role == DeviceRole::Client && g.sender.capable
                                     };
-                                    if need_probe {
-                                        let fresh_screen = get_screen_info();
+                                    if should_probe {
                                         let fresh_outputs = crosslink_input::desktop_outputs();
-                                        let recovered = {
+                                        let fallback_screen = fresh_outputs.is_empty().then(get_screen_info);
+                                        let outcome = {
                                             let mut g = eng.inner.write();
-                                            if g.role == DeviceRole::Client
-                                                && g.sender.capable
-                                                && g.client_host_device_id.as_deref()
-                                                    == Some(host_id.as_str())
-                                                && g.config.is_desktop_auto_allowed(&host_id)
-                                                && !fresh_outputs.is_empty()
-                                                && desktop::valid_screen(&fresh_screen)
-                                                && fresh_screen.monitors.len() == fresh_outputs.len()
-                                                && fresh_outputs
-                                                    .iter()
-                                                    .all(|o| fresh_screen.monitors.contains(&o.monitor))
-                                            {
-                                                let screen_changed = g.local_screen != fresh_screen;
-                                                g.local_screen = fresh_screen.clone();
-                                                g.sender.outputs = fresh_outputs;
-                                                g.sender.allowed = true;
-                                                let _ = g.report_desktop();
-                                                Some(screen_changed.then_some(fresh_screen))
-                                            } else {
-                                                None
-                                            }
+                                            desktop::apply_client_desktop_outputs(
+                                                &mut g,
+                                                &host_id,
+                                                fresh_outputs,
+                                                fallback_screen,
+                                            )
                                         };
-                                        if let Some(screen_opt) = recovered {
-                                            if let Some(screen) = screen_opt {
-                                                let _ = ctrl_tx
-                                                    .try_send(ControlMessage::ScreenUpdate(screen));
+                                        if outcome.changed {
+                                            if let Some((tx, screen)) = outcome.screen_update {
+                                                let _ = tx.try_send(ControlMessage::ScreenUpdate(screen));
                                             }
-                                            tracing::info!(
-                                                target: "crosslink_audit",
-                                                event = "desktop.auto_granted_delayed",
-                                                peer = audit::id(&host_id)
-                                            );
-                                            eng.push_log(
-                                                "desktop.auto_granted",
-                                                "info",
-                                                format!(
-                                                    "检测到显示器已就绪，已自动授权 {host_name} 的无屏桌面共享"
-                                                ),
-                                            );
+                                            if outcome.auto_granted {
+                                                tracing::info!(
+                                                    target: "crosslink_audit",
+                                                    event = "desktop.auto_granted_delayed",
+                                                    peer = audit::id(&host_id),
+                                                    monitors = outcome.new_monitor_count
+                                                );
+                                                eng.push_log(
+                                                    "desktop.auto_granted",
+                                                    "info",
+                                                    format!(
+                                                        "检测到 {} 块显示器已就绪，已自动授权 {host_name} 的无屏桌面共享",
+                                                        outcome.new_monitor_count
+                                                    ),
+                                                );
+                                            } else if outcome.new_monitor_count > 0 {
+                                                tracing::info!(
+                                                    target: "crosslink_audit",
+                                                    event = "desktop.outputs_synced",
+                                                    peer = audit::id(&host_id),
+                                                    monitors = outcome.new_monitor_count,
+                                                    status = ?outcome.next_status
+                                                );
+                                                eng.push_log(
+                                                    "desktop.outputs_synced",
+                                                    "info",
+                                                    format!(
+                                                        "工作机显示输出已同步（{} 块显示器）",
+                                                        outcome.new_monitor_count
+                                                    ),
+                                                );
+                                            } else if outcome.prev_status != DesktopStatus::NoDisplay {
+                                                tracing::warn!(
+                                                    target: "crosslink_audit",
+                                                    event = "desktop.outputs_lost",
+                                                    peer = audit::id(&host_id)
+                                                );
+                                            }
                                             eng.emit_snapshot().await;
                                         }
                                     }

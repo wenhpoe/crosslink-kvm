@@ -2482,6 +2482,12 @@ pub fn run() {
                             if let Some(tray) = app_handle.tray_by_id("crosslink-tray") {
                                 let _ = tray.set_tooltip(Some(format_tray_tooltip(&snap)));
                             }
+                            if snap.role == DeviceRole::Host && eng_bg.has_headless_peer() {
+                                desktop::warm_window(
+                                    app_handle.clone(),
+                                    eng_bg.local_monitor_count(),
+                                );
+                            }
                             // Targeted IPC routing: only deliver snapshots to visible UI windows
                             // (never wake hidden overlay / pip / sidecar WebViews with snapshot JSON!).
                             let main_vis = app_handle
@@ -2567,7 +2573,10 @@ pub fn run() {
                                 OverlayEffectEvent::HandoffToast { kind, .. }
                                     if kind.contains("UIPI")
                                         || kind.contains("管理员")
-                                        || kind.contains("连接中断") =>
+                                        || kind.contains("连接中断")
+                                        || kind.contains("显示输出")
+                                        || kind.contains("工作机授权")
+                                        || kind.contains("显示参数") =>
                                 {
                                     hide_delay_ms = 5600;
                                 }

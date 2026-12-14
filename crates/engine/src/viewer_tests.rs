@@ -1616,3 +1616,246 @@ async fn host_emits_alert_overlay_when_focused_peer_reports_uipi_block() {
     }
     assert!(saw_remote_uipi);
 }
+
+#[tokio::test]
+async fn client_hotplug_syncs_extended_displays_and_preserves_consent() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let (ctrl_tx, _ctrl_rx) = mpsc::channel::<ControlMessage>(16);
+    let (status_tx, mut status_rx) = watch::channel(DesktopStatus::NoDisplay);
+
+    {
+        let mut g = engine.inner.write();
+        g.role = DeviceRole::Client;
+        g.local_screen = ScreenInfo {
+            virtual_x: 0,
+            virtual_y: 0,
+            virtual_width: 1024,
+            virtual_height: 768,
+            monitors: Vec::new(),
+        };
+        g.client_host_device_id = Some("host-1".into());
+        g.client_connected_host = Some("HostPC".into());
+        g.client_control_tx = Some(ctrl_tx.clone());
+        g.sender.capable = true;
+        g.sender.status = Some(status_tx);
+        g.sender.outputs.clear();
+        g.sender.allowed = false;
+    }
+
+    let mon1 = MonitorRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_factor: 1.0,
+        is_primary: true,
+    };
+    let mon2 = MonitorRect {
+        x: -1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_factor: 1.0,
+        is_primary: false,
+    };
+    let out1 = crosslink_input::DesktopOutput {
+        id: "vdd-0".into(),
+        virtual_display: true,
+        monitor: mon1.clone(),
+    };
+    let out2 = crosslink_input::DesktopOutput {
+        id: "vdd-1".into(),
+        virtual_display: true,
+        monitor: mon2.clone(),
+    };
+
+    // 1) Hot-plug 1st virtual display while auto-allow is OFF -> NoDisplay transitions to NeedsConsent + ScreenUpdate!
+    let outcome = {
+        let mut g = engine.inner.write();
+        desktop::apply_client_desktop_outputs(&mut g, "host-1", vec![out1.clone()], None)
+    };
+    assert!(outcome.changed);
+    assert!(!outcome.auto_granted);
+    assert_eq!(outcome.prev_status, DesktopStatus::NoDisplay);
+    assert_eq!(outcome.next_status, DesktopStatus::NeedsConsent);
+    assert_eq!(*status_rx.borrow_and_update(), DesktopStatus::NeedsConsent);
+    assert_eq!(
+        outcome.screen_update.as_ref().map(|(_, s)| s.monitors.len()),
+        Some(1)
+    );
+
+    // 2) Grant consent -> Ready. Now hot-plug 2nd extended virtual display -> preserves Ready & syncs 2 monitors!
+    {
+        let mut g = engine.inner.write();
+        g.sender.allowed = true;
+        g.report_desktop().unwrap();
+    }
+    assert_eq!(*status_rx.borrow_and_update(), DesktopStatus::Ready);
+
+    let outcome2 = {
+        let mut g = engine.inner.write();
+        desktop::apply_client_desktop_outputs(
+            &mut g,
+            "host-1",
+            vec![out2.clone(), out1.clone()],
+            None,
+        )
+    };
+    assert!(outcome2.changed);
+    assert_eq!(outcome2.new_monitor_count, 2);
+    assert_eq!(outcome2.next_status, DesktopStatus::Ready);
+    let (_, synced_screen) = outcome2.screen_update.expect("ScreenUpdate emitted for 2nd monitor");
+    assert_eq!(synced_screen.monitors.len(), 2);
+    assert_eq!(synced_screen.virtual_x, -1920);
+    assert_eq!(synced_screen.virtual_width, 3840);
+    assert!(desktop::valid_screen(&synced_screen));
+
+    // 3) Manual revocation with auto_allowed ON must NOT be overwritten on next probe.
+    {
+        let mut g = engine.inner.write();
+        g.config.set_desktop_auto_allowed("host-1", true);
+        g.sender.allowed = false;
+        g.report_desktop().unwrap();
+    }
+    let unchanged = {
+        let mut g = engine.inner.write();
+        desktop::apply_client_desktop_outputs(
+            &mut g,
+            "host-1",
+            vec![out2.clone(), out1.clone()],
+            None,
+        )
+    };
+    assert!(!unchanged.changed);
+    assert_eq!(engine.inner.read().desktop_status(), DesktopStatus::NeedsConsent);
+
+    // 4) Losing all displays -> NoDisplay, then recovering with auto_allowed ON -> auto-grants Ready!
+    let lost = {
+        let mut g = engine.inner.write();
+        desktop::apply_client_desktop_outputs(&mut g, "host-1", Vec::new(), None)
+    };
+    assert!(lost.changed);
+    assert_eq!(lost.next_status, DesktopStatus::NoDisplay);
+
+    let recovered = {
+        let mut g = engine.inner.write();
+        desktop::apply_client_desktop_outputs(&mut g, "host-1", vec![out2, out1], None)
+    };
+    assert!(recovered.changed);
+    assert!(recovered.auto_granted);
+    assert_eq!(recovered.next_status, DesktopStatus::Ready);
+    assert_eq!(*status_rx.borrow_and_update(), DesktopStatus::Ready);
+}
+
+#[tokio::test]
+async fn headless_block_diagnostics_report_specific_reasons() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let _rx = configure(&engine);
+
+    {
+        let mut g = engine.inner.write();
+        g.peers.get_mut("win").unwrap().desktop_status = DesktopStatus::NoDisplay;
+        let (kind, preview, status, ..) = KvmEngine::diagnose_headless_block(&g, "win");
+        assert_eq!(kind, "未检测到显示输出");
+        assert!(preview.contains("Virtual Display Driver"));
+        assert_eq!(status, Some(DesktopStatus::NoDisplay));
+
+        g.peers.get_mut("win").unwrap().desktop_status = DesktopStatus::NeedsConsent;
+        let (kind, preview, status, ..) = KvmEngine::diagnose_headless_block(&g, "win");
+        assert_eq!(kind, "等待工作机授权");
+        assert!(preview.contains("允许本次桌面共享"));
+        assert_eq!(status, Some(DesktopStatus::NeedsConsent));
+
+        g.peers.get_mut("win").unwrap().desktop_status = DesktopStatus::Paused;
+        let (kind, ..) = KvmEngine::diagnose_headless_block(&g, "win");
+        assert_eq!(kind, "工作机已暂停");
+
+        g.peers.get_mut("win").unwrap().desktop_status = DesktopStatus::Ready;
+        g.peers.get_mut("win").unwrap().screen.virtual_width = 9999; // invalid mismatch
+        let (kind, _, _, _, _, screen_ok) = KvmEngine::diagnose_headless_block(&g, "win");
+        assert_eq!(kind, "显示参数异常");
+        assert!(!screen_ok);
+    }
+}
+
+#[tokio::test]
+async fn dual_monitor_cold_boot_resets_refresh_timestamps_on_all_painted() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let _rx = configure(&engine);
+
+    let dual = ScreenInfo {
+        virtual_x: 0,
+        virtual_y: 0,
+        virtual_width: 3840,
+        virtual_height: 1080,
+        monitors: vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorRect {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ],
+    };
+    {
+        let mut g = engine.inner.write();
+        g.config.edge_switch_delay_ms = 0;
+        g.config.fullscreen_guard_enabled = false;
+        g.local_screen = dual.clone();
+        g.topology.update_host_screen(dual.clone());
+        let p = g.peers.get_mut("win").unwrap();
+        p.desktop_v5_capable = true;
+        p.screen = dual.clone();
+        g.topology.update_client_screen("win", dual);
+    }
+
+    // Touch left edge to start 2-display viewer
+    route(&engine, CapturedEvent::LocalMouseMove { x: 0, y: 500 });
+    let id = engine.inner.read().viewer.as_ref().unwrap().id.clone();
+
+    // Display 0 gets a frame & paints immediately; then ages >2s while display 1 cold-boots.
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        assert_eq!(v.displays.len(), 2);
+        v.displays[0].push_v1_frame(Arc::new(DesktopFrame {
+            width: 1920,
+            height: 1080,
+            cursor: None,
+            jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        }));
+    }
+    assert!(engine.confirm_frame_for(&id, 0, 1));
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        v.displays[0].refreshed = Instant::now() - Duration::from_secs(3);
+    }
+
+    // Display 1 arrives and paints -> Waiting -> Painted resets refreshed on ALL displays!
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        v.displays[1].push_v1_frame(Arc::new(DesktopFrame {
+            width: 1920,
+            height: 1080,
+            cursor: None,
+            jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        }));
+    }
+    assert!(engine.confirm_frame_for(&id, 1, 1));
+    assert!(engine.window_ready(&id), "window_ready must not expire after display 1 cold-boot");
+}

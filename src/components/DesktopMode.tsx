@@ -14,7 +14,7 @@ export const desktopLabel: Record<DesktopStatus, string> = {
 
 const guidance: Record<DesktopStatus, string> = {
   unsupported: "请在两台电脑上使用支持无屏模式的版本。",
-  no_display: "请确认工作机已启用 1–4 块有效显示器（如双虚拟屏扩展）。更改显示设置后请重新连接。",
+  no_display: "请确认工作机已启用 1–4 块有效显示器（无物理屏幕时请在工作机启用 Virtual Display Driver 虚拟显示器，开启后将自动检测就绪）。",
   needs_consent: "请在工作机的被控端允许本次桌面共享。",
   ready: "鼠标移向这台电脑时全屏显示桌面（主控与工作机均为多屏时自动切换为双/多扩展屏），沿原路外侧边缘移回即可返回。",
   paused: "工作机已暂停共享，恢复后再试。",
