@@ -1,8 +1,22 @@
 # CrossLink KVM 版本变更日志（Changelog）
 
-本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.14` 的功能演进、底层重构与稳定性修复。
+本文档完整记录 CrossLink KVM 从 `v0.1.0` 至 `v0.3.15` 的功能演进、底层重构与稳定性修复。
 
 ---
+
+## [v0.3.15] — 2026-12-15
+### 无屏扩展屏优先与对应侧单屏共用回退、RDP 会话自检与虚拟屏体验优化
+- **无屏模式「扩展屏优先 + 对应侧单屏共用」智能适配**：
+  - 主控端与无屏机均为多屏时优先尝试双/多扩展屏；当无屏机仅单屏，或副屏在建连/采集/首帧超时（2.5s）/窗口展示异常时，自动回退为单屏共用：无屏在左侧即与主控最左侧屏共用，无屏在右侧即与主控最右侧屏共用（上方/下方按鼠标穿越所在屏匹配），主控其余显示器保持原桌面。
+  - 单屏共用退出返回主控时，跨两屏拼缝直接平滑滑入相邻主控屏，不再跳回最外侧边缘；收到 `ScreenUpdate` 或重连后自动清除回退冷却，重新优先尝试扩展屏。
+- **Windows 无屏采集与 RDP 会话诊断加固**：
+  - 新增 `is_remote_desktop_session()` / `is_input_desktop_accessible()` 检测与采集失败结构化日志（`desktop.send_failed`、`desktop.recv_ended`、`desktop.present_ended`、`desktop.multi_fallback`）；被控端处于最小化/断开的 RDP 会话或锁屏安全桌面时快速失败并明确提示，DXGI 编码异常时自动降级至 GDI 采集。
+  - 将 Windows 显示器枚举上限提升至 `512`（兼容高索引 `\\.\DISPLAY49+`），扩充虚拟显示器驱动识别（`GameViewer`、`RDPIDD`、`OrayIDD`、`Parsec` 等），并在被控端无屏卡片内醒目提示 RDP 风险。
+- **权限配置、驱动入口与 UI 细节修复**：
+  - 新增 [src-tauri/capabilities/desktop.json](src-tauri/capabilities/desktop.json) 最小权限声明，修复 `desktop` / `desktop-*` 窗口事件监听权限报错，保证无屏画布内 UIPI 告警条可靠送达。
+  - 修复 [src-tauri/src/display_driver.rs](src-tauri/src/display_driver.rs) 中 PowerShell 可执行路径含非法控制字符导致的签名校验失败；已有可用显示器时将 MTT VDD 管理器收进可选折叠区，说明插显卡欺骗器或已有虚拟屏无需额外安装。
+
+[查看无屏配置与使用说明](https://github.com/wenhpoe/crosslink-kvm/blob/v0.3.15/docs/USER_GUIDE.md#用主控屏幕操作已登录的-windows-工作机)
 
 ## [v0.3.14] — 2026-12-14
 ### Windows 一键管理员提权重启、远程 UIPI 提醒 & 双扩展屏无屏热插拔修复

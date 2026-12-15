@@ -456,6 +456,114 @@ fn eval_headless_exit_edge(
     None
 }
 
+/// Compute the Host cursor landing coordinates when exiting a headless session back to Host.
+///
+/// When a single-screen headless peer was sharing one monitor of a multi-monitor Host (e.g.,
+/// Host Left monitor when headless is on the Left, or Host Right monitor when headless is on
+/// the Right), exiting across the interior bezel toward an adjacent Host monitor glides the
+/// cursor straight across that bezel instead of teleporting back to the outer edge.
+fn headless_exit_reentry_coords(
+    host_screen: &ScreenInfo,
+    paired_host_monitors: Option<&[MonitorRect]>,
+    out_edge: Edge,
+    norm_pos: f32,
+) -> (i32, i32) {
+    if let Some([hm]) = paired_host_monitors {
+        if host_screen.monitors.len() > 1 {
+            let pos = norm_pos.clamp(0.0, 1.0);
+            let hm_r = hm.x.saturating_add(hm.width.max(2));
+            let hm_b = hm.y.saturating_add(hm.height.max(2));
+            match out_edge {
+                Edge::Right => {
+                    let exit_y = hm.y + ((hm.height - 1).max(1) as f32 * pos).round() as i32;
+                    if let Some(other) = host_screen
+                        .monitors
+                        .iter()
+                        .filter(|m| *m != hm && m.x >= hm_r - 2)
+                        .min_by_key(|m| {
+                            let gap = (m.x - hm_r).abs();
+                            let cy = exit_y.clamp(m.y, m.y.saturating_add(m.height.max(1)) - 1);
+                            (gap, (exit_y - cy).abs())
+                        })
+                    {
+                        let inset_x = 10.min(other.width.max(2) / 4);
+                        let inset_y = 4.min(other.height.max(2) / 4);
+                        let ry = exit_y.clamp(
+                            other.y + inset_y,
+                            other.y.saturating_add(other.height.max(2)) - 1 - inset_y,
+                        );
+                        return (other.x + inset_x, ry);
+                    }
+                }
+                Edge::Left => {
+                    let exit_y = hm.y + ((hm.height - 1).max(1) as f32 * pos).round() as i32;
+                    if let Some(other) = host_screen
+                        .monitors
+                        .iter()
+                        .filter(|m| *m != hm && m.x.saturating_add(m.width) <= hm.x + 2)
+                        .min_by_key(|m| {
+                            let gap = (hm.x - m.x.saturating_add(m.width)).abs();
+                            let cy = exit_y.clamp(m.y, m.y.saturating_add(m.height.max(1)) - 1);
+                            (gap, (exit_y - cy).abs())
+                        })
+                    {
+                        let inset_x = 10.min(other.width.max(2) / 4);
+                        let inset_y = 4.min(other.height.max(2) / 4);
+                        let ry = exit_y.clamp(
+                            other.y + inset_y,
+                            other.y.saturating_add(other.height.max(2)) - 1 - inset_y,
+                        );
+                        return (other.x.saturating_add(other.width.max(2)) - 1 - inset_x, ry);
+                    }
+                }
+                Edge::Bottom => {
+                    let exit_x = hm.x + ((hm.width - 1).max(1) as f32 * pos).round() as i32;
+                    if let Some(other) = host_screen
+                        .monitors
+                        .iter()
+                        .filter(|m| *m != hm && m.y >= hm_b - 2)
+                        .min_by_key(|m| {
+                            let gap = (m.y - hm_b).abs();
+                            let cx = exit_x.clamp(m.x, m.x.saturating_add(m.width.max(1)) - 1);
+                            (gap, (exit_x - cx).abs())
+                        })
+                    {
+                        let inset_x = 4.min(other.width.max(2) / 4);
+                        let inset_y = 10.min(other.height.max(2) / 4);
+                        let rx = exit_x.clamp(
+                            other.x + inset_x,
+                            other.x.saturating_add(other.width.max(2)) - 1 - inset_x,
+                        );
+                        return (rx, other.y + inset_y);
+                    }
+                }
+                Edge::Top => {
+                    let exit_x = hm.x + ((hm.width - 1).max(1) as f32 * pos).round() as i32;
+                    if let Some(other) = host_screen
+                        .monitors
+                        .iter()
+                        .filter(|m| *m != hm && m.y.saturating_add(m.height) <= hm.y + 2)
+                        .min_by_key(|m| {
+                            let gap = (hm.y - m.y.saturating_add(m.height)).abs();
+                            let cx = exit_x.clamp(m.x, m.x.saturating_add(m.width.max(1)) - 1);
+                            (gap, (exit_x - cx).abs())
+                        })
+                    {
+                        let inset_x = 4.min(other.width.max(2) / 4);
+                        let inset_y = 10.min(other.height.max(2) / 4);
+                        let rx = exit_x.clamp(
+                            other.x + inset_x,
+                            other.x.saturating_add(other.width.max(2)) - 1 - inset_x,
+                        );
+                        return (rx, other.y.saturating_add(other.height.max(2)) - 1 - inset_y);
+                    }
+                }
+            }
+        }
+    }
+    reentry_coords(host_screen, out_edge.opposite(), norm_pos)
+}
+
 #[inline]
 fn send_headless_abs(hr: &mut HotRemoteState, norm_x: f32, norm_y: f32) {
     let nx = norm_x.clamp(0.0, 1.0);
@@ -687,6 +795,7 @@ enum ActiveTarget {
 
 struct RuntimeInner {
     viewer: Option<viewer::Viewer>,
+    desktop_multi_fallback_until: HashMap<String, Instant>,
     blocked_edge: Option<Edge>,
     sender: desktop::Sender,
     grant_id: String,
@@ -831,6 +940,7 @@ impl KvmEngine {
             client_host_device_id: None,
             client_status_message: "未连接".to_string(),
             viewer: None,
+            desktop_multi_fallback_until: HashMap::new(),
             blocked_edge: None,
             sender: desktop::Sender::default(),
             grant_id: String::new(),
@@ -1925,6 +2035,7 @@ impl KvmEngine {
                     if g.viewer.as_ref().is_some_and(|v| v.peer == peer_id) {
                         self.recover_view(&mut g);
                     }
+                    g.desktop_multi_fallback_until.remove(&peer_id);
                     if let Some(old) = g.peers.remove(&peer_id) {
                         if let (Some(ref h), Some(ref u)) = (&g.udp_host, &old.udp_peer) {
                             h.unregister_peer(&u.token);
@@ -2654,6 +2765,7 @@ impl KvmEngine {
                     if g.viewer.as_ref().is_some_and(|v| v.peer == peer_id) {
                         self.recover_view(&mut g);
                     }
+                    g.desktop_multi_fallback_until.remove(peer_id);
                     if let Some(p) = g.peers.get_mut(peer_id) {
                         p.screen = screen.clone();
                     }
@@ -2876,6 +2988,7 @@ impl KvmEngine {
             if g.viewer.as_ref().is_some_and(|v| v.peer == peer_id) {
                 g.close_view();
             }
+            g.desktop_multi_fallback_until.remove(peer_id);
             if let Some(peer) = g.peers.remove(peer_id) {
                 if let (Some(ref h), Some(ref u)) = (&g.udp_host, &peer.udp_peer) {
                     h.unregister_peer(&u.token);
@@ -3538,7 +3651,7 @@ impl KvmEngine {
                         *edge_dwell = None;
                         return;
                     }
-                    if !self.prepare_view(&mut g, &target_id, edge) {
+                    if !self.prepare_view_at(&mut g, &target_id, edge, Some((x, y))) {
                         if g.viewer.is_none() {
                             g.blocked_edge = Some(edge);
                             let (kind, preview, status, host_mons, peer_mons, screen_ok) =
@@ -3841,8 +3954,15 @@ impl KvmEngine {
                             if !holding_drag && !in_switch_cooldown {
                                 let next_id = neighbor.device_id.clone();
                                 if next_id == HOST_NODE_ID {
-                                    let (rx, ry) =
-                                        reentry_coords(&host_screen, out_edge.opposite(), norm_pos);
+                                    let paired_host: Option<Vec<MonitorRect>> = paired_monitors
+                                        .as_ref()
+                                        .map(|ps| ps.iter().map(|(h, _)| h.clone()).collect());
+                                    let (rx, ry) = headless_exit_reentry_coords(
+                                        &host_screen,
+                                        paired_host.as_deref(),
+                                        out_edge,
+                                        norm_pos,
+                                    );
                                     let local_name = g.config.device_name.clone();
                                     g.close_view();
                                     g.active_target = ActiveTarget::Local;
@@ -4304,9 +4424,19 @@ impl KvmEngine {
                                         let cancelled_drag =
                                             g.outgoing_file_drag.take().map(|d| d.transfer_id);
                                         if next_id == HOST_NODE_ID {
-                                            let (rx, ry) = reentry_coords(
+                                            let paired_host: Option<Vec<MonitorRect>> = g
+                                                .viewer
+                                                .as_ref()
+                                                .map(|v| {
+                                                    v.displays
+                                                        .iter()
+                                                        .map(|d| d.host_monitor.clone())
+                                                        .collect()
+                                                });
+                                            let (rx, ry) = headless_exit_reentry_coords(
                                                 &host_screen,
-                                                out_edge.opposite(),
+                                                paired_host.as_deref(),
+                                                out_edge,
                                                 norm_pos,
                                             );
                                             let local_name = g.config.device_name.clone();

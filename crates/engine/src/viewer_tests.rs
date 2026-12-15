@@ -744,6 +744,7 @@ async fn native_hardware_cursor_mode_maps_content_rect_syncs_shapes_and_exits_on
 
     // Step 3: Native hardware cursor move to center (1720, 720) maps to ~(0.5, 0.5) MouseMoveAbs.
     engine.last_switch_ms.store(0, Ordering::Release);
+    before = Instant::now() - Duration::from_secs(5);
     engine.process_host_captured_event(
         CapturedEvent::HeadlessNativeMove {
             x: 1720,
@@ -1858,4 +1859,402 @@ async fn dual_monitor_cold_boot_resets_refresh_timestamps_on_all_painted() {
     }
     assert!(engine.confirm_frame_for(&id, 1, 1));
     assert!(engine.window_ready(&id), "window_ready must not expire after display 1 cold-boot");
+}
+
+#[tokio::test]
+async fn single_screen_headless_shares_matching_left_or_right_host_monitor_and_glides_across_bezel() {
+    use parking_lot::Mutex;
+    struct SharedMock {
+        clip: Mutex<Option<(i32, i32, i32, i32)>>,
+        return_pos: Mutex<Option<(i32, i32)>>,
+        captured: AtomicBool,
+    }
+    impl SharedMock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                clip: Mutex::new(None),
+                return_pos: Mutex::new(None),
+                captured: AtomicBool::new(false),
+            })
+        }
+    }
+    struct SharedCap(Arc<SharedMock>);
+    impl InputCaptureHandle for SharedCap {
+        fn enter_remote_mode(&self, _x: i32, _y: i32) {
+            self.0.captured.store(true, Ordering::Release);
+        }
+        fn enter_headless_native_cursor(
+            &self,
+            _ex: i32,
+            _ey: i32,
+            rect: (i32, i32, i32, i32),
+        ) -> bool {
+            *self.0.clip.lock() = Some(rect);
+            self.0.captured.store(true, Ordering::Release);
+            true
+        }
+        fn enter_headless_native_cursor_ex(
+            &self,
+            ex: i32,
+            ey: i32,
+            rect: (i32, i32, i32, i32),
+            _apply_clip: bool,
+        ) -> bool {
+            self.enter_headless_native_cursor(ex, ey, rect)
+        }
+        fn exit_remote_mode(&self, x: i32, y: i32) {
+            *self.0.return_pos.lock() = Some((x, y));
+            self.0.captured.store(false, Ordering::Release);
+        }
+        fn is_remote_captured(&self) -> bool {
+            self.0.captured.load(Ordering::Acquire)
+        }
+        fn stop(&self) {}
+    }
+
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let mut rx = configure(&engine);
+    let mut events = engine.subscribe();
+
+    // Host has 2 monitors: Left (0..1920, primary) + Right (1920..3840, secondary).
+    // Headless peer has ONLY 1 monitor (1920x1080) -> cannot do dual extended, must share edge monitor!
+    let host_dual = ScreenInfo {
+        virtual_x: 0,
+        virtual_y: 0,
+        virtual_width: 3840,
+        virtual_height: 1080,
+        monitors: vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorRect {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ],
+    };
+    let peer_single = ScreenInfo::default();
+    {
+        let mut g = engine.inner.write();
+        g.config.edge_switch_delay_ms = 0;
+        g.config.fullscreen_guard_enabled = false;
+        g.local_screen = host_dual.clone();
+        g.topology = TopologyMap::new(host_dual.clone());
+        g.topology.upsert_client("win".into(), peer_single.clone(), Some(GridPos { x: 1, y: 0 }));
+        let p = g.peers.get_mut("win").unwrap();
+        p.desktop_v5_capable = true;
+        p.screen = peer_single.clone();
+    }
+
+    let mock = SharedMock::new();
+    let cap: Arc<Box<dyn InputCaptureHandle>> = Arc::new(Box::new(SharedCap(mock.clone())));
+    let mut hot_remote = None;
+    let mut before = Instant::now() - Duration::from_secs(5);
+    let rt = tokio::runtime::Handle::current();
+
+    // Case 1: Headless on RIGHT -> must share Host RIGHT monitor (1920..3840), NOT primary Left!
+    engine.process_host_captured_event(
+        CapturedEvent::LocalMouseMove { x: 3839, y: 540 },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (3839, 540),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert!(matches!(rx.try_recv(), Ok(ControlMessage::DesktopStream(Some(_)))));
+    let mut opened_right = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let EngineEvent::UiAction(UiActionEvent::OpenDesktop { monitors, .. }) = ev {
+            opened_right = monitors;
+        }
+    }
+    assert_eq!(opened_right.len(), 1);
+    assert_eq!(opened_right[0].x, 1920, "headless on Right must open on Host Right monitor");
+
+    let id_r = engine.inner.read().viewer.as_ref().unwrap().id.clone();
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        v.displays[0].frame = Some(Arc::new(frame()));
+        v.displays[0].seq = 1;
+    }
+    assert!(engine.confirm_frame(&id_r, 1));
+    assert!(engine.window_ready(&id_r));
+    engine.process_host_captured_event(
+        CapturedEvent::LocalMouseMove { x: 3839, y: 540 },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (3839, 540),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert_eq!(*mock.clip.lock(), Some((1920, 0, 3840, 1080)));
+
+    // Exiting leftward across bezel from Host Right monitor glides onto Host Left monitor (x ~ 1909)!
+    engine.last_switch_ms.store(0, Ordering::Release);
+    before = Instant::now() - Duration::from_secs(5);
+    engine.process_host_captured_event(
+        CapturedEvent::HeadlessNativeMove {
+            x: 1920,
+            y: 540,
+            push_x: -24,
+            push_y: 0,
+        },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (1920, 540),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert!(matches!(engine.inner.read().active_target, ActiveTarget::Local));
+    let (rx_pos, ry_pos) = mock.return_pos.lock().expect("return pos recorded");
+    assert!((1900..1920).contains(&rx_pos), "expected bezel glide into Left monitor, got x={rx_pos}");
+    assert!((530..=550).contains(&ry_pos));
+    while rx.try_recv().is_ok() {}
+    while events.try_recv().is_ok() {}
+
+    // Case 2: Swap Host primary to Right (0..1920), Left is secondary (-1920..0); place Headless on LEFT.
+    let host_left_sec = ScreenInfo {
+        virtual_x: -1920,
+        virtual_y: 0,
+        virtual_width: 3840,
+        virtual_height: 1080,
+        monitors: vec![
+            MonitorRect {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+        ],
+    };
+    {
+        let mut g = engine.inner.write();
+        g.local_screen = host_left_sec.clone();
+        g.topology.update_host_screen(host_left_sec);
+        g.topology.set_client_position("win", GridPos { x: -1, y: 0 });
+    }
+    engine.last_switch_ms.store(0, Ordering::Release);
+    before = Instant::now() - Duration::from_secs(5);
+    engine.process_host_captured_event(
+        CapturedEvent::LocalMouseMove { x: -1920, y: 540 },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (-1920, 540),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    let mut opened_left = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let EngineEvent::UiAction(UiActionEvent::OpenDesktop { monitors, .. }) = ev {
+            opened_left = monitors;
+        }
+    }
+    assert_eq!(opened_left.len(), 1);
+    assert_eq!(opened_left[0].x, -1920, "headless on Left must open on Host Left monitor even when secondary");
+
+    let id_l = engine.inner.read().viewer.as_ref().unwrap().id.clone();
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        v.displays[0].frame = Some(Arc::new(frame()));
+        v.displays[0].seq = 1;
+    }
+    assert!(engine.confirm_frame(&id_l, 1));
+    assert!(engine.window_ready(&id_l));
+    engine.process_host_captured_event(
+        CapturedEvent::LocalMouseMove { x: -1920, y: 540 },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (-1920, 540),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    assert_eq!(*mock.clip.lock(), Some((-1920, 0, 0, 1080)));
+
+    // Exiting rightward across bezel from Host Left (-1920..0) glides onto Host Right (x ~ 10)!
+    engine.last_switch_ms.store(0, Ordering::Release);
+    before = Instant::now() - Duration::from_secs(5);
+    engine.process_host_captured_event(
+        CapturedEvent::HeadlessNativeMove {
+            x: -1,
+            y: 540,
+            push_x: 24,
+            push_y: 0,
+        },
+        &cap,
+        &mut None,
+        &mut 0,
+        &mut (-1, 540),
+        &mut (Instant::now(), false),
+        &mut before,
+        &mut hot_remote,
+        &rt,
+    );
+    let (rx_pos2, _) = mock.return_pos.lock().expect("return pos recorded");
+    assert!((1..=20).contains(&rx_pos2), "expected bezel glide into Right monitor, got x={rx_pos2}");
+}
+
+#[tokio::test]
+async fn multi_monitor_headless_falls_back_to_edge_matched_single_screen_when_secondary_fails() {
+    let dir = TempDir::new().unwrap();
+    let engine = isolated_engine(&dir);
+    let mut rx = configure(&engine);
+    let mut events = engine.subscribe();
+
+    let dual = ScreenInfo {
+        virtual_x: 0,
+        virtual_y: 0,
+        virtual_width: 3840,
+        virtual_height: 1080,
+        monitors: vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorRect {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ],
+    };
+    {
+        let mut g = engine.inner.write();
+        g.config.edge_switch_delay_ms = 0;
+        g.config.fullscreen_guard_enabled = false;
+        g.local_screen = dual.clone();
+        g.topology = TopologyMap::new(dual.clone());
+        g.topology.upsert_client("win".into(), dual.clone(), Some(GridPos { x: 1, y: 0 }));
+        let p = g.peers.get_mut("win").unwrap();
+        p.desktop_v5_capable = true;
+        p.screen = dual.clone();
+    }
+
+    // Step 1: Crossing Right edge tries extended dual-screen FIRST!
+    route(&engine, CapturedEvent::LocalMouseMove { x: 3839, y: 540 });
+    let key1 = match rx.try_recv().expect("DesktopStreamMulti sent") {
+        ControlMessage::DesktopStreamMulti { key, count } => {
+            assert_eq!(count, 2);
+            key
+        }
+        other => panic!("expected DesktopStreamMulti, got {other:?}"),
+    };
+    while events.try_recv().is_ok() {}
+
+    // Step 2: Secondary display (display_index = 1) fails -> seamlessly falls back to Host Right single screen!
+    engine.end_display_stream(key1, 1, "recv_eof");
+    assert_eq!(rx.try_recv().unwrap(), ControlMessage::DesktopStream(None));
+    assert!(matches!(rx.try_recv(), Ok(ControlMessage::DesktopStream(Some(_)))));
+
+    let mut fallback_monitors = Vec::new();
+    let mut saw_error_toast = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            EngineEvent::UiAction(UiActionEvent::OpenDesktop { monitors, .. }) => {
+                fallback_monitors = monitors;
+            }
+            EngineEvent::OverlayEffect(OverlayEffectEvent::HandoffToast { kind, .. })
+                if kind == "连接中断" =>
+            {
+                saw_error_toast = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(!saw_error_toast, "fallback must not flash disconnect error toast");
+    assert_eq!(fallback_monitors.len(), 1);
+    assert_eq!(fallback_monitors[0].x, 1920, "fallback for Right peer must open on Host Right monitor");
+
+    let id2 = engine.inner.read().viewer.as_ref().unwrap().id.clone();
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        assert_eq!(v.displays.len(), 1);
+        v.displays[0].frame = Some(Arc::new(frame()));
+        v.displays[0].seq = 1;
+    }
+    assert!(engine.confirm_frame(&id2, 1));
+    assert!(engine.window_ready(&id2));
+
+    // Step 3: Closing and re-entering during cooldown skips broken multi-screen immediately.
+    engine.inner.write().close_view();
+    while rx.try_recv().is_ok() {}
+    route(&engine, CapturedEvent::LocalMouseMove { x: 3839, y: 540 });
+    assert!(matches!(rx.try_recv(), Ok(ControlMessage::DesktopStream(Some(_)))));
+
+    // Step 4: Peer sends ScreenUpdate -> cooldown cleared, tries extended dual-screen again!
+    engine.handle_host_incoming_control_async("win", "work", ControlMessage::ScreenUpdate(dual)).await;
+    while rx.try_recv().is_ok() {}
+    // Move away from the right edge to clear `recover_view`'s anti-bounce `blocked_edge`.
+    route(&engine, CapturedEvent::LocalMouseMove { x: 2500, y: 540 });
+    engine.last_switch_ms.store(0, Ordering::Release);
+    route(&engine, CapturedEvent::LocalMouseMove { x: 3839, y: 540 });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ControlMessage::DesktopStreamMulti { count: 2, .. })
+    ));
+
+    // Step 5: Secondary display painting timeout (display 0 painted, display 1 stuck >= 2.5s) ->
+    // expire_view() falls back to single screen AND returns false so edge_dwell stays armed!
+    let id3 = engine.inner.read().viewer.as_ref().unwrap().id.clone();
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        v.displays[0].frame = Some(Arc::new(frame()));
+        v.displays[0].seq = 1;
+    }
+    assert!(engine.confirm_frame_for(&id3, 0, 1));
+    {
+        let mut g = engine.inner.write();
+        let v = g.viewer.as_mut().unwrap();
+        v.started = Instant::now() - Duration::from_secs(3);
+    }
+    assert!(!engine.expire_view(), "partial timeout should trigger fallback instead of expiring");
+    let g = engine.inner.read();
+    let v = g.viewer.as_ref().expect("fallback single viewer active");
+    assert_eq!(v.displays.len(), 1);
+    assert_eq!(v.displays[0].host_monitor.x, 1920);
 }

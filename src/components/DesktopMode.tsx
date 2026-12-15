@@ -14,9 +14,9 @@ export const desktopLabel: Record<DesktopStatus, string> = {
 
 const guidance: Record<DesktopStatus, string> = {
   unsupported: "请在两台电脑上使用支持无屏模式的版本。",
-  no_display: "请确认工作机已启用 1–4 块有效显示器（无物理屏幕时请在工作机启用 Virtual Display Driver 虚拟显示器，开启后将自动检测就绪）。",
+  no_display: "请确认工作机已启用 1–4 块有效显示器（可插 HDMI/DP 显卡欺骗器，或启用虚拟显示器驱动，开启后将自动检测就绪）。",
   needs_consent: "请在工作机的被控端允许本次桌面共享。",
-  ready: "鼠标移向这台电脑时全屏显示桌面（主控与工作机均为多屏时自动切换为双/多扩展屏），沿原路外侧边缘移回即可返回。",
+  ready: "鼠标移向这台电脑时显示工作机桌面：优先双/多扩展屏；若仅单屏或扩展屏不可用，则与对应侧（左/右）的主控屏幕共用，沿边缘移回即可返回。",
   paused: "工作机已暂停共享，恢复后再试。",
 };
 
@@ -84,6 +84,7 @@ export function DesktopConsent({
   const allowed = snapshot.desktop_allowed;
   const autoAllowed = snapshot.desktop_auto_allowed;
   const isElevated = Boolean(snapshot.diagnostics?.is_elevated);
+  const rdpWarning = snapshot.diagnostics?.warnings?.find((w) => w.includes("RDP")) ?? null;
   async function change() {
     setPending(true);
     try {
@@ -116,8 +117,23 @@ export function DesktopConsent({
     ? allowed
       ? `${displayDesc} · 已开启重启/重连自动授权，重启或重连 ${snapshot.client_connected_host} 时将自动允许桌面共享。`
       : `${displayDesc} · 已记住对 ${snapshot.client_connected_host} 的重启/重连自动授权，当前已手动暂停本次共享。`
-    : `${displayDesc} · ${snapshot.client_connected_host} 可在授权后查看已登录桌面（主控为多屏时支持双/多扩展屏同步显示）。断开后需重新授权，或开启「自动授权」实现重启免手动。`;
+    : `${displayDesc} · ${snapshot.client_connected_host} 可在授权后查看已登录桌面（优先多扩展屏，仅单屏时与主控对应侧屏幕共用）。断开后需重新授权，或开启「自动授权」实现重启免手动。`;
   const driver = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3";
+  const driverTools = (
+    <div className="desktop-driver-tools">
+      <div className="desktop-actions">
+        <button className="key-btn key-btn-sm" onClick={() => run(() => openUrl(driver))}>
+          下载管理器
+        </button>
+        <button className="key-btn key-btn-sm" disabled={checking} onClick={manager}>
+          {checking ? "核验中…" : "选择并打开管理器"}
+        </button>
+      </div>
+      <p className="panel-desc" role="status">
+        {message || "可选工具（仅无物理屏且无显卡欺骗器、或需额外软件扩展屏时使用）：Windows x64 官方 VirtualDriverControl-2.0.1-x64.exe。"}
+      </p>
+    </div>
+  );
   return (
     <section className="desktop-mode desktop-consent">
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
@@ -134,6 +150,11 @@ export function DesktopConsent({
       {!isElevated && (
         <p className="panel-desc" style={{ color: "var(--signal-orange)" }}>
           当前为普通权限：点击任务管理器等管理员窗口时 Windows UIPI 会拦截远程键鼠，建议以管理员身份重启。
+        </p>
+      )}
+      {rdpWarning && (
+        <p className="panel-desc" style={{ color: "var(--signal-orange)" }}>
+          {rdpWarning}
         </p>
       )}
       <div className="desktop-actions">
@@ -163,16 +184,15 @@ export function DesktopConsent({
             {elevatingAdmin ? "等待 UAC 确认…" : "以管理员身份重启"}
           </button>
         )}
-        <button className="key-btn key-btn-sm" onClick={() => run(() => openUrl(driver))}>
-          下载管理器
-        </button>
-        <button className="key-btn key-btn-sm" disabled={checking} onClick={manager}>
-          {checking ? "核验中…" : "选择并打开管理器"}
-        </button>
       </div>
-      <p className="panel-desc" role="status">
-        {message || "Windows x64 · 请选择官方 VirtualDriverControl-2.0.1-x64.exe。安装和卸载在管理器中完成。"}
-      </p>
+      {status === "no_display" ? (
+        driverTools
+      ) : (
+        <details className="desktop-driver-details">
+          <summary>虚拟显示器驱动（可选 · 已有显示器或显卡欺骗器无需安装）</summary>
+          {driverTools}
+        </details>
+      )}
     </section>
   );
 }

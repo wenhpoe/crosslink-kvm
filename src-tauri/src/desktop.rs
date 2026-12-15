@@ -544,6 +544,7 @@ pub(super) async fn present(
     }
     let count = monitors.len().min(MAX_DESKTOP_WINDOWS);
     let target_monitors: Vec<MonitorRect> = monitors.into_iter().take(count).collect();
+    let use_macos_fullscreen = count == 1 && engine.local_monitor_count() <= 1;
 
     #[cfg(not(target_os = "macos"))]
     let windows: Vec<(String, tauri::WebviewWindow, MonitorRect)> = {
@@ -557,7 +558,13 @@ pub(super) async fn present(
             match built {
                 Ok(Ok(w)) => out.push((reusable_label(idx), w, mon)),
                 _ => {
-                    engine.dismiss_view(&id);
+                    tracing::warn!(
+                        target: "crosslink_audit",
+                        event = "desktop.present_ended",
+                        display = idx as u64,
+                        reason = "window_build_failed"
+                    );
+                    engine.fallback_or_dismiss_view(&id, "window_build_failed");
                     if engine.current_viewer_id().is_none() {
                         hide_all_reusable_desktop_windows(&app);
                     }
@@ -571,7 +578,6 @@ pub(super) async fn present(
     #[cfg(target_os = "macos")]
     let windows: Vec<(String, tauri::WebviewWindow, MonitorRect)> = {
         let mut out = Vec::with_capacity(count);
-        let single_display = count == 1;
         for (idx, mon) in target_monitors.into_iter().enumerate() {
             let lbl = format!("desktop-{id}-{idx}");
             let lbl_c = lbl.clone();
@@ -587,7 +593,7 @@ pub(super) async fn present(
                         .focused(false)
                         .visible(false)
                         .skip_taskbar(true);
-                if single_display {
+                if use_macos_fullscreen {
                     builder = builder.fullscreen(true);
                 }
                 builder.build()
@@ -599,7 +605,7 @@ pub(super) async fn present(
                     for (_, existing, _) in out {
                         let _ = existing.destroy();
                     }
-                    engine.dismiss_view(&id);
+                    engine.fallback_or_dismiss_view(&id, "window_build_failed");
                     return;
                 }
             }
@@ -607,7 +613,6 @@ pub(super) async fn present(
         out
     };
 
-    let single_display = windows.len() == 1;
     let mut shown = false;
     while let Some(active) = engine.wait_viewer_state(&id, shown).await {
         if windows
@@ -621,12 +626,28 @@ pub(super) async fn present(
             // so all monitors appear together and focus lands cleanly on display 0.
             let mut all_ok = true;
             for (idx, (_, win, mon)) in windows.iter().enumerate().rev() {
-                if !position_and_show_desktop_window(win, mon, idx == 0, single_display) {
+                if !position_and_show_desktop_window(win, mon, idx == 0, use_macos_fullscreen) {
                     all_ok = false;
                     break;
                 }
             }
             if !all_ok || !engine.window_ready(&id) {
+                let reason = if !all_ok {
+                    "window_show_failed"
+                } else {
+                    "window_ready_rejected"
+                };
+                tracing::warn!(
+                    target: "crosslink_audit",
+                    event = "desktop.present_ended",
+                    reason
+                );
+                for (_, win, _) in &windows {
+                    hide_desktop_window(win);
+                }
+                if !all_ok {
+                    engine.fallback_or_dismiss_view(&id, reason);
+                }
                 break;
             }
             shown = true;
@@ -636,6 +657,11 @@ pub(super) async fn present(
                 .iter()
                 .any(|(_, win, _)| !win.is_visible().unwrap_or(false))
         {
+            tracing::warn!(
+                target: "crosslink_audit",
+                event = "desktop.present_ended",
+                reason = "window_hidden"
+            );
             break;
         }
     }

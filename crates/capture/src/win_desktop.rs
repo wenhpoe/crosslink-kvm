@@ -36,6 +36,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, STREAM_SEEK_CUR,
 };
 use windows::Win32::System::Variant::VARIANT;
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
@@ -1055,9 +1056,10 @@ impl GdiDibCapturer {
                 mon.y,
                 SRCCOPY,
             );
+            let err = if ok == 0 { GetLastError() } else { 0 };
             ReleaseDC(null_mut(), screen_dc);
             if ok == 0 {
-                return Err(CaptureError::Failed("BitBlt failed".into()));
+                return Err(CaptureError::Failed(diagnose_gdi_capture_failure(err)));
             }
             Ok(self.last_bgra())
         }
@@ -1124,6 +1126,9 @@ impl DesktopCapturer {
             Ok(d) => (Some(d), None),
             Err(e) => {
                 debug!("DXGI Desktop Duplication unavailable ({e}), using persistent GDI DIBSection");
+                if !crosslink_input::is_input_desktop_accessible() {
+                    return Err(CaptureError::Failed(diagnose_desktop_inaccessible()));
+                }
                 (None, Some(Instant::now() + Duration::from_secs(3)))
             }
         };
@@ -1292,15 +1297,24 @@ impl DesktopCapturer {
                         }
                         self.h264_needs_idr = false;
                     }
-                    let payload = self.encode_current_dxgi(jpeg_quality)?;
-                    if let Some(frame) = payload {
-                        self.has_first_frame = true;
-                        self.last_motion_at = Some(Instant::now());
-                        self.still_sent = !matches!(frame, DesktopFramePayload::H264 { .. });
-                        self.pending_keyframe = false;
-                        return Ok(DesktopCaptureOutcome::Frame(frame));
+                    match self.encode_current_dxgi(jpeg_quality) {
+                        Ok(Some(frame)) => {
+                            self.has_first_frame = true;
+                            self.last_motion_at = Some(Instant::now());
+                            self.still_sent = !matches!(frame, DesktopFramePayload::H264 { .. });
+                            self.pending_keyframe = false;
+                            return Ok(DesktopCaptureOutcome::Frame(frame));
+                        }
+                        Ok(None) => return Ok(DesktopCaptureOutcome::Unchanged),
+                        Err(e) => {
+                            warn!("DXGI frame encode/map failed ({e}), falling back to persistent GDI");
+                            self.dxgi = None;
+                            self.next_dxgi_retry = Some(Instant::now() + Duration::from_secs(3));
+                            if self.h264.as_ref().is_some_and(|enc| enc.uses_gpu_input()) {
+                                self.rebuild_h264();
+                            }
+                        }
                     }
-                    return Ok(DesktopCaptureOutcome::Unchanged);
                 }
                 DxgiGrab::Unchanged => {
                     return self.maybe_emit_sharp_still();
@@ -1699,6 +1713,24 @@ fn encode_cpu_bgra_payload(
         data,
         is_still_refresh: false,
     }))
+}
+
+fn diagnose_desktop_inaccessible() -> String {
+    if crosslink_input::is_remote_desktop_session() {
+        "RDP 远程桌面会话已最小化或断开，无法采集画面（请在工作机本地控制台使用虚拟显示器，或保持远程桌面窗口展开）".into()
+    } else {
+        "工作机处于锁屏或 UAC 安全桌面，无法采集画面".into()
+    }
+}
+
+fn diagnose_gdi_capture_failure(err: u32) -> String {
+    if crosslink_input::is_remote_desktop_session() {
+        format!("RDP 远程桌面会话已最小化或断开，无法采集画面 (BitBlt err={err})")
+    } else if !crosslink_input::is_input_desktop_accessible() {
+        format!("工作机处于锁屏或 UAC 安全桌面，无法采集画面 (BitBlt err={err})")
+    } else {
+        format!("桌面采集失败 (BitBlt err={err})")
+    }
 }
 
 fn validate_output(output: &DesktopOutput) -> Result<(), CaptureError> {

@@ -45,6 +45,7 @@ use windows_sys::Win32::System::Ole::{
     OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
     DROPEFFECT_NONE,
 };
+use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess,
     OpenProcessToken, ProcessPowerThrottling, SetProcessInformation, SetThreadPriority,
@@ -80,7 +81,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
     GWL_STYLE, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
     LLMHF_INJECTED, LWA_ALPHA, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
+    SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNORMAL,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
@@ -458,7 +460,7 @@ pub(super) fn desktop_outputs() -> Vec<super::DesktopOutput> {
             return Vec::new();
         }
         let mut adapters: Vec<DISPLAY_DEVICEW> = Vec::new();
-        for index in 0..128 {
+        for index in 0..512 {
             let mut adapter: DISPLAY_DEVICEW = std::mem::zeroed();
             adapter.cb = size_of::<DISPLAY_DEVICEW>() as u32;
             if EnumDisplayDevicesW(null(), index, &mut adapter, 0) == 0 {
@@ -492,7 +494,12 @@ pub(super) fn desktop_outputs() -> Vec<super::DesktopOutput> {
             let virtual_display = hardware.contains("mttvdd")
                 || hardware.contains("vdd")
                 || hardware.contains("iddcx")
+                || hardware.contains("rdpidd")
                 || name_lower.contains("virtual display")
+                || name_lower.contains("remote display")
+                || name_lower.contains("gameviewer")
+                || name_lower.contains("orayidd")
+                || name_lower.contains("parsec")
                 || name_lower.contains("idd sample");
             outputs.push(super::DesktopOutput {
                 id,
@@ -578,6 +585,23 @@ pub fn get_screen_info() -> ScreenInfo {
     }
 }
 
+pub fn is_remote_desktop_session() -> bool {
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+pub fn is_input_desktop_accessible() -> bool {
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    unsafe {
+        let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desk.is_null() {
+            false
+        } else {
+            CloseDesktop(desk);
+            true
+        }
+    }
+}
+
 pub fn is_process_elevated() -> bool {
     is_current_process_elevated()
 }
@@ -653,6 +677,12 @@ pub fn check_diagnostics() -> PlatformDiagnostics {
     if !elevated {
         warnings.push(
             "提示：当前未以管理员身份运行。当管理员权限窗口（如任务管理器、管理员终端/IDE）位于前台时，Windows UIPI 会拦截跨屏捕获或键鼠注入；点击「以管理员身份重启」即可全程无缝操控。"
+                .to_string(),
+        );
+    }
+    if is_remote_desktop_session() {
+        warnings.push(
+            "提示：当前处于 Windows 远程桌面 (RDP) 会话。最小化或关闭 RDP 窗口后 Windows 会立即暂停画面采集导致无屏模式中断，且 RDP 会话无法驱动本地多块虚拟扩展屏；建议在本地控制台会话启用 Virtual Display Driver（支持 1–4 块扩展屏），或改用 UU远程/ToDesk 管理无屏主机。"
                 .to_string(),
         );
     }

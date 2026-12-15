@@ -32,7 +32,7 @@ fn verified_file(path: &Path) -> Result<File, String> {
 
 async fn check_signature(path: &Path) -> Result<(), String> {
     let system = std::env::var_os("SystemRoot").ok_or("无法定位 Windows")?;
-    let shell = Path::new(&system).join(r"System32WindowsPowerShell1.0powershell.exe");
+    let shell = Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let script = r#"
         $ErrorActionPreference = 'Stop'
         $signature = Get-AuthenticodeSignature -LiteralPath $env:CROSSLINK_LOCAL_MANAGER
@@ -82,5 +82,12 @@ mod tests {
     fn refuses_unrelated_or_missing_binary() {
         assert!(verified_file(Path::new("other.exe")).is_err());
         assert!(verified_file(&std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()).join(NAME)).is_err());
+    }
+
+    #[test]
+    fn resolves_windows_powershell_executable_path() {
+        let system = std::env::var_os("SystemRoot").expect("SystemRoot env var");
+        let shell = Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        assert!(shell.is_file(), "expected PowerShell binary at {}", shell.display());
     }
 }

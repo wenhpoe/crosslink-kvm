@@ -1075,6 +1075,33 @@ pub fn disable_background_throttling() {
     }
 }
 
+/// Returns `true` when the current process runs inside a Windows Remote Desktop (RDP) session.
+/// Always `false` on non-Windows platforms.
+pub fn is_remote_desktop_session() -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_remote_desktop_session()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the active Windows input desktop is accessible for screen capture
+/// (returns `false` on Lock Screen, UAC Secure Desktop, or disconnected RDP sessions).
+/// Always `true` on non-Windows platforms.
+pub fn is_input_desktop_accessible() -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_input_desktop_accessible()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// Returns `true` when the current process runs with Windows Administrator elevation.
 /// Always `false` on non-Windows platforms.
 pub fn is_process_elevated() -> bool {

@@ -1809,4 +1809,50 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn h264_encoder_without_d3d_device_roundtrips_cleanly() {
+        // Exercises the exact GDI / indirect-display fallback path where `dxgi_device` is `None`.
+        let w = 1920u32;
+        let h = 1080u32;
+        let stride = (w as usize) * 4;
+        let t_init = Instant::now();
+        let mut enc = MfH264Encoder::new(w, h, w, h, 60, default_lan_bitrate(w, h), None)
+            .expect("MF H.264 encoder without D3D11 device should initialize");
+        let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+        assert!(!enc.uses_gpu_input());
+
+        let mut bgra = vec![0u8; stride * (h as usize)];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                bgra[off] = 40;
+                bgra[off + 1] = if x < (w as usize) / 2 { 180 } else { 60 };
+                bgra[off + 2] = if y < (h as usize) / 2 { 200 } else { 50 };
+                bgra[off + 3] = 255;
+            }
+        }
+
+        let mut packets = Vec::new();
+        let t_enc = Instant::now();
+        for i in 0..6u64 {
+            if let Some(pkt) = enc
+                .encode_bgra(&bgra, w as usize, h as usize, stride, i * 16_666)
+                .expect("CPU-NV12 encode_bgra without D3D11 device should succeed")
+            {
+                packets.push(pkt);
+            }
+        }
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        assert!(!packets.is_empty(), "Encoder must emit at least one H.264 packet");
+        assert!(packets[0].is_keyframe, "First packet must be a keyframe");
+        eprintln!(
+            "MF H.264 1080p CPU-NV12 (hw={}, init={:.1}ms, 6f={:.1}ms, pkts={}, key={}B)",
+            enc.is_hardware(),
+            init_ms,
+            enc_ms,
+            packets.len(),
+            packets[0].data.len()
+        );
+    }
 }

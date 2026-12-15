@@ -563,11 +563,24 @@ impl KvmEngine {
             let host_c = host.clone();
             let expected_outputs = all_outputs.clone();
             g.sender.streams.push(tokio::spawn(async move {
-                if engine
+                if let Err(err) = engine
                     .send_desktop(addr_c, host_c.clone(), output, display_index, total_displays, key)
                     .await
-                    .is_err()
                 {
+                    let reason = classify_desktop_send_error(&err);
+                    if reason != "peer_closed" {
+                        tracing::warn!(
+                            target: "crosslink_audit",
+                            event = "desktop.send_failed",
+                            display = display_index as u64,
+                            reason
+                        );
+                        engine.push_log(
+                            "desktop.send_failed",
+                            "warn",
+                            format!("无屏画面发送中断 (屏 #{}): {err}", display_index + 1),
+                        );
+                    }
                     let fresh_outputs = crosslink_input::desktop_outputs();
                     if fresh_outputs != expected_outputs {
                         let fallback_screen = fresh_outputs.is_empty().then(get_screen_info);
@@ -1045,8 +1058,26 @@ impl KvmEngine {
 
     pub(super) async fn receive_desktop(&self, mut conn: HandshakedConnection) {
         let peer = &conn.peer_identity.device_id;
-        let Ok(Ok(proof)) = timeout(IO_LIMIT, conn.reader.recv::<[u8; 32]>()).await else {
-            return;
+        let proof = match timeout(IO_LIMIT, conn.reader.recv::<[u8; 32]>()).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => {
+                tracing::warn!(
+                    target: "crosslink_audit",
+                    event = "desktop.recv_ended",
+                    reason = "auth_eof",
+                    frames = 0u64
+                );
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "crosslink_audit",
+                    event = "desktop.recv_ended",
+                    reason = "auth_timeout",
+                    frames = 0u64
+                );
+                return;
+            }
         };
         let (key, display_index) = {
             let mut g = self.inner.write();
@@ -1054,6 +1085,12 @@ impl KvmEngine {
                 return;
             };
             if !conn.desktop_capable || p.ip != conn.peer_addr.ip().to_string() {
+                tracing::warn!(
+                    target: "crosslink_audit",
+                    event = "desktop.recv_ended",
+                    reason = "peer_mismatch",
+                    frames = 0u64
+                );
                 return;
             }
             let Some(view) = g.viewer.as_mut() else {
@@ -1076,6 +1113,12 @@ impl KvmEngine {
                 }
             }
             let Some(idx) = matched else {
+                tracing::warn!(
+                    target: "crosslink_audit",
+                    event = "desktop.recv_ended",
+                    reason = "auth_mismatch",
+                    frames = 0u64
+                );
                 return;
             };
             (view.key, idx)
@@ -1083,7 +1126,14 @@ impl KvmEngine {
         let (_, receiver_tag) = desktop_auth_tags(display_index);
         let response = compute_auth_proof(&key, &conn.binding, "", &receiver_tag);
         if !matches!(timeout(IO_LIMIT, conn.writer.send(&response)).await, Ok(Ok(()))) {
-            self.end_view(key);
+            tracing::warn!(
+                target: "crosslink_audit",
+                event = "desktop.recv_ended",
+                display = display_index as u64,
+                reason = "response_send_failed",
+                frames = 0u64
+            );
+            self.end_display_stream(key, display_index, "response_send_failed");
             return;
         }
 
@@ -1102,7 +1152,14 @@ impl KvmEngine {
     ) {
         let cfg = self.desktop_stream_config_for(display_index).await;
         if !matches!(timeout(IO_LIMIT, conn.writer.send(&cfg)).await, Ok(Ok(()))) {
-            self.end_view(key);
+            tracing::warn!(
+                target: "crosslink_audit",
+                event = "desktop.recv_ended",
+                display = display_index as u64,
+                reason = "cfg_send_failed",
+                frames = 0u64
+            );
+            self.end_display_stream(key, display_index, "cfg_send_failed");
             return;
         }
 
@@ -1135,11 +1192,22 @@ impl KvmEngine {
             }
         }));
 
+        let mut received_frames = 0u64;
+        let end_reason: &'static str;
         loop {
-            let Ok(Ok(packet)) = timeout(IO_LIMIT, reader.recv::<DesktopPacket>()).await else {
-                break;
+            let packet = match timeout(IO_LIMIT, reader.recv::<DesktopPacket>()).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => {
+                    end_reason = "recv_eof";
+                    break;
+                }
+                Err(_) => {
+                    end_reason = "recv_timeout";
+                    break;
+                }
             };
             if !valid_packet(&packet) {
+                end_reason = "invalid_packet";
                 break;
             }
             let wire_seq = match &packet {
@@ -1169,6 +1237,9 @@ impl KvmEngine {
                 }
                 continue;
             }
+            if !matches!(packet, DesktopPacket::Heartbeat { .. }) {
+                received_frames += 1;
+            }
             let notify = {
                 let mut g = self.inner.write();
                 let Some(disp) = g
@@ -1184,7 +1255,22 @@ impl KvmEngine {
             };
             notify.notify_waiters();
         }
-        self.end_view(key);
+        if self
+            .inner
+            .read()
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.key == key)
+        {
+            tracing::warn!(
+                target: "crosslink_audit",
+                event = "desktop.recv_ended",
+                display = display_index as u64,
+                reason = end_reason,
+                frames = received_frames
+            );
+        }
+        self.end_display_stream(key, display_index, end_reason);
     }
 
     async fn receive_desktop_v1(
@@ -1193,13 +1279,25 @@ impl KvmEngine {
         key: [u8; 32],
         display_index: usize,
     ) {
+        let mut received_frames = 0u64;
+        let end_reason: &'static str;
         loop {
-            let Ok(Ok(frame)) = timeout(IO_LIMIT, conn.reader.recv::<DesktopFrame>()).await else {
-                break;
+            let frame = match timeout(IO_LIMIT, conn.reader.recv::<DesktopFrame>()).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(_)) => {
+                    end_reason = "recv_eof";
+                    break;
+                }
+                Err(_) => {
+                    end_reason = "recv_timeout";
+                    break;
+                }
             };
             if !valid_frame(&frame) {
+                end_reason = "invalid_frame";
                 break;
             }
+            received_frames += 1;
             let notify = {
                 let mut g = self.inner.write();
                 let Some(disp) = g
@@ -1215,10 +1313,50 @@ impl KvmEngine {
             };
             notify.notify_waiters();
             if !matches!(timeout(IO_LIMIT, conn.writer.send(&())).await, Ok(Ok(()))) {
+                end_reason = "ack_send_failed";
                 break;
             }
         }
-        self.end_view(key);
+        if self
+            .inner
+            .read()
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.key == key)
+        {
+            tracing::warn!(
+                target: "crosslink_audit",
+                event = "desktop.recv_ended",
+                display = display_index as u64,
+                reason = end_reason,
+                frames = received_frames
+            );
+        }
+        self.end_display_stream(key, display_index, end_reason);
+    }
+}
+
+pub(super) fn classify_desktop_send_error(err: &str) -> &'static str {
+    if err.contains("RDP") {
+        "rdp_suspended"
+    } else if err.contains("锁屏") || err.contains("安全桌面") || err.contains("UAC") {
+        "secure_desktop"
+    } else if err.contains("显示输出已改变") {
+        "output_changed"
+    } else if err.contains("BitBlt") {
+        "bitblt_failed"
+    } else if err.contains("已停止显示") || err.contains("画面中断") {
+        "peer_closed"
+    } else if err.contains("超时") {
+        "timeout"
+    } else if err.contains("握手") || err.contains("确认") || err.contains("主控不匹配") || err.contains("画面请求已失效") {
+        "auth_failed"
+    } else if err.contains("协商") {
+        "negotiation_failed"
+    } else if err.contains("采集") {
+        "capture_failed"
+    } else {
+        "other"
     }
 }
 
@@ -1452,5 +1590,29 @@ mod tests {
             br = adapt_bitrate(br, max_bps, 3.0, 0);
         }
         assert_eq!(br, max_bps);
+    }
+
+    #[test]
+    fn classifies_desktop_send_errors_accurately() {
+        assert_eq!(
+            classify_desktop_send_error("RDP 远程桌面会话已最小化或断开，无法采集画面 (BitBlt err=6)"),
+            "rdp_suspended"
+        );
+        assert_eq!(
+            classify_desktop_send_error("工作机处于锁屏或 UAC 安全桌面，无法采集画面"),
+            "secure_desktop"
+        );
+        assert_eq!(
+            classify_desktop_send_error("显示输出已改变或分辨率不支持"),
+            "output_changed"
+        );
+        assert_eq!(
+            classify_desktop_send_error("桌面采集失败 (BitBlt err=5)"),
+            "bitblt_failed"
+        );
+        assert_eq!(classify_desktop_send_error("已停止显示"), "peer_closed");
+        assert_eq!(classify_desktop_send_error("画面发送超时"), "timeout");
+        assert_eq!(classify_desktop_send_error("画面请求已失效"), "auth_failed");
+        assert_eq!(classify_desktop_send_error("协商失败"), "negotiation_failed");
     }
 }

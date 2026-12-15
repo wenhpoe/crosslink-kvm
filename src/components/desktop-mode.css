@@ -43,6 +43,43 @@
   overflow-wrap: anywhere;
 }
 
+.desktop-driver-tools {
+  display: grid;
+  gap: 8px;
+}
+
+.desktop-driver-details {
+  font-size: 12px;
+  color: var(--ink-muted, rgba(255, 255, 255, 0.68));
+}
+
+.desktop-driver-details summary {
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.desktop-driver-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.desktop-driver-details summary::before {
+  content: "▸";
+  font-size: 10px;
+  transition: transform 0.15s ease;
+}
+
+.desktop-driver-details[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.desktop-driver-details[open] .desktop-driver-tools {
+  margin-top: 8px;
+}
+
 .remote-desktop-stage {
   position: fixed;
   inset: 0;

@@ -106,6 +106,79 @@ pub(super) fn sorted_monitors(screen: &ScreenInfo) -> Vec<MonitorRect> {
     mons
 }
 
+/// Select the single Host monitor that shares display space with a single-screen headless peer.
+///
+/// Matches the crossing edge so a multi-monitor Host shares its leftmost monitor when the
+/// headless PC is placed on the left, its rightmost monitor when placed on the right, and
+/// likewise for top/bottom (breaking ties using the crossing cursor coordinate, then primary).
+pub(super) fn select_single_host_monitor(
+    host_mons: &[MonitorRect],
+    edge: Edge,
+    cursor_pos: Option<(i32, i32)>,
+) -> MonitorRect {
+    if host_mons.len() <= 1 {
+        return host_mons[0].clone();
+    }
+    let candidates: Vec<&MonitorRect> = match edge {
+        Edge::Left => {
+            let min_x = host_mons.iter().map(|m| m.x).min().unwrap_or(0);
+            host_mons.iter().filter(|m| m.x == min_x).collect()
+        }
+        Edge::Right => {
+            let max_x = host_mons
+                .iter()
+                .map(|m| m.x.saturating_add(m.width))
+                .max()
+                .unwrap_or(0);
+            host_mons
+                .iter()
+                .filter(|m| m.x.saturating_add(m.width) == max_x)
+                .collect()
+        }
+        Edge::Top => {
+            let min_y = host_mons.iter().map(|m| m.y).min().unwrap_or(0);
+            host_mons.iter().filter(|m| m.y == min_y).collect()
+        }
+        Edge::Bottom => {
+            let max_y = host_mons
+                .iter()
+                .map(|m| m.y.saturating_add(m.height))
+                .max()
+                .unwrap_or(0);
+            host_mons
+                .iter()
+                .filter(|m| m.y.saturating_add(m.height) == max_y)
+                .collect()
+        }
+    };
+    let pool: Vec<&MonitorRect> = if candidates.is_empty() {
+        host_mons.iter().collect()
+    } else {
+        candidates
+    };
+    if pool.len() == 1 {
+        return pool[0].clone();
+    }
+    if let Some((cx, cy)) = cursor_pos {
+        if let Some(best) = pool.iter().min_by_key(|m| {
+            let right = m.x.saturating_add(m.width.max(1)) - 1;
+            let bottom = m.y.saturating_add(m.height.max(1)) - 1;
+            let px = cx.clamp(m.x, right);
+            let py = cy.clamp(m.y, bottom);
+            let dx = (cx - px) as i64;
+            let dy = (cy - py) as i64;
+            (dx * dx + dy * dy, !m.is_primary)
+        }) {
+            return (*best).clone();
+        }
+    }
+    pool.iter()
+        .find(|m| m.is_primary)
+        .copied()
+        .unwrap_or(pool[0])
+        .clone()
+}
+
 pub(super) struct ViewerDisplay {
     pub(super) host_monitor: MonitorRect,
     pub(super) remote_monitor: MonitorRect,
@@ -322,6 +395,7 @@ pub(super) struct Viewer {
     native_cursor_flag: Arc<AtomicBool>,
     id: String,
     edge: Edge,
+    entry_cursor: Option<(i32, i32)>,
     started: Instant,
     phase: Phase,
     control: mpsc::Sender<ControlMessage>,
@@ -344,6 +418,7 @@ impl Viewer {
     fn new(
         peer: &str,
         edge: Edge,
+        entry_cursor: Option<(i32, i32)>,
         control: mpsc::Sender<ControlMessage>,
         pairs: Vec<(MonitorRect, MonitorRect)>,
         active_flag: Arc<AtomicBool>,
@@ -373,10 +448,19 @@ impl Viewer {
             native_cursor_flag,
             id: Uuid::new_v4().to_string(),
             edge,
+            entry_cursor,
             started: Instant::now(),
             phase: Phase::Waiting,
             control,
         })
+    }
+
+    fn needs_multi_fallback(&self) -> bool {
+        self.displays.len() > 1
+            && self.phase == Phase::Waiting
+            && self.displays[0].painted
+            && !self.displays.iter().all(|d| d.painted)
+            && self.started.elapsed() >= Duration::from_millis(2500)
     }
 
     fn expired(&self) -> bool {
@@ -491,7 +575,18 @@ impl KvmEngine {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_view(&self, g: &mut RuntimeInner, peer: &str, edge: Edge) -> bool {
+        self.prepare_view_at(g, peer, edge, None)
+    }
+
+    pub(super) fn prepare_view_at(
+        &self,
+        g: &mut RuntimeInner,
+        peer: &str,
+        edge: Edge,
+        entry_cursor: Option<(i32, i32)>,
+    ) -> bool {
         if g.viewer.as_ref().is_some_and(|v| v.peer != peer || v.edge != edge) {
             g.close_view();
         }
@@ -512,9 +607,40 @@ impl KvmEngine {
             v.active_flag.store(true, Ordering::Release);
             return true;
         }
+        let allow_multi = !g
+            .desktop_multi_fallback_until
+            .get(peer)
+            .is_some_and(|until| Instant::now() < *until);
+        let _ = self.start_viewer_locked(g, peer, edge, entry_cursor, allow_multi);
+        false
+    }
+
+    fn start_viewer_locked(
+        &self,
+        g: &mut RuntimeInner,
+        peer: &str,
+        edge: Edge,
+        entry_cursor: Option<(i32, i32)>,
+        allow_multi: bool,
+    ) -> bool {
+        let Some(p) = g.peers.get(peer) else {
+            return false;
+        };
+        if p.desktop_status != DesktopStatus::Ready
+            || p.inject_ready != Some(true)
+            || !p.desktop_capable
+            || p.identity.os != OsKind::Windows
+            || !desktop::valid_screen(&p.screen)
+        {
+            return false;
+        }
         let host_mons = sorted_monitors(&g.local_screen);
         let peer_mons = sorted_monitors(&p.screen);
-        let multi_count = if p.desktop_v5_capable && host_mons.len() > 1 && peer_mons.len() > 1 {
+        let multi_count = if allow_multi
+            && p.desktop_v5_capable
+            && host_mons.len() > 1
+            && peer_mons.len() > 1
+        {
             host_mons
                 .len()
                 .min(peer_mons.len())
@@ -529,11 +655,7 @@ impl KvmEngine {
                 .take(multi_count)
                 .collect()
         } else {
-            let hm = host_mons
-                .iter()
-                .find(|m| m.is_primary)
-                .cloned()
-                .unwrap_or_else(|| host_mons[0].clone());
+            let hm = select_single_host_monitor(&host_mons, edge, entry_cursor);
             let rm = peer_mons
                 .iter()
                 .find(|m| m.is_primary)
@@ -545,6 +667,7 @@ impl KvmEngine {
         let Some(view) = Viewer::new(
             peer,
             edge,
+            entry_cursor,
             p.control_tx.clone(),
             pairs,
             Arc::clone(&self.desktop_viewer_active),
@@ -575,7 +698,7 @@ impl KvmEngine {
             id,
             monitors: host_monitors,
         });
-        false
+        true
     }
 
     pub fn local_monitor_count(&self) -> usize {
@@ -1164,6 +1287,18 @@ impl KvmEngine {
     // The input router is independent of the WebView. A hung window must
     // never keep keyboard ownership, even if an IPC event was lost.
     pub(super) fn expire_view(&self) -> bool {
+        let fallback_key = self
+            .inner
+            .read()
+            .viewer
+            .as_ref()
+            .filter(|v| v.needs_multi_fallback())
+            .map(|v| v.key);
+        if let Some(key) = fallback_key {
+            if self.fallback_multi_to_single(key, "secondary_timeout") {
+                return false;
+            }
+        }
         let key = self.inner.read().viewer.as_ref().filter(|v| v.expired()).map(|v| v.key);
         if let Some(key) = key {
             self.end_view(key);
@@ -1172,22 +1307,106 @@ impl KvmEngine {
         false
     }
 
+    /// When a multi-monitor extended attempt fails before becoming active (e.g. a secondary
+    /// display stream disconnects, times out, or fails to open its window), seamlessly fall back
+    /// to sharing the single edge-matched Host monitor instead of aborting headless mode.
+    pub(super) fn fallback_multi_to_single(&self, key: [u8; 32], reason: &'static str) -> bool {
+        let switched = {
+            let mut g = self.inner.write();
+            let Some(v) = g.viewer.as_ref() else {
+                return false;
+            };
+            if v.key != key || v.displays.len() <= 1 || v.phase == Phase::Active {
+                return false;
+            }
+            let peer = v.peer.clone();
+            let edge = v.edge;
+            let entry_cursor = v.entry_cursor;
+            g.desktop_multi_fallback_until
+                .insert(peer.clone(), Instant::now() + Duration::from_secs(60));
+            g.close_view();
+            self.start_viewer_locked(&mut g, &peer, edge, entry_cursor, false)
+        };
+        if switched {
+            tracing::warn!(
+                target: "crosslink_audit",
+                event = "desktop.multi_fallback",
+                reason
+            );
+            self.push_log(
+                "desktop.multi_fallback",
+                "info",
+                "扩展屏暂不可用，已自动切换为对应侧单屏共用",
+            );
+        }
+        switched
+    }
+
+    pub(super) fn end_display_stream(
+        &self,
+        key: [u8; 32],
+        display_index: usize,
+        reason: &'static str,
+    ) {
+        if display_index >= 1 {
+            if self.fallback_multi_to_single(key, reason) {
+                return;
+            }
+            let mut g = self.inner.write();
+            if let Some(v) = g
+                .viewer
+                .as_ref()
+                .filter(|v| v.key == key && v.displays.len() > 1)
+            {
+                let peer = v.peer.clone();
+                g.desktop_multi_fallback_until
+                    .insert(peer, Instant::now() + Duration::from_secs(30));
+            }
+        }
+        self.end_view(key);
+    }
+
+    pub fn fallback_or_dismiss_view(&self, id: &str, reason: &'static str) {
+        let target = {
+            let g = self.inner.read();
+            g.viewer
+                .as_ref()
+                .filter(|v| v.id == id)
+                .map(|v| (v.key, v.displays.len() > 1 && v.phase != Phase::Active))
+        };
+        if let Some((key, can_fallback)) = target {
+            if can_fallback && self.fallback_multi_to_single(key, reason) {
+                return;
+            }
+            self.end_view(key);
+        }
+    }
+
     pub fn dismiss_view(&self, id: &str) {
         let key = self.inner.read().viewer.as_ref().filter(|v| v.id == id).map(|v| v.key);
         if let Some(key) = key { self.end_view(key); }
     }
 
     pub(super) fn end_view(&self, key: [u8; 32]) {
-        {
+        let had_visual = {
             let mut g = self.inner.write();
-            if !g.viewer.as_ref().is_some_and(|v| v.key == key) { return; }
+            let Some(v) = g.viewer.as_ref().filter(|v| v.key == key) else {
+                return;
+            };
+            let visual = v.displays.iter().any(|d| d.has_visual_frame);
             self.recover_view(&mut g);
-        }
+            visual
+        };
         self.broadcast_topology_sync();
+        let preview = if had_visual {
+            "工作机画面连接已中断，键鼠已回到本机"
+        } else {
+            "未收到工作机画面（若工作机已锁屏、或通过已最小化/断开的 RDP 远程桌面登录，请改用本地控制台与虚拟显示器），键鼠已回到本机"
+        };
         self.emit_overlay(OverlayEffectEvent::HandoffToast {
             from_device: "无屏模式".into(),
             kind: "连接中断".into(),
-            preview: "未收到工作机画面，键鼠已回到本机".into(),
+            preview: preview.into(),
         });
     }
 
